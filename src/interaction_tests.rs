@@ -757,6 +757,45 @@ fn reduced_motion_and_card_return(cx: &mut TestAppContext) {
     });
 }
 
+#[test]
+fn detects_a_process_already_running_in_the_install_folder() {
+    use crate::native;
+    let path = std::env::current_exe().unwrap();
+    let dir = path.parent().unwrap();
+    assert!(native::active(dir));
+    assert!(!native::active(&dir.join("unrelated-game")));
+}
+
+#[gpui::test]
+fn external_epic_session_selects_the_game_without_a_dash_launch(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(ui, |a, _| {
+        let i = a.index("aw2");
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        crate::library::attach(
+            &mut a.games[i],
+            crate::Launch {
+                target: crate::Target::Epic("test".into()),
+                dir,
+                bytes: 1,
+            },
+        );
+        assert!(crate::native::active(
+            &a.games[i].sources.last().unwrap().dir
+        ));
+        a.rt.external_epic.insert(a.games[i].uid.clone());
+        assert_eq!(a.current(), i);
+        assert_eq!(a.hero_status(&a.games[i]), "ВЫ СЕЙЧАС В ИГРЕ");
+        assert!(a.rt.playing.is_empty());
+        a.rt.external_epic.clear();
+        assert!(!a.is_playing(&a.games[i]));
+    });
+}
+
 #[gpui::test]
 fn deadlock_steam_presence_selects_home_banner_without_recording_a_second_session(
     cx: &mut TestAppContext,

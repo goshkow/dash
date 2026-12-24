@@ -791,6 +791,34 @@ mod tests {
         assert_eq!(p.groups[0].items, ["3", "local", "4"]);
     }
     #[test]
+    fn steam_queue_tracks_progress_pause_resume_and_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = empty(temp.path());
+        let mut tracker = downloads::Tracker::default();
+        let apps = paths.steam.join("steamapps");
+        let file = apps.join("appmanifest_1422450.acf");
+        let write = |flags: u32, done: u64| {
+            put(file.clone(), format!("\"AppState\"\n{{\n\"appid\" \"1422450\"\n\"name\" \"Deadlock\"\n\"StateFlags\" \"{flags}\"\n\"BytesToDownload\" \"10000\"\n\"BytesDownloaded\" \"{done}\"\n}}"));
+        };
+        write(6, 0);
+        let mut snapshot = || tracker.snapshot(&paths);
+        assert_eq!(snapshot()[0].phase, downloads::Phase::Update);
+        write(131074, 250);
+        let before = snapshot();
+        assert_eq!(before[0].phase, downloads::Phase::Downloading);
+        write(131074, 2500);
+        let mut after = snapshot();
+        after[0].sample(&before[0], 1.);
+        assert_eq!(after[0].speed, 2250);
+        assert_eq!(after[0].progress(), Some(0.25));
+        write(518, 2500);
+        assert_eq!(snapshot()[0].phase, downloads::Phase::Paused);
+        write(131074, 7500);
+        assert_eq!(snapshot()[0].progress(), Some(0.75));
+        write(4, 10000);
+        assert!(snapshot().is_empty());
+    }
+    #[test]
     fn active_steam_profile_and_incomplete_epic_download() {
         let temp = tempfile::tempdir().unwrap();
         let mut paths = empty(temp.path());
