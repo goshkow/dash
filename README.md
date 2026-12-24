@@ -1,6 +1,6 @@
 # DASH
 
-Быстрый игровой лаунчер для Windows на Rust и GPUI. Соберите игры из Steam, Epic Games и локальных папок в одной библиотеке. Запускайте их прямо с главной, без поиска по разным клиентам.
+Быстрый игровой лаунчер для Windows на Rust и GPUI. Совмещает библиотеку и магазин из Steam, Epic Games и локальных папок в одной библиотеке. Запускайте их прямо с главной, без поиска по разным клиентам.
 
 **[Скачать для Windows x64](https://github.com/goshkow/dash/releases/latest/download/DASH-Setup.exe)** · [Запустить без установки](https://github.com/goshkow/dash/releases/latest/download/DASH.exe) · [Все версии](https://github.com/goshkow/dash/releases)
 
