@@ -31,15 +31,15 @@ jobs:
         run: |
           ./installer/build.ps1
           Copy-Item target/release/dash.exe dist/DASH.exe
-          $p = Start-Process ./dist/DASH-Setup.exe -ArgumentList '--extract','check.exe' -Wait -PassThru
+          $p = Start-Process ./dist/DASH-Setup-x64.exe -ArgumentList '--extract','check.exe' -Wait -PassThru
           if ($p.ExitCode -or (Get-FileHash check.exe).Hash -ne (Get-FileHash dist/DASH.exe).Hash) { throw 'Invalid installer' }
-          Get-FileHash dist/DASH.exe,dist/DASH-Setup.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-FileHash dist/DASH-Setup-x64.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: DASH-Windows
           path: |
             dist/DASH.exe
-            dist/DASH-Setup.exe
+            dist/DASH-Setup-x64.exe
             dist/SHA256SUMS.txt
   publish:
     needs: build
@@ -51,6 +51,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: DASH-Windows
-      - run: gh release create "$GITHUB_REF_NAME" DASH.exe DASH-Setup.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "Windows x64. Для установки скачайте DASH-Setup.exe. Для запуска без установки выберите DASH.exe."
+      - run: gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "Windows x64. Новый компактный установщик, запуск в одном окне и автоматическое обновление со стабильных релизов. Для перехода с 0.3.0 установите эту версию вручную."
         env:
           GH_TOKEN: ${{ github.token }}

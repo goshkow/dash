@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "dash"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "embed-manifest",
@@ -622,11 +622,13 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "jiff",
+ "raw-window-handle",
  "resvg",
  "roxmltree",
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "url",
  "windows 0.57.0",

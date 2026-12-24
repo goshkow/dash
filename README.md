@@ -2,7 +2,7 @@
 
 Быстрый игровой лаунчер для Windows на Rust и GPUI. Совмещает библиотеку и магазин из Steam, Epic Games и локальных папок в одной библиотеке. Запускайте их прямо с главной, без поиска по разным клиентам.
 
-**[Скачать для Windows x64](https://github.com/goshkow/dash/releases/latest/download/DASH-Setup.exe)** · [Запустить без установки](https://github.com/goshkow/dash/releases/latest/download/DASH.exe) · [Все версии](https://github.com/goshkow/dash/releases)
+**[Скачать для Windows x64](https://github.com/goshkow/dash/releases/latest/download/DASH-Setup-x64.exe)** · [Все версии](https://github.com/goshkow/dash/releases)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/home-dark.jpg">
@@ -36,6 +36,12 @@ DASH ищет установленные игры на компьютере пр
   <img src="docs/tracking-light.jpg" width="100%" alt="Очередь загрузок DASH на демонстрационных данных">
 </picture>
 
+## Обновления
+
+Начиная с 0.3.1 DASH проверяет стабильные релизы GitHub при запуске и затем раз в четыре часа. Новая версия скачивается в фоне и проверяется по SHA-256. Лаунчер перезапускается после периода бездействия, когда игры и активные загрузки завершены. Библиотека и настройки сохраняются.
+
+Для перехода с 0.3.0 закройте DASH и запустите установщик один раз. Если пользовались отдельным EXE, запускайте новую версию из меню «Пуск».
+
 <details>
 <summary>Подключение и данные</summary>
 
@@ -58,7 +64,7 @@ cargo build --release --locked
 ./installer/build.ps1
 ```
 
-Программа появится в `target/release/dash.exe`, установщик в `dist/DASH-Setup.exe`. GitHub Actions проверяет сборку и публикует релиз при отправке тега вида `v0.3.0`.
+Программа появится в `target/release/dash.exe`, установщик в `dist/DASH-Setup-x64.exe`. GitHub Actions проверяет сборку и публикует релиз при отправке тега вида `v0.3.1`.
 
 </details>
 

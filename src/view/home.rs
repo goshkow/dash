@@ -1,5 +1,27 @@
 use super::*;
 
+fn focus_rim(x: f32, w: f32, h: f32, seconds: f32) -> Div {
+    let turn = (seconds / 9.).fract();
+    let phase = turn * std::f32::consts::TAU;
+    let (dy, dx) = phase.sin_cos();
+    let light = linear_gradient(
+        90. + turn * 360.,
+        linear_color_stop(rgb(0x9ca5b3), 0.08),
+        linear_color_stop(rgb(0xf6fcff), 0.85),
+    );
+    rect(x - 4., 6., w + 8., h + 8.)
+        .rounded(px(16.))
+        .bg(light)
+        .shadow(vec![BoxShadow {
+            offset: point(px(dx * 1.6), px(dy * 1.6)),
+            blur_radius: px(5.),
+            spread_radius: px(0.),
+            color: rgba(0xb7dcff30).into(),
+            inset: false,
+        }])
+        .child(rect(2., 2., w + 4., h + 4.).rounded(px(14.)).bg(rgb(BG)))
+}
+
 pub(crate) fn columns(w: f32) -> usize {
     if w > 1510. {
         6
@@ -460,7 +482,7 @@ impl Launcher {
         let cursor = (first as f32 + self.studio.home_motion.offset)
             .clamp(0., ids.len().saturating_sub(cols) as f32);
         let t = motion::smooth(self.studio.tab_enter);
-        let mut strip = rect(-5., top - 5. + (1. - t) * 7., w + 10., ch + 52.)
+        let mut strip = rect(-10., top - 10. + (1. - t) * 7., w + 20., ch + 62.)
             .overflow_hidden()
             .opacity(t);
         for (n, &i) in ids
@@ -471,7 +493,7 @@ impl Launcher {
         {
             let g = &self.games[i];
             let hot = n == selected;
-            let x = (n as f32 - cursor) * (cw + gap) + 5.;
+            let x = (n as f32 - cursor) * (cw + gap) + 10.;
             let key = 1000 + i as u64;
             let mut tile = rect(0., 0., cw, ch)
                 .rounded(px(12.))
@@ -488,12 +510,12 @@ impl Launcher {
                 );
             }
             if hot {
-                strip = strip.child(
-                    rect(x - 4., 1., cw + 8., ch + 8.)
-                        .rounded(px(16.))
-                        .border_2()
-                        .border_color(rgb(WHITE)),
-                );
+                let seconds = if self.motion {
+                    self.start.elapsed().as_secs_f32()
+                } else {
+                    0.
+                };
+                strip = strip.child(focus_rim(x, cw, ch, seconds));
             }
             let caption = if self.is_playing(g) {
                 "Сейчас в игре".into()
@@ -510,7 +532,7 @@ impl Launcher {
                     HomeTab::Friends => format!("В игре  ·  {}", self.players(g).count()),
                 }
             };
-            let card = rect(x, 5., cw, ch + 42.)
+            let card = rect(x, 10., cw, ch + 42.)
                 .child(tile)
                 .child(glyph(2., ch + 24., g.store.icon(), 15., 0xb6b6b6))
                 .child(label(23., ch + 24., cw - 24., caption, 13.5, REG, SOFT));

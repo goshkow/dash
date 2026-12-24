@@ -191,8 +191,7 @@ pub fn store_header(path: &str) -> Option<String> {
     let head = fetch_part("store.steampowered.com", path, false, Some(65536))?;
     Some(String::from_utf8_lossy(&head).into_owned())
 }
-// Reuse a worker’s WinHTTP connection pool for public content. Cookies and redirects
-// stay disabled on every request, as for the other public endpoints.
+// Reuse a worker’s WinHTTP connection pool without cookies.
 fn http_session() -> Handle {
     unsafe {
         let agent = Handle(WinHttpOpen(
@@ -252,7 +251,14 @@ fn fetch_part(host: &str, path: &str, auth: bool, limit: Option<usize>) -> Optio
         if req.0.is_null() {
             return None;
         }
-        let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+        // Only release binaries follow the HTTPS redirect to GitHub's asset CDN.
+        // WinHTTP defaults to refusing HTTPS -> HTTP redirects.
+        let asset = host == "github.com" && path.starts_with("/goshkow/dash/releases/download/");
+        let disabled = if asset {
+            WINHTTP_DISABLE_COOKIES
+        } else {
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES
+        };
         if WinHttpSetOption(
             req.0,
             WINHTTP_OPTION_DISABLE_FEATURE,
@@ -299,7 +305,8 @@ fn fetch_part(host: &str, path: &str, auth: bool, limit: Option<usize>) -> Optio
         }
         let mut data = Vec::new();
         let mut buf = [0u8; 16384];
-        while data.len() <= 12 * 1024 * 1024 {
+        let max = if asset { 192 } else { 12 };
+        while data.len() <= max * 1024 * 1024 {
             let mut n = 0;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 {
                 return None;

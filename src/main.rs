@@ -7,12 +7,16 @@ mod art;
 mod curation;
 mod download_control;
 mod epic_social;
+#[cfg(any(not(feature = "previews"), test))]
+mod instance;
 mod library;
 mod native;
 mod product;
 mod runtime;
 mod steam_data;
 mod studio;
+#[cfg(any(not(feature = "previews"), test))]
+mod update;
 use studio::*;
 mod fixtures;
 mod model;
@@ -126,6 +130,7 @@ struct Launcher {
     target: f32,
     limit: f32,
     rail: view::scroll::Rail,
+    rim_pending: bool,
     last_frame: Instant,
     recent_art: Vec<&'static str>,
     start: Instant,
@@ -169,6 +174,7 @@ impl Launcher {
             target: 0.,
             limit: 0.,
             rail: Default::default(),
+            rim_pending: false,
             last_frame: start,
             recent_art: vec![],
             start,
@@ -822,6 +828,38 @@ impl Render for Launcher {
         if self.page == P::Home && !self.rt.loading {
             self.rt.home_frame = Some(self.home_ids(self.studio.home_tab, library::now()));
         }
+        // Cap the slow highlight independently of the display refresh rate.
+        if self.motion
+            && self.page == P::Home
+            && self.popup == D::None
+            && self
+                .rt
+                .home_frame
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            && w.is_window_active()
+            && !self.rim_pending
+            && !cfg!(feature = "previews")
+            && self.studio.hero[1]
+                + self.studio.hero[3]
+                + view::home::shelf_gap(height)
+                + view::home::tile_height(self.studio.hero[2], height)
+                > 0.
+        {
+            self.rim_pending = true;
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(40))
+                    .await;
+                let _ = weak.update(cx, |app, cx| {
+                    app.rim_pending = false;
+                    if app.page == P::Home {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         if !self.rt.loading {
             self.keep_recent(w, cx);
         }
@@ -1020,6 +1058,11 @@ fn main() -> Result<()> {
         library::scan_summary();
         return Ok(());
     }
+    #[cfg(not(feature = "previews"))]
+    let Some(_instance) = instance::enter()?
+    else {
+        return Ok(());
+    };
     let start = Instant::now();
     let platform = WindowsPlatform::new(false)?;
     Application::with_platform(Rc::new(platform))
@@ -1070,6 +1113,8 @@ fn main() -> Result<()> {
                 .detach();
             }
             cx.open_window(options, move |w, cx| {
+                #[cfg(not(feature = "previews"))]
+                instance::mark(w);
                 #[cfg(feature = "previews")]
                 if std::env::args()
                     .nth(1)
@@ -1213,6 +1258,10 @@ fn main() -> Result<()> {
                     } else {
                         app.games = library::catalog();
                         app.startup(cx);
+                        #[cfg(not(feature = "previews"))]
+                        if !cfg!(debug_assertions) && !std::env::args().any(|a| a == "--measure") {
+                            update::watch(cx);
+                        }
                     }
                     #[cfg(feature = "previews")]
                     match app.snapshot.as_deref() {
