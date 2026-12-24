@@ -1,0 +1,861 @@
+use super::motion::{banner_height, mix, smooth};
+use super::*;
+use crate::steam_data::{achievements, news};
+use gpui::StyledImage;
+
+const BAR_OVERLAP: f32 = 52.;
+const DOCK_HEIGHT: f32 = 76.;
+
+// Keep saturated artwork subtle on a neutral charcoal background.
+fn sidebar_color(accent: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let c = ((accent >> shift) & 255) as f32;
+        (28. + (c - 96.) * (0.048 * amount)).round() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+// The resting page and the animated surface need identical logo bounds even
+// when the play bar is partway into its pinned state.
+pub(super) struct GameHeader {
+    pub dock: f32,
+    pub bar_y: f32,
+    pub bar_h: f32,
+    pub logo: [f32; 4],
+}
+
+pub(super) fn game_header(inner: f32, hh: f32, offset: f32) -> GameHeader {
+    let natural = hh - BAR_OVERLAP;
+    let dock = smooth((offset - natural + 186.) / 183.);
+    let bar_y = natural.max(offset);
+    let bar_h = mix(92., DOCK_HEIGHT, dock);
+    let logo_h = mix(hh * 0.269, 41., dock);
+    GameHeader {
+        dock,
+        bar_y,
+        bar_h,
+        logo: [
+            45. * dock,
+            mix(hh * 0.405, bar_y + (bar_h - logo_h) * 0.5, dock),
+            mix(inner * 0.43, 125., dock),
+            logo_h,
+        ],
+    }
+}
+
+pub(super) fn dock_overlaps_caption(width: f32, height: f32, scroll: f32) -> bool {
+    scroll + CAPTION_HEIGHT >= banner_height(width, height) - BAR_OVERLAP
+}
+
+impl Launcher {
+    pub(super) fn side_back(&self, w: f32, h: f32) -> Div {
+        let backdrop_page = self.studio.flight.map_or(self.page, |f| P::Game(f.game));
+        let color = match backdrop_page {
+            P::Game(i) if self.tint && self.games[i].key != "custom" => {
+                let t = if self.studio.flight.is_some() {
+                    smooth(self.studio.progress)
+                } else {
+                    1.
+                };
+                sidebar_color(art::tone(self.games[i].key, self.games[i].color), t)
+            }
+            P::Home if self.tint && !self.games.is_empty() => {
+                let g = &self.games[self.current()];
+                if self.public_game(g) && g.key != "custom" {
+                    sidebar_color(art::tone(g.key, g.color), 0.72)
+                } else {
+                    SIDE
+                }
+            }
+            _ => SIDE,
+        };
+        rect(0., 0., w, h).bg(rgb(color))
+    }
+
+    // Only the artwork moves. The bottom edge stays attached to the action bar.
+    pub(super) fn game_scene(
+        &self,
+        g: &Game,
+        full: f32,
+        hh: f32,
+        blur: f32,
+        edge: f32,
+        scroll: f32,
+    ) -> Div {
+        let offset = if self.motion { scroll } else { 0. };
+        let zoom = 1. + smooth(offset / (hh * 0.93)) * 0.125;
+        let y = offset * 0.47 + hh * (1. - zoom) * 0.45;
+        rect(0., 0., full, hh)
+            .overflow_hidden()
+            .child(
+                rect(full * (1. - zoom) / 2., y, full * zoom, hh * zoom).child(backdrop(
+                    g,
+                    full * zoom,
+                    hh * zoom,
+                    0.,
+                    blur,
+                )),
+            )
+            .child(
+                fade(
+                    full,
+                    100_f32.min(hh * 0.32),
+                    180.,
+                    0x05050580,
+                    0x05050500,
+                    1.,
+                )
+                .opacity(edge),
+            )
+            .child(
+                art::banner_mask(full, hh)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .opacity(edge),
+            )
+    }
+
+    pub(super) fn details(&self, i: usize, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
+        let g = &self.games[i];
+        let (id, epic) = self.stores(i);
+        let pad = self.studio.pad;
+        let full = w + 2. * pad;
+        let hh = banner_height(full, h);
+        let offset = self.scroll;
+        let progress = smooth(offset / (hh * 0.93));
+        let mut d = rect(0., 0., w, h);
+        let opening = self.studio.flight.is_some_and(|flight| flight.game == i);
+        if !opening {
+            d = d.child(
+                self.game_scene(g, full, hh, progress * 0.94, 1., offset)
+                    .left(px(-pad)),
+            );
+        }
+        // One continuous wash crosses the banner boundary and fades out on both sides.
+        if self.tint && g.key != "custom" && offset < hh * 2.35 {
+            let spill = (hh * 1.35).min(620.);
+            let overlap = spill * 0.39;
+            d = d.child(
+                rect(-pad, hh - overlap, full, spill + overlap).child(
+                    picture(g.key, Ambient, full, spill + overlap, 0.)
+                        .absolute()
+                        .top_0()
+                        .left_0(),
+                ),
+            );
+        }
+        let natural = hh - BAR_OVERLAP;
+        let GameHeader {
+            dock,
+            bar_y,
+            bar_h,
+            logo: [logo_x, logo_y, logo_w, logo_h],
+        } = game_header(w, hh, offset);
+        d = d
+            .child(
+                click(
+                    "back",
+                    rect(0., 37., 109., 38.)
+                        .rounded_full()
+                        .bg(rgba(0x111111bf))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(icon("back", 18., WHITE))
+                        .child(font("Назад", 14., MED, WHITE)),
+                    A::Back,
+                    cx,
+                )
+                .hover(|s| s.bg(rgb(HOVER))),
+            )
+            .child(
+                rect(2., hh * 0.715, w - 10., 30.)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .opacity(1. - dock)
+                    .child(icon(g.store.icon(), 18., WHITE))
+                    .child(font(g.store.label(), 15., MED, WHITE))
+                    .when(!g.owned && g.store != Store::Steam && id != 0, |v| {
+                        v.child(icon("steam", 18., WHITE))
+                            .child(font("Steam", 15., MED, WHITE))
+                    })
+                    .when(!g.owned && g.store != Store::Epic && epic, |v| {
+                        v.child(icon("epic", 18., WHITE))
+                            .child(font("Epic Games", 15., MED, WHITE))
+                    })
+                    .when(g.owned, |el| {
+                        el.child(font("·", 16., MED, SOFT))
+                            .child(icon(
+                                if g.installed() { "check" } else { "library" },
+                                16.,
+                                SOFT,
+                            ))
+                            .child(font(
+                                if let Some(index) = self.transfer_for(g) {
+                                    self.rt.transfers[index].phase.label()
+                                } else if g.installed() {
+                                    "Установлена"
+                                } else {
+                                    "В библиотеке"
+                                },
+                                15.,
+                                REG,
+                                SOFT,
+                            ))
+                    }),
+            );
+
+        let strip_y = natural + 112.;
+        let mut strip_x = 0.;
+        if id != 0 && g.owned {
+            let mut x = 0.;
+            let available = w - if epic { 146. } else { 0. } - if g.owned { 166. } else { 0. };
+            let compact = available < 922.;
+            let narrow = available < 626.;
+            let actions = [
+                ("Магазин", "Магазин", Link::Store),
+                ("Дополнительный контент", "DLC", Link::Dlc),
+                ("Центр сообщества", "Сообщество", Link::Hub),
+                ("Руководства", "Гайды", Link::Guides),
+                ("Достижения", "Достижения", Link::Achievements),
+            ];
+            for (n, (text, short, link)) in actions.into_iter().enumerate() {
+                if link == Link::Achievements && !self.demo && g.trophies.is_none() {
+                    continue;
+                }
+                let width = if narrow {
+                    [112., 57., 120., 75., 120.][n]
+                } else if compact {
+                    [134., 75., 134., 96., 137.][n]
+                } else {
+                    [157., 231., 186., 144., 152.][n]
+                };
+                if n > 0 && x + width > available {
+                    continue;
+                }
+                let name = if n == 0 && epic {
+                    "Steam"
+                } else if compact {
+                    short
+                } else {
+                    text
+                };
+                d = d.child(
+                    click(
+                        format!("steam{n}"),
+                        rect(x, strip_y, width, 40.)
+                            .rounded(px(11.))
+                            .bg(rgba(0xffffff12))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(9.))
+                            .when(n == 0, |v| v.child(icon("steam", 18., WHITE)))
+                            .child(font(name, 14.5, MED, WHITE))
+                            .when(!narrow, |v| v.child(icon("right", 13., MUTED))),
+                        A::Ui(Cmd::Link(id, link)),
+                        cx,
+                    )
+                    .hover(|v| v.bg(rgba(0xffffff2d))),
+                );
+                x += width + if narrow { 8. } else { 10. };
+            }
+            strip_x = x;
+        }
+        if epic && g.owned {
+            d = d.child(btn(
+                "epic-product",
+                strip_x,
+                strip_y,
+                if id == 0 { 209. } else { 136. },
+                40.,
+                if id == 0 {
+                    "Магазин Epic Games"
+                } else {
+                    "Epic Games"
+                },
+                "epic",
+                A::Ui(Cmd::External(Route::Epic(i))),
+                cx,
+            ));
+        }
+        if g.owned {
+            d = d.child(btn(
+                "collection",
+                w - 151.,
+                strip_y,
+                151.,
+                40.,
+                "В папку",
+                "plus",
+                A::Show(D::Albums(i)),
+                cx,
+            ));
+        }
+        let y = strip_y + if g.owned { 81. } else { 17. };
+        let playing: Vec<_> = self.players(g).collect();
+        let earlier = self.played_before(g);
+        let multi_disk = g.installed() && (self.demo || self.rt.drives.len() > 1);
+        let right = g.trophies.is_some_and(|(_, b)| b > 0)
+            || !playing.is_empty()
+            || !earlier.is_empty()
+            || multi_disk;
+        let rw = (w * 0.36).clamp(312., 484.);
+        let lw = if right { w - rw - 24. } else { w };
+        let stories = news(g.key);
+        let live = self.rt.news.get(&id).filter(|v| !v.is_empty());
+        let nstories = live.map_or(if self.demo { stories.len() } else { 0 }, Vec::len);
+        let mut left_y = y;
+        let info = self.rt.info.get(&id);
+        let pending = self.rt.pending_news.contains(&id);
+        let mut specs = Vec::new();
+        if let Some(info) = info {
+            for (ic, value) in [
+                ("tag", &info.genres),
+                ("game", &info.studio),
+                ("calendar", &info.released),
+            ] {
+                if !value.is_empty() {
+                    specs.push((ic, value.clone()));
+                }
+            }
+        }
+        if g.available(Some(Store::Local), false) {
+            if let Some(p) = self.rt.prefs.played.get(&g.uid).filter(|p| p.sessions > 0) {
+                let elapsed = |sec: u64| {
+                    if sec < 60 {
+                        format!("{sec} сек")
+                    } else {
+                        duration((sec / 60) as u32)
+                    }
+                };
+                specs.push(("game", format!("Сеансов в DASH  ·  {}", p.sessions)));
+                specs.push(("clock", format!("Последний  ·  {}", elapsed(p.latest))));
+                specs.push(("clock", format!("Рекорд  ·  {}", elapsed(p.longest))));
+                specs.push((
+                    "calendar",
+                    format!(
+                        "Дней в игре за 14 дней  ·  {}",
+                        p.days
+                            .keys()
+                            .filter(|d| d.saturating_add(14) > library::now() / 86400)
+                            .count()
+                    ),
+                ));
+            }
+        }
+        if g.recent > 0 {
+            specs.push(("clock", format!("{} за две недели", duration(g.recent))));
+        }
+        if g.installed() && !multi_disk && g.gb > 0 {
+            specs.push(("disk", format!("{} ГБ на диске", g.gb)));
+        }
+        let description = info
+            .map(|data| data.description.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.rt
+                    .shop
+                    .as_ref()?
+                    .listings()
+                    .find(|o| o.id == id)
+                    .map(|o| o.intro.as_str())
+            })
+            .unwrap_or_default();
+        if !description.is_empty() || !specs.is_empty() {
+            let columns = if lw > 900. {
+                3
+            } else if lw > 520. {
+                2
+            } else {
+                1
+            };
+            let text_h = if description.is_empty() {
+                0.
+            } else {
+                let lines = (description.chars().count() as f32 * 8.2 / (lw - 40.))
+                    .ceil()
+                    .clamp(2., 6.);
+                lines * 21. + 15.
+            };
+            let panel_h = text_h + specs.len().div_ceil(columns) as f32 * 32. + 32.;
+            let mut about = rect(0., left_y + 31., lw, panel_h)
+                .rounded(px(15.))
+                .bg(rgba(0xffffff0c));
+            if !description.is_empty() {
+                about = about.child(
+                    rect(19., 16., lw - 38., text_h - 9.)
+                        .text_size(px(15.))
+                        .line_height(px(21.))
+                        .text_color(rgb(SOFT))
+                        .overflow_hidden()
+                        .child(display_text(description.to_string())),
+                );
+            }
+            let col = (lw - 32.) / columns as f32;
+            for (k, (ic, value)) in specs.into_iter().enumerate() {
+                let x = 18. + (k % columns) as f32 * col;
+                let sy = 32. + text_h + (k / columns) as f32 * 32.;
+                about = about.child(glyph(x, sy, ic, 17., MUTED)).child(label(
+                    x + 25.,
+                    sy,
+                    col - 32.,
+                    value,
+                    14.,
+                    MED,
+                    WHITE,
+                ));
+            }
+            d = d
+                .child(label(0., left_y, lw, "Об игре", 22., BOLD, WHITE))
+                .child(about);
+            left_y += panel_h + 72.;
+        }
+        if nstories > 0 {
+            d = d.child(label(0., left_y, lw, "Новости игры", 22., BOLD, WHITE));
+            left_y += 33.;
+        } else if pending {
+            d = d.child(self.loading_rows(0., left_y, lw, 2));
+            left_y += 180.;
+        }
+        for n in 0..nstories {
+            let (title, date, action) = if let Some(items) = live {
+                let item = &items[n];
+                (
+                    item.title.as_str(),
+                    item.date.as_str(),
+                    A::Ui(Cmd::External(Route::Article(id, n))),
+                )
+            } else {
+                let (name, date, gid) = stories[n];
+                (name, date, A::Ui(Cmd::Link(id, Link::News(gid))))
+            };
+            let aw = (lw * 0.345).min(304.);
+            let ah = (aw * 0.5625).max(108.);
+            let rowh = ah + 30.;
+            let has_image = ["png", "jpg", "jpeg"]
+                .iter()
+                .any(|e| art::Files::get(&format!("{}/news{n}.{e}", g.key)).is_some());
+            let pic = if let Some(path) = live.and_then(|items| items[n].image.clone()) {
+                art::framed(img(path), aw, ah, 11.)
+            } else if has_image && stories.get(n).is_some_and(|s| s.0 == title) {
+                picture(g.key, News(n as u8), aw, ah, 11.)
+            } else {
+                picture(g.key, Small, aw, ah, 11.)
+            };
+            let subtitle = steam_data::summary(g.key, n).filter(|_| {
+                stories.get(n).is_some_and(|s| s.0 == title) && ah >= 154. && lw >= 740.
+            });
+            let article = rect(0., left_y, lw, rowh)
+                .overflow_hidden()
+                .rounded(px(16.))
+                .bg(rgba(0x242424e8))
+                .child(rect(15., 15., aw, ah).overflow_hidden().child(pic))
+                .child(label(aw + 36., 31., lw - aw - 53., date, 13.5, REG, MUTED))
+                .child(
+                    rect(
+                        aw + 36.,
+                        49.,
+                        lw - aw - 59.,
+                        if subtitle.is_some() { 49. } else { rowh - 84. },
+                    )
+                    .overflow_hidden()
+                    .text_size(px(if lw > 670. { 19. } else { 16. }))
+                    .line_height(px(if lw > 670. { 24. } else { 20. }))
+                    .font_weight(MED)
+                    .child(display_text(title.to_string())),
+                )
+                .when_some(subtitle, |e, summary| {
+                    e.child(
+                        rect(aw + 36., 102., lw - aw - 59., rowh - 140.)
+                            .overflow_hidden()
+                            .text_color(rgb(MUTED))
+                            .text_size(px(15.))
+                            .line_height(px(20.))
+                            .child(display_text(summary)),
+                    )
+                })
+                .child(label(
+                    aw + 36.,
+                    rowh - 23.,
+                    lw - aw - 54.,
+                    "Читать в Steam",
+                    13.,
+                    MED,
+                    SOFT,
+                ));
+            d = d.child(
+                click(format!("story{n}"), article, action, cx).hover(|v| v.bg(rgb(0x313131))),
+            );
+            left_y += rowh + 14.;
+        }
+        let mut ry = y;
+        let x = lw + 24.;
+        let badges = achievements(g.key);
+        let count = if self.demo {
+            badges.len()
+        } else {
+            g.awards.len()
+        };
+        if let Some((a, b)) = g.trophies.filter(|(_, b)| *b > 0) {
+            d = d.child(label(x, ry, rw, "Достижения", 22., BOLD, WHITE));
+            ry += 31.;
+            let pc = a as f32 / b as f32;
+            let mut rewards = rect(x, ry, rw, if count == 0 { 97. } else { 230. })
+                .bg(rgba(0x242424e8))
+                .rounded(px(16.))
+                .child(label(
+                    20.,
+                    27.,
+                    rw - 94.,
+                    format!("Открыто {a} из {b}"),
+                    16.,
+                    MED,
+                    WHITE,
+                ))
+                .child(
+                    label(
+                        rw - 83.,
+                        27.,
+                        60.,
+                        format!("{:.0}%", pc * 100.),
+                        16.,
+                        BOLD,
+                        SOFT,
+                    )
+                    .text_align(TextAlign::Right),
+                )
+                .child(
+                    rect(20., 52., rw - 40., 7.)
+                        .rounded_full()
+                        .bg(rgb(0x494949)),
+                )
+                .child(
+                    rect(20., 52., (rw - 40.) * pc, 7.)
+                        .rounded_full()
+                        .bg(rgb(0xf6f6f6)),
+                );
+            let badge_size = ((rw - 86.) / 6.).min(58.);
+            for n in 0..count.min(6) {
+                let mut badge = rect(
+                    20. + (badge_size + 8.) * n as f32,
+                    80.,
+                    badge_size,
+                    badge_size,
+                )
+                .rounded(px(9.))
+                .bg(rgb(HOVER));
+                let (name, earned) = if self.demo {
+                    badge = badge.child(
+                        img(format!("{}/badge{n}.jpg", g.key))
+                            .size(px(badge_size))
+                            .object_fit(ObjectFit::Cover)
+                            .rounded(px(9.)),
+                    );
+                    (badges[n], n < 4)
+                } else {
+                    let a = &g.awards[n];
+                    badge = if let Some(file) = &a.image {
+                        badge.child(art::framed(img(file.clone()), badge_size, badge_size, 9.))
+                    } else {
+                        badge
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("trophy", 23., MUTED))
+                    };
+                    (a.name.as_str(), a.earned)
+                };
+                if !earned {
+                    badge = badge.opacity(0.55);
+                }
+                rewards = rewards.child(
+                    click(format!("badge{n}"), badge, A::Show(D::Trophy(i, n)), cx)
+                        .hover(|v| v.opacity(0.76)),
+                );
+                if n == 0 {
+                    rewards = rewards.child(label(
+                        20.,
+                        162.,
+                        rw - 38.,
+                        format!(
+                            "{}  ·  {name}",
+                            if earned {
+                                "Получено"
+                            } else {
+                                "Не получено"
+                            }
+                        ),
+                        14.,
+                        REG,
+                        SOFT,
+                    ));
+                }
+            }
+            if count > 0 {
+                rewards = rewards.child(click(
+                    "all-trophies",
+                    rect(20., 182., rw - 40., 33.)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(font("Все достижения", 14., MED, WHITE))
+                        .child(icon("arrow", 17., SOFT)),
+                    A::Ui(Cmd::Link(id, Link::Achievements)),
+                    cx,
+                ));
+            }
+            d = d.child(rewards);
+            ry += if count == 0 { 137. } else { 270. };
+        }
+        if !playing.is_empty() {
+            d = d.child(label(
+                x,
+                ry,
+                rw,
+                format!("Сейчас играют  ·  {}", playing.len()),
+                21.,
+                BOLD,
+                WHITE,
+            ));
+            ry += 31.;
+            for player in playing {
+                let contact = &self.rt.contacts[player];
+                let info = if contact.detail.is_empty() {
+                    contact.store.label().to_string()
+                } else {
+                    contact.detail.clone()
+                };
+                let row = rect(x, ry, rw, 66.)
+                    .rounded(px(13.))
+                    .bg(rgba(0xffffff0d))
+                    .child(rect(14., 12., 42., 42.).child(self.avatar(player, 42., true)))
+                    .child(label(
+                        70.,
+                        23.,
+                        rw - 125.,
+                        contact.name.clone(),
+                        15.5,
+                        MED,
+                        WHITE,
+                    ))
+                    .child(label(70., 45., rw - 125., info, 13.5, REG, GREEN))
+                    .child(glyph(rw - 41., 33., contact.store.icon(), 21., SOFT));
+                d = d.child(
+                    click(
+                        format!("playing{player}"),
+                        row,
+                        A::Show(D::Friend(player)),
+                        cx,
+                    )
+                    .hover(|s| s.bg(rgb(HOVER))),
+                );
+                ry += 74.;
+            }
+            ry += 26.;
+        }
+        if !earlier.is_empty() {
+            d = d.child(label(
+                x,
+                ry,
+                rw,
+                format!("Играли раньше  ·  {}", earlier.len()),
+                21.,
+                BOLD,
+                WHITE,
+            ));
+            ry += 30.;
+            let cols = if earlier.len() <= 4 {
+                1
+            } else {
+                ((rw + 5.) / 50.).floor() as usize
+            };
+            let count = earlier.len();
+            for (slot, (player, mins)) in earlier.into_iter().enumerate() {
+                let person = &self.rt.contacts[player];
+                let width = if cols == 1 { rw } else { 46. };
+                let top = ry + (slot / cols) as f32 * if cols == 1 { 64. } else { 51. };
+                let text = if mins > 0 {
+                    format!("{}  ·  {}", person.store.label(), duration(mins))
+                } else {
+                    person.store.label().to_string()
+                };
+                let tile = if cols == 1 {
+                    rect(x, top, width, 57.)
+                        .rounded(px(12.))
+                        .bg(rgba(0xffffff0b))
+                        .child(rect(11., 9., 39., 39.).child(self.avatar(player, 39., true)))
+                        .child(label(
+                            63.,
+                            18.,
+                            rw - 103.,
+                            person.name.clone(),
+                            15.,
+                            MED,
+                            WHITE,
+                        ))
+                        .child(label(63., 39., rw - 103., text, 13., REG, MUTED))
+                        .child(glyph(rw - 35., 28., "right", 16., SOFT))
+                } else {
+                    rect(x + (slot % cols) as f32 * 50., top, width, 46.)
+                        .rounded_full()
+                        .child(rect(3., 3., 40., 40.).child(self.avatar(player, 40., true)))
+                };
+                d = d.child(
+                    click(
+                        format!("past-{player}"),
+                        tile,
+                        A::Show(D::Friend(player)),
+                        cx,
+                    )
+                    .hover(|s| s.bg(rgb(HOVER))),
+                );
+            }
+            ry += count.div_ceil(cols) as f32 * if cols == 1 { 64. } else { 51. } + 26.;
+        }
+        if multi_disk {
+            let size = g
+                .sources
+                .first()
+                .filter(|s| s.bytes > 0)
+                .map(|s| super::space::amount(s.bytes))
+                .or_else(|| (g.gb > 0).then(|| format!("{} ГБ", g.gb)));
+            let caption = size.map_or_else(
+                || format!("Диск {}", g.drive),
+                |size| format!("Диск {}    ·    {size}", g.drive),
+            );
+            let folder = g
+                .sources
+                .first()
+                .map(|s| s.dir.display().to_string())
+                .unwrap_or_else(|| g.title.clone());
+            let storage = rect(x, ry + 30., rw, 80.)
+                .rounded(px(14.))
+                .bg(rgba(0xffffff0e))
+                .child(glyph(16., 40., "disk", 22., SOFT))
+                .child(label(52., 27., rw - 113., caption, 15., MED, WHITE))
+                .child(label(52., 53., rw - 113., folder, 13., REG, MUTED))
+                .child(btn(
+                    "disk-properties",
+                    rw - 53.,
+                    21.,
+                    38.,
+                    38.,
+                    "",
+                    "gear",
+                    A::Show(D::Sources(i)),
+                    cx,
+                ));
+            d = d
+                .child(label(x, ry, rw, "Установка", 21., BOLD, WHITE))
+                .child(storage);
+            ry += 140.;
+        }
+        let (mut d, total) = self.picks(d, w, h, left_y.max(ry) + 28., cx);
+
+        // One persistent control bar and one logo move between the banner and the viewport.
+        let inset = mix(0., pad, dock);
+        let bar_width = w + 2. * inset;
+        let radius = 17. * (1. - dock);
+        let mut panel = rect(-inset, bar_y, bar_width, bar_h)
+            // A neutral zero-saturation hue is reserved by our D3D11 renderer
+            // for live backdrop sampling, preserving GPUI's rounded mask.
+            .bg(hsla(0.71875, 0., 0.105, 0.997))
+            .rounded(px(radius))
+            .block_mouse_except_scroll();
+        let shift = mix(0., 177., dock);
+        let wide = w >= 970.;
+        let center = (bar_h - 2.) / 2.;
+        let play_x = inset + 20. + shift;
+        let metrics_start = play_x
+            + if !g.owned {
+                if wide {
+                    176.
+                } else {
+                    150.
+                }
+            } else if wide {
+                310.
+            } else {
+                274.
+            };
+        let end = w + inset - WINDOW_CONTROLS * dock;
+        panel =
+            panel.child(self.actions(i, play_x, center - if wide { 24.5 } else { 21.5 }, wide, cx));
+        let mut values = if g.owned {
+            vec![]
+        } else {
+            self.product_prices(i)
+        };
+        if g.time > 0 {
+            values.push(("В игре", duration(g.time)));
+        }
+        if !g.last.is_empty() && g.last != "Нет запусков" {
+            values.push(("Последний запуск", g.last.clone()));
+        }
+        if let Some((a, b)) = g.trophies.filter(|(_, b)| *b > 0) {
+            values.push(("Достижения", format!("{a} из {b}")));
+        }
+        let n = values
+            .len()
+            .min(((end - metrics_start) / 144.).floor().max(0.) as usize);
+        let span = (end - metrics_start) / n.max(1) as f32;
+        for (n, (name, value)) in values.into_iter().take(n).enumerate() {
+            let left = metrics_start + span * n as f32;
+            panel = panel
+                .child(rect(left, center - 19., 1., 38.).bg(rgb(0x393939)))
+                .child(label(
+                    left + 20.,
+                    center - 12.,
+                    span - 25.,
+                    name,
+                    13.5,
+                    REG,
+                    MUTED,
+                ))
+                .child(label(
+                    left + 20.,
+                    center + 11.,
+                    span - 25.,
+                    value,
+                    15.5,
+                    MED,
+                    WHITE,
+                ));
+        }
+        if dock > 0.76 {
+            panel = panel.child(
+                round(
+                    "dockback",
+                    inset - 4.,
+                    center - 17.,
+                    34.,
+                    "back",
+                    A::Back,
+                    cx,
+                )
+                .opacity(smooth((dock - 0.76) / 0.24)),
+            );
+        }
+        d = d.child(panel).when(!opening, |el| {
+            el.child(logo(g, logo_x, logo_y, logo_w, logo_h))
+        });
+        (d, total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vivid_covers_keep_the_sidebar_nearly_neutral() {
+        for accent in [0xff0000, 0x0000ff, 0xffff00, 0x00ff00, 0xffffff, 0x000000] {
+            assert_eq!(super::sidebar_color(accent, 0.), super::SIDE);
+            let shade = super::sidebar_color(accent, 1.);
+            let channels = [shade >> 16, (shade >> 8) & 255, shade & 255];
+            assert!(channels.iter().all(|c| (23..=36).contains(c)));
+        }
+    }
+}

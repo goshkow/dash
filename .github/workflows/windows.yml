@@ -1,0 +1,56 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Windows SDK
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK missing' }
+          $fxc.DirectoryName >> $env:GITHUB_PATH
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked --features previews -- --test-threads 2
+      - run: cargo build --release --locked
+      - name: Package and verify
+        shell: pwsh
+        run: |
+          ./installer/build.ps1
+          Copy-Item target/release/dash.exe dist/DASH.exe
+          $p = Start-Process ./dist/DASH-Setup.exe -ArgumentList '--extract','check.exe' -Wait -PassThru
+          if ($p.ExitCode -or (Get-FileHash check.exe).Hash -ne (Get-FileHash dist/DASH.exe).Hash) { throw 'Invalid installer' }
+          Get-FileHash dist/DASH.exe,dist/DASH-Setup.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DASH-Windows
+          path: |
+            dist/DASH.exe
+            dist/DASH-Setup.exe
+            dist/SHA256SUMS.txt
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DASH-Windows
+      - run: gh release create "$GITHUB_REF_NAME" DASH.exe DASH-Setup.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "Windows x64. Для установки скачайте DASH-Setup.exe. Для запуска без установки выберите DASH.exe."
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,7 @@
+/target/
+/dist/
+/previews/
+*.exe
+*.log
+*.pdb
+.env

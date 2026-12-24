@@ -1,0 +1,1507 @@
+use super::{Instant, Launcher, Store, A, D, P};
+use gpui::{point, prelude::*, px, Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
+
+fn decodes(path: &str) -> bool {
+    !path.is_empty()
+        && std::fs::read(path).is_ok_and(|bytes| image::load_from_memory(&bytes).is_ok())
+}
+
+#[test]
+#[ignore = "explicit check of Steam photos missing from the local cache"]
+fn background_missing_photos() {
+    let report = super::library::Sources::detect().scan();
+    let mut missing = 0;
+    let mut recovered = 0;
+    for contact in report
+        .contacts
+        .into_iter()
+        .filter(|p| p.store == Store::Steam && !decodes(&p.avatar))
+    {
+        missing += 1;
+        let p = super::library::network::public_contact(contact);
+        recovered += usize::from(decodes(&p.avatar));
+        std::thread::sleep(std::time::Duration::from_millis(850));
+    }
+    println!("Missing photos: {missing}, decoded via Steam CDN: {recovered}");
+    assert_eq!(missing, recovered);
+}
+
+#[test]
+#[ignore = "explicit local read-only Steam profile check"]
+fn background_profile() {
+    let report = super::library::Sources::detect().scan();
+    let running = super::native::steam_game();
+    let avatar = report
+        .avatar
+        .as_ref()
+        .is_some_and(|p| image::open(p).is_ok());
+    println!(
+        "Steam profile present: {}, avatar decoded: {}, Deadlock running: {}",
+        !report.name.is_empty(),
+        avatar,
+        running == 1422450
+    );
+    assert!(!report.name.is_empty() && report.user != 0);
+    assert!(avatar);
+    let decoded = report
+        .contacts
+        .iter()
+        .filter(|f| !f.avatar.is_empty() && image::open(&f.avatar).is_ok())
+        .count();
+    println!(
+        "Local contacts: {}, cached avatars decoded: {}",
+        report.contacts.len(),
+        decoded
+    );
+    assert!(!report.contacts.iter().any(|f| f.id == report.user));
+    if running == 1422450 {
+        assert!(report.games.iter().any(|g| g.steam == running && g.owned));
+    }
+}
+
+#[test]
+#[ignore = "explicit Steam Community check, only aggregate counts are logged"]
+fn background_public_presence() {
+    use super::{library, Availability};
+    let report = library::Sources::detect().scan();
+    let mut total = 0;
+    let mut populated = 0;
+    let mut photos = 0;
+    let mut private = 0;
+    let mut playing = 0;
+    let mut online = 0;
+    let expected = report.contacts.len();
+    let start = Instant::now();
+    let stream = library::network::contact_updates(report.contacts, true, false);
+    let mut latest = std::collections::HashMap::new();
+    while let Ok(p) = stream.recv_blocking() {
+        if latest.is_empty() {
+            println!("First status {}ms", start.elapsed().as_millis());
+        }
+        latest.insert(p.id, p);
+        if latest.len() == expected {
+            println!("All statuses {}ms", start.elapsed().as_millis());
+        }
+    }
+    println!(
+        "Available game history for {} profiles",
+        latest.values().filter(|p| !p.played.is_empty()).count()
+    );
+    assert_eq!(expected, latest.len());
+    for p in latest.into_values() {
+        total += 1;
+        private += usize::from(p.availability == Availability::Private);
+        online += usize::from(p.availability.online());
+        playing += usize::from(p.playing());
+        populated += usize::from(p.availability != Availability::Unknown);
+        photos += usize::from(decodes(&p.avatar));
+    }
+    println!("Steam public profiles checked: {total}, recognized responses: {populated}, decoded avatars: {photos}, private: {private}, online: {online}, playing: {playing}");
+    assert!(populated > 0);
+}
+#[test]
+#[ignore = "explicit local read-only verification"]
+fn background_sources() {
+    super::library::scan_summary();
+    let sources = super::library::Sources::detect();
+    let probe = Instant::now();
+    for _ in 0..10 {
+        std::hint::black_box(sources.fingerprint());
+    }
+    println!(
+        "Average metadata check: {:.2} ms",
+        probe.elapsed().as_secs_f64() * 100.
+    );
+    let start = Instant::now();
+    let report = super::library::scan();
+    println!("Local catalog scan in {} ms", start.elapsed().as_millis());
+    for source in [Store::Steam, Store::Epic] {
+        assert!(report.games.iter().any(|g| g.available(Some(source), true)));
+    }
+    let id = report.games.iter().find(|g| g.key == "arc").unwrap().steam;
+    let articles = super::library::network::news(id);
+    println!(
+        "Appinfo tags on {} games, Deadlock {} tags, Steam libraries {}",
+        report.games.iter().filter(|g| !g.tags.is_empty()).count(),
+        report
+            .games
+            .iter()
+            .find(|g| g.key == "deadlock")
+            .map_or(0, |g| g.tags.len()),
+        report.steam_drives.len()
+    );
+    let start = Instant::now();
+    let output = std::cell::RefCell::new(None);
+    super::library::network::store_stream(report.region, &[], &Default::default(), |p| {
+        println!(
+            "Store {} after {} ms: {} Steam offers, {} Epic prices",
+            if p.complete { "ready" } else { "preview" },
+            start.elapsed().as_millis(),
+            p.listings().count(),
+            p.epic_prices.len()
+        );
+        *output.borrow_mut() = Some(p);
+    });
+    let page = output.into_inner().unwrap();
+    assert!(page.complete);
+    if report.region.steam() == "ua" {
+        let prices: Vec<_> = page.listings().map(|offer| offer.cost.as_str()).collect();
+        let uah = prices.iter().filter(|cost| cost.contains('₴')).count();
+        assert!(
+            uah > 0
+                && prices
+                    .iter()
+                    .all(|cost| !cost.contains('€') && !cost.contains("EUR"))
+        );
+        println!(
+            "Steam prices in UAH: {uah} of {} including unpriced and free games",
+            prices.len()
+        );
+    }
+    assert!(!page.best.iter().any(|o| matches!(
+        o.name.as_str(),
+        "Steam Deck" | "Steam Machine" | "Steam Frame"
+    )));
+    assert!(!page.listings().any(|o| o.intro.contains(['\n', '\r'])));
+    println!(
+        "Steam regional deals {}, seasonal = {}, Epic discounts {}, events {}",
+        page.sale.len(),
+        page.seasonal,
+        page.epic_sales.len(),
+        page.events.len()
+    );
+    println!("Epic public offers: {}", page.epic.len());
+    let badge = report
+        .games
+        .iter()
+        .find(|g| g.key == "arc")
+        .and_then(|g| g.awards.first())
+        .unwrap();
+    assert!(
+        badge.image.is_some()
+            || badge
+                .remote
+                .as_ref()
+                .and_then(|u| super::library::network::image_cache(u))
+                .is_some()
+    );
+    println!(
+        "Steam store {} offers, {} new, {} ranks, {} news",
+        page.offers.len(),
+        page.new.len(),
+        page.chart.len(),
+        articles.len()
+    );
+    assert!(!page.chart.is_empty());
+    assert!(page
+        .chart
+        .iter()
+        .all(
+            |rank| super::library::network::release_window(super::library::now())
+                .contains(&rank.released)
+        ));
+    println!(
+        "Newest chart, first 3: {:?}",
+        page.chart
+            .iter()
+            .take(3)
+            .map(|r| (&r.offer.name, &r.date))
+            .collect::<Vec<_>>()
+    );
+    assert!(!page.offers.is_empty());
+    assert!(!articles.is_empty());
+    assert!(report.drives.values().all(|(total, free)| free <= total));
+    assert!(super::library::network::friends(0).is_none());
+}
+#[test]
+fn platform_links_do_not_execute_commands() {
+    use super::{library::launch_url, Target};
+    assert_eq!(
+        launch_url(&Target::Steam(730), true).as_deref(),
+        Some("steam://run/730")
+    );
+    assert_eq!(
+        launch_url(&Target::Steam(730), false).as_deref(),
+        Some("steam://install/730")
+    );
+    assert_eq!(
+        launch_url(&Target::Epic("fn:game:app".into()), true).as_deref(),
+        Some("com.epicgames.launcher://apps/fn%3Agame%3Aapp?action=launch&silent=true")
+    );
+    assert_eq!(launch_url(&Target::File("my game.exe".into()), true), None);
+}
+
+#[test]
+fn library_merges_and_disk_usage() {
+    use super::{library::*, Launch, Target};
+    let mut list = catalog();
+    let slot = index(
+        &mut list,
+        1808500,
+        "ARC Raiders",
+        Store::Steam,
+        "steam:1808500".into(),
+    );
+    attach(
+        &mut list[slot],
+        Launch {
+            target: Target::Steam(1808500),
+            dir: r"C:\Games\ARC".into(),
+            bytes: 34 * GB,
+        },
+    );
+    let other = index(&mut list, 0, "Arc-Raiders", Store::Epic, "epic:arc".into());
+    assert_eq!(slot, other);
+    attach(
+        &mut list[other],
+        Launch {
+            target: Target::Epic("arc".into()),
+            dir: r"D:\Games\ARC".into(),
+            bytes: 35 * GB,
+        },
+    );
+    assert_eq!(bytes(&list[slot], 'D'), 35 * GB);
+    assert_eq!(bytes(&list[slot], '*'), 69 * GB);
+    assert_eq!(bytes(&list[slot], 'C'), 34 * GB);
+}
+
+#[gpui::test]
+fn shelf_order_and_membership(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        use super::Cmd;
+        a.act(A::Ui(Cmd::MoveShelf(3, -1)), cx);
+        a.drop_game(3, 4, 3, Some(0));
+        assert_eq!(a.studio.shelves[3].items[0], 4);
+        a.act(A::Ui(Cmd::Member(3, 4)), cx);
+        assert!(!a.studio.shelves[3].items.contains(&4));
+        a.studio.only_favorites = true;
+        assert!(a.results().iter().all(|i| a.games[*i].favorite));
+    })
+}
+
+#[gpui::test]
+fn preview_navigation(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut view = Launcher::new(focus, Instant::now());
+        view.snapshot = None;
+        view.motion = false;
+        view
+    });
+    let sz = ui.update(|w, _| w.viewport_size());
+    let h = f32::from(sz.height);
+    let (nav, step) = super::view::navigation(h);
+    let nav_y = nav + step * 1.5;
+    ui.simulate_click(point(px(84.), px(nav_y)), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.page == P::Games));
+    ui.simulate_event(ScrollEvent {
+        position: point(px(452.), px(332.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-270.))),
+        ..Default::default()
+    });
+    assert!(app.read_with(ui, |a, _| a.scroll > 0.));
+    ui.simulate_keystrokes("ctrl-k a l a n");
+    assert_eq!(app.read_with(ui, |a, _| a.results()), vec![5]);
+    ui.simulate_keystrokes("enter");
+    assert!(app.read_with(ui, |a, _| a.page == P::Game(5)));
+    ui.simulate_click(point(px(84.), px(nav_y)), Modifiers::default());
+    let width = f32::from(sz.width);
+    let pad = app.read_with(ui, |a, _| a.studio.pad);
+    ui.simulate_click(point(px(width - pad - 264.), px(60.)), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.popup == D::Add));
+    ui.simulate_keystrokes("a l a n space w a k e space i i enter");
+    assert!(app.read_with(ui, |a, _| a.page == P::Game(23)
+        && a.games[23].store == Store::Local));
+}
+#[gpui::test]
+fn simulated_disk_changes(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        let c = a.usage('C');
+        let total = a.usage('*');
+        a.act(A::Move(0, 'C'), cx);
+        assert_eq!(a.usage('C'), c + a.games[0].gb);
+        assert_eq!(a.usage('*'), total);
+        a.act(A::Delete(0), cx);
+        assert_eq!(a.usage('C'), c);
+        assert_eq!(a.usage('*'), total - a.games[0].gb);
+        assert!(a.games[0].owned);
+    });
+}
+
+#[gpui::test]
+fn desktop_sizes_and_controls(cx: &mut TestAppContext) {
+    use super::view::{self, home};
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        let mut a = Launcher::new(handle, Instant::now());
+        a.rt = super::runtime::Runtime::preview();
+        a.motion = false;
+        a.snapshot = None;
+        a
+    });
+    let pos = |x: f32, y: f32| point(px(x), px(y));
+    for (width, height) in [
+        (920., 600.),
+        (960., 660.),
+        (1024., 640.),
+        (1280., 720.),
+        (1366., 768.),
+        (1440., 900.),
+        (1680., 1080.),
+        (1920., 1080.),
+    ] {
+        ui.simulate_resize(gpui::size(px(width), px(height)));
+        ui.run_until_parked();
+        let h = height;
+        let side = view::sidebar_width(width);
+        let (pad, hero) = app.read_with(ui, |a, _| (a.studio.pad, a.studio.hero));
+        let [_, top, w, hh] = hero;
+        let x = side + pad;
+        assert!(
+            (x + w + pad - width).abs() < 1.,
+            "wrong viewport {width} {w}"
+        );
+        let (cols, cw, gap) = home::grid(w, h);
+        let y = top + hh + home::shelf_gap(h);
+        assert!(
+            y + home::tile_height(w, h) + 55. <= h + 1.,
+            "clipped tiles at {width} x {h}, bottom {}",
+            y + home::tile_height(w, h) + 55.
+        );
+        assert!((cw * cols as f32 + gap * (cols - 1) as f32 - w).abs() < 1.);
+        ui.simulate_click(
+            pos(x + cw * 1.5 + gap, y + home::tile_height(w, h) * 0.5),
+            Modifiers::default(),
+        );
+        assert_eq!(app.read_with(ui, |a, _| a.slide), 1);
+        ui.simulate_keystrokes("left");
+        let current = app.read_with(ui, |a, _| a.current());
+        ui.simulate_click(pos(x + w * 0.55, top + hh * 0.41), Modifiers::default());
+        assert!(app.read_with(ui, |a, _| a.page == P::Game(current)));
+        ui.simulate_keystrokes("end");
+        assert!(app.read_with(ui, |a, _| a.scroll == a.limit && a.limit > 0.));
+        assert!(app.read_with(ui, |a, _| a.demo));
+        ui.simulate_click(pos(x + 265., 20.), Modifiers::default());
+        assert!(
+            app.read_with(ui, |a, _| a.popup == D::Play(current)),
+            "docked play at {width}"
+        );
+        ui.simulate_keystrokes("escape");
+        ui.simulate_click(pos(x + 12., 44.), Modifiers::default());
+        assert!(
+            app.read_with(ui, |a, _| a.page == P::Home),
+            "sticky back at {width}"
+        );
+        let second = pos(x + cw * 1.5 + gap, y + home::tile_height(w, h) * 0.5);
+        ui.simulate_click(second, Modifiers::default());
+        assert!(
+            app.read_with(ui, |a, _| a.page == P::Home && a.slide == 1),
+            "select second card on {width} {height}, slide {}, page home {}",
+            app.read_with(ui, |a, _| a.slide),
+            app.read_with(ui, |a, _| a.page == P::Home)
+        );
+        ui.simulate_click(second, Modifiers::default());
+        assert!(app.read_with(ui, |a, _| matches!(a.page,P::Game(i) if i!=current)));
+        ui.simulate_keystrokes("escape");
+        ui.simulate_keystrokes("left");
+        assert!(app.read_with(ui, |a, _| a.page == P::Home && a.slide == 0));
+        let (nav, step) = view::navigation(h);
+        for (n, page) in [
+            (1, P::Games),
+            (2, P::Shop),
+            (3, P::Friends),
+            (4, P::Storage),
+            (0, P::Home),
+        ] {
+            ui.simulate_click(
+                pos(78., nav + step * (n as f32 + 0.5)),
+                Modifiers::default(),
+            );
+            assert!(
+                app.read_with(ui, |a, _| a.page == page),
+                "nav {n} at {width}"
+            );
+            if page == P::Shop {
+                ui.simulate_keystrokes("left");
+                assert_eq!(app.read_with(ui, |a, _| a.studio.spotlight), 5);
+                ui.simulate_keystrokes("right");
+                assert_eq!(app.read_with(ui, |a, _| a.studio.spotlight), 0);
+            }
+            ui.simulate_keystrokes("end");
+            assert!(app.read_with(ui, |a, _| a.scroll == a.limit && a.limit.is_finite()));
+            ui.simulate_keystrokes("home");
+            assert_eq!(app.read_with(ui, |a, _| a.scroll), 0.);
+        }
+        ui.simulate_click(pos(72., h - 44.), Modifiers::default());
+        assert!(app.read_with(ui, |a, _| a.page == P::Showcase));
+        let pad = app.read_with(ui, |a, _| a.studio.pad);
+        ui.simulate_click(pos(width - pad - 104., 61.), Modifiers::default());
+        assert!(app.read_with(ui, |a, _| a.popup == D::Profile));
+        ui.simulate_keystrokes("escape");
+        ui.simulate_keystrokes("escape");
+    }
+}
+
+#[gpui::test]
+fn multiple_sources_and_cached_presence(cx: &mut TestAppContext) {
+    use super::{library, Launch, Target};
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, _| {
+        let mut r = library::Report {
+            games: library::catalog(),
+            ..Default::default()
+        };
+        let id = library::index(
+            &mut r.games,
+            0,
+            "Two Islands",
+            Store::Epic,
+            "epic:two".into(),
+        );
+        library::attach(
+            &mut r.games[id],
+            Launch {
+                target: Target::Epic("two".into()),
+                dir: r"D:\Epic\Two".into(),
+                bytes: 1000,
+            },
+        );
+        r.games[id].favorite = true;
+        let mut online = library::catalog();
+        let j = library::index(
+            &mut online,
+            317121,
+            "Two-Islands",
+            Store::Steam,
+            "steam:317121".into(),
+        );
+        library::attach(
+            &mut online[j],
+            Launch {
+                target: Target::Steam(317121),
+                dir: Default::default(),
+                bytes: 0,
+            },
+        );
+        a.apply_report(r);
+        a.merge_steam(online.remove(j));
+        assert_eq!(a.results(), vec![id]);
+        assert!(a.games[id].favorite);
+        assert_eq!(
+            a.games[id].platforms().collect::<Vec<_>>(),
+            vec![Store::Epic, Store::Steam]
+        );
+        a.filter = Some(Store::Steam);
+        assert_eq!(a.results(), vec![id]);
+        a.installed = true;
+        assert!(a.results().is_empty());
+        a.filter = Some(Store::Epic);
+        assert_eq!(a.results(), vec![id]);
+        let mut friend = super::runtime::Runtime::preview().contacts.remove(0);
+        friend.store = Store::Epic;
+        friend.game = "Two-Islands".into();
+        friend.availability = super::Availability::Online;
+        a.rt.contacts.push(friend);
+        assert_eq!(a.contact_game(0), Some(id));
+        assert_eq!(a.players(&a.games[id]).collect::<Vec<_>>(), vec![0]);
+    });
+}
+
+#[gpui::test]
+fn refresh_keeps_location_and_defers_while_busy(cx: &mut TestAppContext) {
+    use super::library;
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, _| {
+        let make = |prefix: bool| {
+            let mut r = library::Report {
+                games: library::catalog(),
+                user: 42,
+                ..Default::default()
+            };
+            if prefix {
+                library::index(&mut r.games, 0, "Other Title", Store::Local, "other".into());
+            }
+            let i = library::index(
+                &mut r.games,
+                0,
+                "Selected Title",
+                Store::Local,
+                "selected".into(),
+            );
+            r.games[i].owned = true;
+            (r, i)
+        };
+        let (first, i) = make(false);
+        a.apply_report(first);
+        a.goto(P::Game(i));
+        a.scroll = 120.;
+        a.target = 120.;
+        let ticket = a.refresh_ticket().unwrap();
+        a.popup = D::Profile;
+        assert!(a.refresh_ticket().is_none());
+        a.popup = D::None;
+        a.rt.playing.insert("selected".into());
+        assert!(a.refresh_ticket().is_none());
+        a.rt.playing.clear();
+        a.studio.rearrange = true;
+        assert!(a.refresh_ticket().is_none());
+        a.studio.rearrange = false;
+        let (second, j) = make(true);
+        assert_ne!(i, j);
+        a.apply_report(second);
+        assert_ne!(a.refresh_ticket().unwrap(), ticket);
+        assert!(a.page == P::Game(j));
+        assert_eq!(a.scroll, 120.);
+        assert_eq!(a.target, 120.);
+        assert_eq!(a.history.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn reorder_search_and_many_shelves(cx: &mut TestAppContext) {
+    use super::Cmd;
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        let mut a = Launcher::new(handle, Instant::now());
+        a.snapshot = None;
+        a.motion = false;
+        a.goto(P::Games);
+        a
+    });
+    ui.simulate_resize(gpui::size(px(920.), px(600.)));
+    app.update(ui, |a, cx| {
+        a.goto(P::Games);
+        let all = a
+            .studio
+            .shelves
+            .iter()
+            .position(|s| s.special == 2)
+            .unwrap();
+        a.drop_game(all, 6, all, Some(0));
+        for n in 0..15 {
+            a.input = format!("Подборка {n}");
+            a.act(A::Ui(Cmd::Create), cx);
+        }
+        assert_eq!(a.studio.shelves.len(), 20);
+        a.act(A::Show(D::Albums(6)), cx);
+    });
+    ui.run_until_parked();
+    ui.simulate_event(ScrollEvent {
+        position: point(px(463.), px(356.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-500.))),
+        ..Default::default()
+    });
+    assert_eq!(app.read_with(ui, |a, _| a.target), 0.);
+    ui.simulate_keystrokes("escape ctrl-k a l a n");
+    assert!(app.read_with(ui, |a, _| !a.studio.rearrange && a.results() == vec![5]));
+    ui.simulate_keystrokes("escape");
+    app.update(ui, |a, cx| {
+        a.act(A::List, cx);
+        assert_eq!(a.results()[0], 6);
+    });
+}
+
+#[gpui::test]
+fn list_folders_allow_batch_selection_reorder_and_open(cx: &mut TestAppContext) {
+    use super::Cmd;
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        let mut a = Launcher::new(handle, Instant::now());
+        a.snapshot = None;
+        a.motion = false;
+        a.goto(P::Games);
+        a.list = true;
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1120.), px(720.)));
+    ui.run_until_parked();
+    let n = app.update(ui, |a, cx| {
+        a.input = "С друзьями".into();
+        a.act(A::Ui(Cmd::Create), cx);
+        let D::FolderContents(n) = a.popup else {
+            panic!("new folder did not open")
+        };
+        for id in [0, 1, 2, 3, 3] {
+            a.act(A::Ui(Cmd::Member(n, id)), cx);
+        }
+        assert_eq!(a.studio.shelves[n].items, [0, 1, 2]);
+        a.drop_game(n, 0, n, Some(2));
+        assert_eq!(a.studio.shelves[n].items, [1, 0, 2]);
+        a.act(A::Dismiss, cx);
+        a.act(A::Ui(Cmd::ChangeView), cx);
+        assert!(a.list && a.studio.flat);
+        a.act(A::Ui(Cmd::ChangeView), cx);
+        assert!(a.list && !a.studio.flat);
+        a.act(A::Ui(Cmd::FoldAll(true)), cx);
+        assert!(a.studio.shelves.iter().all(|s| s.folded));
+        n
+    });
+    ui.run_until_parked();
+    let y = 209. + n as f32 * 38.;
+    ui.simulate_click(point(px(360.), px(y)), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| !a.studio.shelves[n].folded));
+    ui.simulate_click(point(px(360.), px(y + 75.)), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.page == P::Game(1)));
+}
+
+#[gpui::test]
+fn empty_library_profile_and_real_store_filters(cx: &mut TestAppContext) {
+    use super::library;
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        let mut a = Launcher::new(handle, Instant::now());
+        a.snapshot = None;
+        a.demo = false;
+        a.apply_report(library::Report {
+            games: library::catalog(),
+            ..Default::default()
+        });
+        a.motion = false;
+        // A ready empty store prevents any network calls in this test.
+        a.rt.shop = Some(library::network::Storefront {
+            complete: true,
+            ..Default::default()
+        });
+        a
+    });
+    ui.simulate_resize(gpui::size(px(920.), px(600.)));
+    ui.run_until_parked();
+    let [_, top, _, height] = app.read_with(ui, |a, _| a.studio.hero);
+    let pos = |x: f32, y: f32| point(px(x), px(y));
+    ui.simulate_click(pos(366., top + 0.65 * height + 24.), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.page == P::Games && a.results().is_empty()));
+    ui.simulate_click(pos(355., 338.), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.popup == D::Profile
+        && !a.rt.live
+        && !a.rt.epic_live));
+    ui.simulate_keystrokes("escape");
+    app.update(ui, |a, cx| {
+        a.act(A::Go(P::Shop), cx);
+    });
+    ui.simulate_keystrokes("pagedown");
+    let offset = app.read_with(ui, |a, _| a.scroll);
+    assert!(offset > 0.);
+    for store in [Some(Store::Steam), Some(Store::Epic), None] {
+        app.update(ui, |a, cx| a.act(A::StoreFilter(store), cx));
+        ui.run_until_parked();
+        assert_eq!(app.read_with(ui, |a, _| a.scroll), offset);
+    }
+    for page in [P::Storage, P::Friends, P::Stats, P::Home] {
+        app.update(ui, |a, cx| a.act(A::Go(page), cx));
+        ui.run_until_parked();
+        assert!(app.read_with(ui, |a, _| a.page == page
+            && a.scroll == 0.
+            && a.limit.is_finite()));
+    }
+}
+
+#[gpui::test]
+fn source_selection_survives_reordering(cx: &mut TestAppContext) {
+    use super::{library, Cmd, Launch, Target};
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        let steam = Target::Steam(a.games[0].steam);
+        let epic = Target::Epic("epic".into());
+        let local = Target::File("local.exe".into());
+        let source = |target| Launch {
+            target,
+            dir: r"D:\Example".into(),
+            bytes: 64,
+        };
+        a.games[0].sources = vec![
+            source(steam.clone()),
+            source(epic.clone()),
+            source(local.clone()),
+        ];
+        a.act(A::Ui(Cmd::Primary(0, 1)), cx);
+        assert_eq!(a.games[0].store, Store::Epic);
+        let saved = serde_json::to_string(&a.rt.prefs).unwrap();
+        let prefs: library::Prefs = serde_json::from_str(&saved).unwrap();
+        a.games[0].sources = vec![
+            source(local.clone()),
+            source(steam.clone()),
+            source(epic.clone()),
+        ];
+        prefs.restore_source(&mut a.games[0]);
+        assert_eq!(a.games[0].sources[0].target, epic);
+        a.games[0].sources = vec![source(steam.clone()), source(local)];
+        prefs.restore_source(&mut a.games[0]);
+        assert_eq!(a.games[0].sources[0].target, steam);
+    });
+}
+
+#[gpui::test]
+fn reduced_motion_and_card_return(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        a.goto(P::Games);
+        a.scroll = 144.;
+        a.target = 144.;
+        let origin = [84., 206., 210., 315.];
+        a.open_game(0, origin);
+        let flight = a.studio.flight.unwrap();
+        assert_eq!(flight.from, origin);
+        assert!(flight.old == P::Games && flight.game == 0);
+        a.act(A::Back, cx);
+        assert!(a.studio.flight.is_none() && a.scroll == 144.);
+        a.act(A::ToggleMotion, cx);
+        a.open_game(0, origin);
+        assert!(a.page == P::Game(0) && a.studio.flight.is_none());
+    });
+}
+
+#[gpui::test]
+fn deadlock_steam_presence_selects_home_banner_without_recording_a_second_session(
+    cx: &mut TestAppContext,
+) {
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.motion = false;
+        a.slide = 2;
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    let deadlock = app.update(ui, |a, cx| {
+        let i = a.index("deadlock");
+        let minutes = a.games[i].time;
+        a.games[0].stamp = u64::MAX;
+        let uid = a.games[i].uid.clone();
+        a.rt.starting.insert(uid.clone());
+        a.rt.playing.insert(uid.clone());
+        assert_eq!(a.hero_status(&a.games[i]), "ИГРА ЗАПУСКАЕТСЯ");
+        assert!(!a.is_playing(&a.games[i]));
+        a.rt.starting.remove(&uid);
+        assert!(a.is_playing(&a.games[i]));
+        a.rt.playing.remove(&uid);
+        assert!(a.set_steam_game(1422450));
+        assert_eq!(a.current(), i);
+        assert_eq!(a.hero_status(&a.games[i]), "ВЫ СЕЙЧАС В ИГРЕ");
+        assert!(!a.is_playing(&a.games[0]));
+        assert!(a.rt.playing.is_empty() && a.rt.prefs.played.is_empty());
+        assert_eq!(a.games[i].time, minutes);
+        cx.notify();
+        i
+    });
+    ui.run_until_parked();
+    let (x, y) = app.read_with(ui, |a, _| {
+        let [_, top, _, h] = a.studio.hero;
+        let side = super::view::sidebar_width(1366.);
+        (side + a.studio.pad + 64., top + h * 0.742 + 22.)
+    });
+    ui.simulate_click(point(px(x), px(y)), Modifiers::default());
+    app.update(ui, |a, cx| {
+        assert!(a.page == P::Game(deadlock) && a.popup == D::None);
+        a.act(A::Back, cx);
+        a.act(A::Slide(1), cx);
+        assert!(!a.set_steam_game(1422450));
+        assert_eq!(a.slide, 1);
+        assert!(a.set_steam_game(0));
+        assert_eq!(a.hero_status(&a.games[deadlock]), "ПРОДОЛЖИТЬ ИГРУ");
+        assert!(a.rt.playing.is_empty());
+    });
+}
+
+#[gpui::test]
+fn transition_frames_from_cover_and_home_banner(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    for cover in [true, false] {
+        let i = app.update(ui, |a, _| {
+            let origin = if cover {
+                [12., 389., 170., 255.]
+            } else {
+                a.studio.hero
+            };
+            let game = if cover {
+                a.index("deadlock")
+            } else {
+                a.current()
+            };
+            a.open_game(game, origin);
+            game
+        });
+        for t in [0., 0.1, 0.37, 0.65, 0.92, 1.] {
+            app.update(ui, |a, cx| {
+                a.studio.freeze = Some(t);
+                cx.notify();
+            });
+            ui.run_until_parked();
+            app.read_with(ui, |a, _| {
+                assert!(a.page == P::Game(i));
+                assert_eq!(a.studio.flight.is_some(), t < 1.);
+                assert_eq!(a.studio.progress, t);
+                assert!(a.limit.is_finite() && a.limit > 0.);
+            });
+        }
+        app.update(ui, |a, cx| {
+            if !cover {
+                a.scroll = 318.;
+                a.target = a.scroll;
+            }
+            a.studio.freeze = Some(1.);
+            a.act(A::Back, cx);
+            assert!(a.studio.flight.is_some_and(|f| f.closing && f.game == i));
+        });
+        for t in [1., 0.85, 0.42, 0.1, 0.] {
+            app.update(ui, |a, cx| {
+                a.studio.freeze = Some(t);
+                cx.notify();
+            });
+            ui.run_until_parked();
+            app.read_with(ui, |a, _| {
+                assert!(a.page == P::Home && a.scroll == 0.);
+                assert_eq!(a.studio.flight.is_some(), t > 0.);
+            });
+        }
+        app.update(ui, |a, _| a.studio.freeze = None);
+    }
+}
+
+#[gpui::test]
+fn returning_mid_animation_keeps_position_and_dialog_closes_gradually(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    ui.run_until_parked();
+    app.update(ui, |a, cx| {
+        a.open_game(a.current(), a.studio.hero);
+        a.studio.progress = 0.39;
+        a.act(A::Back, cx);
+        assert!(a.studio.flight.unwrap().closing);
+        assert_eq!(a.studio.progress, 0.39);
+        a.studio.cancel_motion();
+        a.popup = D::Profile;
+        a.studio.shown_popup = D::Profile;
+        a.studio.popup_enter = 1.;
+        a.act(A::Dismiss, cx);
+    });
+    ui.run_until_parked();
+    app.read_with(ui, |a, _| {
+        assert!(a.popup == D::None && a.studio.shown_popup == D::Profile);
+        assert!(a.studio.popup_enter < 1.);
+    });
+}
+
+#[gpui::test]
+fn game_and_home_accept_clicks_while_the_art_settles(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    let side = super::view::sidebar_width(1366.);
+    let (game, origin, left, initial) = app.update(ui, |a, cx| {
+        assert!(a.demo);
+        let id = a.current();
+        let origin = a.studio.hero;
+        a.open_game(id, origin);
+        a.studio.freeze = Some(0.86);
+        cx.notify();
+        (id, origin, side + a.studio.pad, a.games[id].favorite)
+    });
+    ui.run_until_parked();
+    let fav = point(px(left + 207.), px(768. * 0.45 - 6.));
+    ui.simulate_click(fav, Modifiers::default());
+    app.update(ui, |a, cx| {
+        assert!(a.studio.flight.is_some());
+        assert_ne!(a.games[game].favorite, initial);
+        a.act(A::Back, cx);
+        a.studio.freeze = Some(0.10);
+    });
+    ui.run_until_parked();
+    let [_, top, w, h] = origin;
+    let (_, cw, gap) = super::view::home::grid(w, 768.);
+    let next = point(px(left + cw * 1.5 + gap), px(top + h + 75.));
+    ui.simulate_click(next, Modifiers::default());
+    app.read_with(ui, |a, _| {
+        assert!(a.studio.flight.is_some_and(|f| f.closing));
+        assert_eq!(a.slide, 1);
+    });
+}
+
+#[gpui::test]
+fn returning_to_a_home_card_then_reopening_it_keeps_both_position_and_velocity(
+    cx: &mut TestAppContext,
+) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    let (id, origin, click) = app.update(ui, |a, cx| {
+        let [_, y, w, h] = a.studio.hero;
+        let (_, cw, _) = super::view::home::grid(w, 768.);
+        let id = a.current();
+        let top = y + h + super::view::home::shelf_gap(768.);
+        let origin = a.studio.hero;
+        let click = point(
+            px(super::view::sidebar_width(1366.) + a.studio.pad + cw * 0.5),
+            px(top + 50.),
+        );
+        a.open_game(id, origin);
+        a.studio.progress = 1.;
+        a.go_back();
+        a.studio.freeze = Some(0.07);
+        cx.notify();
+        (id, origin, click)
+    });
+    ui.run_until_parked();
+    app.update(ui, |a, _| {
+        assert!(a.studio.flight.unwrap().closing);
+        assert_eq!(a.studio.flight.unwrap().from, origin);
+    });
+    ui.simulate_click(click, Modifiers::default());
+    app.read_with(ui, |a, _| {
+        let flight = a.studio.flight.unwrap();
+        assert!(a.page == P::Game(id) && !flight.closing);
+        assert_eq!(flight.start, 0.07);
+    });
+    // The test renderer freezes the pose and zeroes velocity on every paint.
+    // Send both reversals before it paints again to verify momentum separately.
+    app.update(ui, |a, _| {
+        a.studio.progress = 0.42;
+        a.studio.flight_velocity = 7.;
+        a.go_back();
+        assert_eq!(a.studio.flight.unwrap().start_velocity, 7.);
+        a.studio.progress = 0.07;
+        a.studio.flight_velocity = -1.65;
+        a.open_game(id, origin);
+        assert_eq!(a.studio.flight.unwrap().start_velocity, -1.65);
+    });
+}
+
+#[gpui::test]
+fn scrolling_starts_while_opening_is_still_decelerating(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    app.update(ui, |a, cx| {
+        a.open_game(a.current(), a.studio.hero);
+        a.studio.freeze = Some(0.90);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    ui.simulate_event(ScrollEvent {
+        position: point(px(450.), px(340.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        ..Default::default()
+    });
+    app.update(ui, |a, cx| {
+        assert!(a.target > 0., "scroll input lost, limit = {}", a.limit);
+        a.last_frame -= std::time::Duration::from_millis(16);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    app.read_with(ui, |a, _| {
+        assert!(a.studio.flight.is_some());
+        assert!(
+            a.scroll > 0.,
+            "blocked at {}, target {}",
+            a.studio.progress,
+            a.target
+        );
+    });
+}
+
+#[gpui::test]
+fn right_click_and_direct_card_drag(cx: &mut TestAppContext) {
+    use gpui::MouseButton::*;
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.snapshot = None;
+        a.motion = false;
+        a.goto(P::Games);
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1520.), px(860.)));
+    ui.run_until_parked();
+    let first = point(px(305.), px(315.));
+    let second = point(px(510.), px(315.));
+    ui.simulate_mouse_down(first, Right, Modifiers::default());
+    ui.simulate_mouse_up(first, Right, Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.popup == D::Context(1)));
+    app.update(ui, |a, cx| a.act(A::Back, cx));
+    ui.run_until_parked();
+    ui.simulate_mouse_down(second, Left, Modifiers::default());
+    ui.simulate_mouse_move(point(px(471.), px(315.)), Left, Modifiers::default());
+    ui.simulate_mouse_move(first, Left, Modifiers::default());
+    ui.simulate_mouse_up(first, Left, Modifiers::default());
+    ui.run_until_parked();
+    app.read_with(ui, |a, _| {
+        assert!(a.page == P::Games);
+        let ids: Vec<_> = a.studio.shelves[0]
+            .items
+            .iter()
+            .copied()
+            .filter(|&i| a.games[i].favorite)
+            .collect();
+        assert_eq!(&ids[..2], &[2, 1]);
+    });
+}
+
+#[gpui::test]
+fn selected_spotlight_opens_details(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.snapshot = None;
+        a.motion = false;
+        a.goto(P::Shop);
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1520.), px(860.)));
+    ui.run_until_parked();
+    let id = app.read_with(ui, |a, _| a.spotlight().unwrap());
+    assert_eq!(id, 6);
+    ui.simulate_click(point(px(306.), px(428.)), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.page == P::Game(id)));
+}
+
+#[gpui::test]
+fn hidden_sync_startup_and_cancel(cx: &mut TestAppContext) {
+    use super::{library, Cmd, GameAction::*};
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        let mut report = library::Report {
+            games: super::fixtures::library(),
+            ..Default::default()
+        };
+        report.hidden_steam.insert(a.games[6].steam);
+        report.prefs.start_page = 1;
+        a.apply_report(report);
+        assert!(a.page == P::Games);
+        assert_eq!(
+            a.studio
+                .shelves
+                .iter()
+                .map(|s| s.special)
+                .collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
+        assert!(!a.results().contains(&6));
+        assert!(!a.spotlights().contains(&6));
+        a.act(A::Ui(Cmd::Game(2, Hide)), cx);
+        assert!(!a.results().contains(&2) && !a.featured().contains(&2));
+        a.act(A::Ui(Cmd::Game(2, Restore)), cx);
+        assert!(a.results().contains(&2));
+        let key = a.games[2].uid.clone();
+        a.rt.starting.insert(key.clone());
+        a.rt.playing.insert(key.clone());
+        a.rt.pending.insert(key.clone(), 3);
+        assert_eq!(a.hero_status(&a.games[2]), "ИГРА ЗАПУСКАЕТСЯ");
+        a.act(A::Ui(Cmd::Game(2, Cancel)), cx);
+        assert!(
+            !a.rt.starting.contains(&key)
+                && !a.rt.playing.contains(&key)
+                && !a.rt.pending.contains_key(&key)
+        );
+        a.rt.playing.insert(key.clone());
+        a.act(A::Ui(Cmd::Game(2, Cancel)), cx);
+        assert!(a.rt.playing.contains(&key));
+    });
+}
+
+#[gpui::test]
+fn choose_platform_every_time_until_installed(cx: &mut TestAppContext) {
+    use super::{library, Cmd, Launch, Target};
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        let id = library::index(
+            &mut a.games,
+            999999,
+            "Unlisted Adventure",
+            Store::Steam,
+            "steam:999999".into(),
+        );
+        for target in [Target::Steam(999999), Target::Epic("ns:item:game".into())] {
+            library::attach(
+                &mut a.games[id],
+                Launch {
+                    dir: Default::default(),
+                    bytes: 0,
+                    target,
+                },
+            );
+        }
+        assert!(a.needs_choice(id));
+        a.demo = false;
+        a.act(A::Go(P::Game(id)), cx);
+        assert!(a.popup == D::Choose(id, false));
+        a.demo = true;
+        a.act(A::Ui(Cmd::SelectSource(id, 1, false)), cx);
+        assert!(a.page == P::Game(id) && a.games[id].store == Store::Epic);
+        a.execute(id, cx);
+        assert!(a.popup == D::Choose(id, true));
+        a.games[id].sources[0].dir = "D:/sample".into();
+        assert!(!a.needs_choice(id));
+    });
+}
+#[test]
+#[ignore = "Read-only public store queries"]
+fn public_store_search() {
+    let dbd = super::library::search::find("Dead by Daylight", Default::default());
+    assert!(dbd
+        .rows
+        .iter()
+        .any(|r| r.epic && r.steam.as_ref().is_some_and(|s| s.0 == 381210)));
+    let aw = super::library::search::find("Alan Wake 2", Default::default());
+    assert!(aw.steam_ok && aw.epic_ok);
+    assert!(aw.rows.iter().any(|r| r.epic && r.title == "Alan Wake 2"));
+    let cyber = super::library::search::find("Cyberpunk 2077", Default::default());
+    assert!(cyber
+        .rows
+        .iter()
+        .any(|r| r.epic && r.steam.as_ref().is_some_and(|s| s.0 == 1091500)));
+}
+
+#[gpui::test]
+fn game_links_and_installation_keep_dash_open(cx: &mut TestAppContext) {
+    use super::{
+        library,
+        studio::{Cmd, Link},
+        Launch, Target,
+    };
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        let i = a.index("dbd");
+        a.demo = false;
+        a.games[i].store = Store::Epic;
+        a.games[i].owned = false;
+        a.goto(P::Game(i));
+        assert_eq!(a.stores(i), (381210, true));
+        assert!(matches!(a.product(i), A::Show(D::Prices(_))));
+        a.rt.news.insert(381210, vec![]);
+        a.rt.matches.insert(
+            a.games[i].uid.clone(),
+            Some((381210, "dead-by-daylight".into())),
+        );
+        a.command(Cmd::Link(381210, Link::Store), cx);
+        assert!(a.page == P::Game(i));
+        assert_eq!(a.rt.opened, vec!["steam://store/381210"]);
+        library::attach(
+            &mut a.games[i],
+            Launch {
+                target: Target::Steam(381210),
+                dir: Default::default(),
+                bytes: 0,
+            },
+        );
+        for letter in ['C', 'D'] {
+            a.rt.steam_drives.insert(
+                letter,
+                (format!("{letter}:\\SteamLibrary").into(), 300 << 30),
+            );
+        }
+        a.execute_selected(i, cx);
+        assert!(a.popup == D::InstallDisk(i));
+        assert_eq!(a.rt.opened.len(), 1);
+        a.command(Cmd::InstallDisk(i, 'F'), cx);
+        assert_eq!(a.rt.opened.len(), 1);
+        a.command(Cmd::InstallDisk(i, 'D'), cx);
+        assert_eq!(a.rt.opened.last().unwrap(), "steam://install/381210");
+        assert!(a.page == P::Downloads && a.popup == D::None);
+    });
+}
+#[test]
+fn local_session_stats_migrate_and_survive_restart() {
+    use super::library::Play;
+    let mut p: Play = serde_json::from_str(r#"{"seconds":180}"#).unwrap();
+    p.record(86400, 10, true);
+    p.record(86430, 30, false);
+    p.record(16 * 86400, 15, true);
+    let restored: Play = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    assert_eq!(
+        (
+            restored.seconds,
+            restored.latest,
+            restored.longest,
+            restored.sessions
+        ),
+        (235, 15, 40, 2)
+    );
+    assert_eq!(restored.days.len(), 2);
+    p.record(94 * 86400, 1, true);
+    assert!(!p.days.contains_key(&1) && p.days.contains_key(&16));
+}
+#[gpui::test]
+fn scroll_thumb_follows_pointer_and_releases_outside(cx: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.snapshot = None;
+        a.motion = false;
+        a.goto(P::Games);
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1520.), px(860.)));
+    ui.run_until_parked();
+    ui.simulate_mouse_down(point(px(1511.), px(55.)), Left, Modifiers::default());
+    ui.simulate_mouse_move(point(px(1510.), px(640.)), Left, Modifiers::default());
+    ui.simulate_mouse_up(point(px(1200.), px(670.)), Left, Modifiers::default());
+    ui.run_until_parked();
+    let pos = app.read_with(ui, |a, _| a.scroll);
+    assert!(pos > 30.);
+    ui.simulate_mouse_move(point(px(1220.), px(100.)), Left, Modifiers::default());
+    assert_eq!(app.read_with(ui, |a, _| a.scroll), pos);
+}
+
+#[gpui::test]
+fn cancel_does_not_retarget_the_next_game(cx: &mut TestAppContext) {
+    use super::{library::downloads::Transfer, studio::Cmd, Target};
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        a.rt.transfers = vec![
+            Transfer::pending(Target::Steam(42), "One".into(), Some('C')),
+            Transfer::pending(Target::Steam(73), "Two".into(), Some('D')),
+        ];
+        a.command(Cmd::AskCancel(0), cx);
+        assert!(a.popup == D::CancelDownload);
+        a.rt.transfers.remove(0);
+        a.command(Cmd::ConfirmCancel, cx);
+        assert!(a.popup == D::None && !a.rt.transfer_busy && a.rt.transfers.len() == 1);
+        assert!(a.rt.transfer_msg.contains("изменилась"));
+    });
+}
+
+#[gpui::test]
+fn loved_uses_installs_first_and_only_in_window_activity(cx: &mut TestAppContext) {
+    use super::{library, HomeTab};
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, _| {
+        a.demo = false;
+        let at = 1717113600;
+        let from = *library::network::release_window(at).start();
+        for (i, g) in a.games.iter_mut().enumerate() {
+            g.uid = format!("game-{i}");
+            g.owned = i < 9;
+            g.favorite = matches!(i, 3 | 4 | 8);
+            g.stamp = match i {
+                2 => from,
+                3 | 4 | 5 => from - 1,
+                8 => 0,
+                _ => at - 100,
+            };
+            g.drive = if i == 0 || i == 4 { '-' } else { 'C' };
+            g.time = 100000;
+            g.recent = if i == 0 { 2000 } else { 0 };
+        }
+        a.games[1].recent = 10;
+        a.games[1].time = 10;
+        a.games[5].recent = 999;
+        a.rt.prefs
+            .played
+            .entry("game-2".into())
+            .or_default()
+            .days
+            .insert(at / 86400 - 60, 1200);
+        a.rt.prefs
+            .played
+            .entry("game-1".into())
+            .or_default()
+            .days
+            .insert(at / 86400 - 95, 10000000);
+        a.rt.prefs.hidden.insert("game-6".into());
+        a.rt.prefs.private.insert("game-7".into());
+        let rank = a.home_ids(HomeTab::Loved, at);
+        assert_eq!(rank, vec![2, 1, 3, 8, 0, 4]);
+        for g in &mut a.games {
+            g.drive = '-';
+        }
+        assert_eq!(a.home_ids(HomeTab::Loved, at)[0], 0);
+    });
+}
+
+#[gpui::test]
+fn home_tabs_stats_and_picker_are_operable(cx: &mut TestAppContext) {
+    use super::HomeTab;
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        window.focus(&a.focus, cx);
+        a.rt = super::runtime::Runtime::preview();
+        a.motion = false;
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    let (x, w, tabs) = app.read_with(ui, |a, _| {
+        (
+            super::view::sidebar_width(1366.) + a.studio.pad,
+            a.studio.hero[2],
+            a.studio.hero[3] - 4.,
+        )
+    });
+    let p = |left, top| point(px(x + left), px(top));
+    ui.simulate_click(p(160., tabs), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.studio.home_tab == HomeTab::Loved
+        && a.games[a.current()].installed()));
+    ui.simulate_click(p(280., tabs), Modifiers::default());
+    assert!(
+        app.read_with(ui, |a, _| a.studio.home_tab == HomeTab::Friends
+            && a.players(&a.games[a.current()]).count() > 0)
+    );
+    ui.simulate_click(p(62., 50.), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.scroll > 100. && a.page == P::Home));
+    ui.simulate_keystrokes("home");
+    ui.simulate_click(p(w - 70., tabs), Modifiers::default());
+    assert!(app.read_with(ui, |a, _| a.scroll == a.limit && a.scroll > 100.));
+}
+#[gpui::test]
+fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
+    use super::{
+        library::{
+            self,
+            network::{EpicSale, FreeGame, Offer, Storefront},
+            search::Match,
+        },
+        Cmd, Link, Product, Route,
+    };
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        a.motion = false;
+        let offer = |id, name: &str, epic| Offer {
+            id,
+            name: name.into(),
+            epic,
+            cost: "12 EUR".into(),
+            tags: vec![1, 10],
+            sale: 10,
+            poster: None,
+            cover: "custom",
+            intro: String::new(),
+        };
+        a.rt.shop = Some(Storefront {
+            complete: true,
+            offers: vec![
+                offer(10000000, "Example A", true),
+                offer(10000001, "Example B", false),
+            ],
+            epic_sales: vec![EpicSale {
+                offer: offer(0, "Example A", true),
+                slug: "example-a".into(),
+                steam: Some(10000000),
+                rank: 0,
+                score: 0,
+            }],
+            epic: vec![FreeGame {
+                ends: u64::MAX,
+                title: "Example C".into(),
+                url: "https://store.epicgames.com/ru/p/example-c".into(),
+                image: None,
+            }],
+            ..Default::default()
+        });
+        a.rt.results.rows.push(Match {
+            title: "Example A".into(),
+            steam: Some((10000000, "12 EUR".into())),
+            epic: true,
+            image: String::new(),
+        });
+        let owned = a.results().len();
+        let mut first = None;
+        for (product, idx) in [
+            (Product::Steam(10000000), 0),
+            (Product::Search(0), 0),
+            (Product::Epic(0), 0),
+            (Product::Steam(10000001), 1),
+            (Product::Free(0), 2),
+        ] {
+            a.goto(if matches!(product, Product::Epic(_)) {
+                P::Sale(Store::Epic)
+            } else {
+                P::Shop
+            });
+            let prev = a.page;
+            a.scroll = 367.;
+            a.act(A::Ui(Cmd::Product(product)), cx);
+            let P::Game(i) = a.page else {
+                panic!("missing detail page")
+            };
+            assert!(a.rt.opened.is_empty() && a.popup == D::None && !a.games[i].owned);
+            assert_eq!(a.results().len(), owned);
+            match idx {
+                0 => {
+                    assert_eq!(i, *first.get_or_insert(i));
+                    assert!(matches!(a.product(i), A::Show(D::Prices(_))));
+                }
+                1 => assert!(matches!(
+                    a.product(i),
+                    A::Ui(Cmd::Link(10000001, Link::Store))
+                )),
+                _ => assert!(matches!(a.product(i), A::Ui(Cmd::External(Route::Epic(_))))),
+            }
+            a.act(A::Back, cx);
+            assert!(a.page == prev && a.scroll == 367.);
+        }
+        a.act(A::Ui(Cmd::Product(Product::Search(0))), cx);
+        let id = first.unwrap();
+        a.act(a.product(id), cx);
+        assert!(a.popup == D::Prices(id) && a.rt.opened.is_empty());
+        a.act(A::Ui(Cmd::External(Route::Epic(id))), cx);
+        assert_eq!(
+            a.rt.opened,
+            ["com.epicgames.launcher://store/product/example-a"]
+        );
+        a.rt.session = 1;
+        a.apply_report(library::Report {
+            games: library::catalog(),
+            ..Default::default()
+        });
+        assert!(matches!(a.page,P::Game(i) if a.games[i].steam==10000000 && !a.games[i].owned));
+    });
+}
+
+#[test]
+fn platform_totals_only_count_increases_in_period() {
+    let mut prefs = super::library::Prefs::default();
+    let mut game = super::fixtures::library().remove(0);
+    game.time = 1500;
+    let day = 86400;
+    assert!(prefs.observe_time(&game, day));
+    assert!(!prefs.observe_time(&game, day * 2));
+    assert_eq!(prefs.observed_seconds(&game, 0, day * 2), 0);
+    game.time += 100;
+    assert!(prefs.observe_time(&game, day * 12));
+    game.time += 20;
+    assert!(prefs.observe_time(&game, day * 49));
+    assert_eq!(prefs.observed_seconds(&game, day * 2, day * 49), 7200);
+    assert_eq!(prefs.observed_seconds(&game, day * 15, day * 49), 1200);
+    assert_eq!(prefs.observed_seconds(&game, day * 50, day * 150), 0);
+    game.time = 0;
+    assert!(prefs.observe_time(&game, day * 150));
+    assert_eq!(prefs.observed_seconds(&game, day * 55, day * 150), 0);
+}
+
+#[gpui::test]
+fn game_window_close_does_not_navigate(cx: &mut TestAppContext) {
+    for (width, scroll) in [(1366., 0.), (960., 740.)] {
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+            window.focus(&a.focus, cx);
+            a.rt = super::runtime::Runtime::preview();
+            a.motion = false;
+            a.goto(P::Games);
+            a.goto(P::Game(a.index("cyberpunk")));
+            a.scroll = scroll;
+            a.target = scroll;
+            a
+        });
+        ui.simulate_resize(gpui::size(px(width), px(660.)));
+        ui.run_until_parked();
+        let pos = point(px(width - 22.), px(15.));
+        let before = app.read_with(ui, |a, _| (a.page, a.history.len()));
+        assert!(matches!(before.0, P::Game(_)));
+        assert!(app.read_with(ui, |a, _| (a.scroll > 0.) == (scroll > 0.)));
+        // A press that ends outside the close button must not close the window.
+        ui.simulate_mouse_down(pos, gpui::MouseButton::Left, Modifiers::default());
+        ui.simulate_mouse_up(
+            point(px(width - 150.), px(15.)),
+            gpui::MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(ui.windows().len(), 1);
+        ui.simulate_click(pos, Modifiers::default());
+        assert!(app.read_with(&ui.cx, |a, _| (a.page, a.history.len())) == before);
+        assert!(ui.windows().is_empty(), "DASH stayed open at {width} px");
+    }
+}
