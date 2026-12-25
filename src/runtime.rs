@@ -75,6 +75,9 @@ pub struct Runtime {
     pub status: String,
     pub session: u64,
     fingerprint: u64,
+    checkout: Option<Instant>,
+    last_licenses: Option<Instant>,
+    pub(super) steam_licenses: Vec<Game>,
     pub(super) revision: u64,
     pub error: String,
 }
@@ -619,7 +622,11 @@ impl Launcher {
         .detach();
         cx.spawn(async move |weak, cx| loop {
             use std::future::{poll_fn, Future};
-            let mut tick = std::pin::pin!(cx.background_executor().timer(Duration::from_secs(45)));
+            let Ok(seconds) = weak.update(cx, |app, _| app.license_intervals().0) else {
+                break;
+            };
+            let mut tick =
+                std::pin::pin!(cx.background_executor().timer(Duration::from_secs(seconds)));
             let mut event = std::pin::pin!(finished.recv());
             let closed = poll_fn(|ctx| {
                 if let std::task::Poll::Ready(result) = event.as_mut().poll(ctx) {
@@ -632,7 +639,18 @@ impl Launcher {
             if closed {
                 break;
             }
-            let Ok(ticket) = weak.update(cx, |app, _| app.refresh_ticket()) else {
+            let Ok(ticket) = weak.update(cx, |app, cx| {
+                let ticket = app.refresh_ticket();
+                if ticket.is_some()
+                    && app
+                        .rt
+                        .last_licenses
+                        .is_none_or(|t| t.elapsed().as_secs() >= app.license_intervals().1)
+                {
+                    app.refresh_steam_licenses(cx);
+                }
+                ticket
+            }) else {
                 break;
             };
             let Some((session, revision, previous)) = ticket else {
@@ -661,7 +679,6 @@ impl Launcher {
                     }
                     app.rt.fingerprint = stamp;
                     let contacts_changed = app.rt.user != report.user
-                        || app.rt.steam_enabled
                         || app
                             .rt
                             .contacts
@@ -691,6 +708,21 @@ impl Launcher {
             }
         })
         .detach();
+    }
+
+    pub(super) fn license_intervals(&self) -> (u64, u64) {
+        // Cheap local metadata probes and optional Steam Web API calls have separate budgets.
+        if self
+            .rt
+            .checkout
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(180))
+        {
+            (3, 20)
+        } else if matches!(self.page, P::Game(i) if self.games.get(i).is_some_and(|g| !g.owned)) {
+            (5, 60)
+        } else {
+            (15, 300)
+        }
     }
 
     pub(super) fn refresh_ticket(&self) -> Option<(u64, u64, u64)> {
@@ -829,18 +861,44 @@ impl Launcher {
         self.rt.name = name;
         self.rt.avatar = avatar;
         self.rt.user = user;
+        // A manifest scan alone cannot see never-installed Steam purchases.
+        if same_profile && self.rt.steam_enabled {
+            for game in &self.rt.steam_licenses {
+                merge_license(&mut games, game.clone());
+            }
+        } else {
+            self.rt.steam_licenses.clear();
+        }
+        let mut acquired = HashMap::new();
         if same_profile {
             // Keep viewed products addressable through Back after a library rescan.
             for page in self.history.iter().map(|h| h.0).chain([self.page]) {
                 let P::Game(i) = page else {
                     continue;
                 };
-                if let Some(old) = self.games.get(i).filter(|g| {
-                    !g.owned
-                        && !games
-                            .iter()
-                            .any(|new| new.uid == g.uid || (g.steam > 0 && new.steam == g.steam))
-                }) {
+                let Some(old) = self.games.get(i) else {
+                    continue;
+                };
+                if old.owned {
+                    if old.steam != 0 && old.store == Store::Epic {
+                        if let Some(new) =
+                            games.iter_mut().find(|g| g.uid == old.uid && g.steam == 0)
+                        {
+                            apply_metadata(new, old.steam);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(next) = acquired_game(old, &games) {
+                    let new = &mut games[next];
+                    if new.steam == 0 && old.steam != 0 {
+                        apply_metadata(new, old.steam);
+                    }
+                    acquired.insert(i, next);
+                } else if !games
+                    .iter()
+                    .any(|new| new.uid == old.uid || (old.steam > 0 && new.steam == old.steam))
+                {
                     games.push(old.clone());
                 }
             }
@@ -941,9 +999,10 @@ impl Launcher {
             let hidden = &self.rt.hidden_steam;
             let excluded = &self.rt.prefs.hidden;
             let remap = |i: usize| {
-                indices
-                    .get(&self.games.get(i)?.uid)
+                acquired
+                    .get(&i)
                     .copied()
+                    .or_else(|| indices.get(&self.games.get(i)?.uid).copied())
                     .or_else(|| {
                         let g = self.games.get(i)?;
                         (!g.owned && g.steam > 0)
@@ -995,29 +1054,9 @@ impl Launcher {
         self.slide %= self.featured().len();
     }
     pub(super) fn merge_steam(&mut self, game: Game) {
-        let i = library::index(
-            &mut self.games,
-            game.steam,
-            &game.title,
-            Store::Steam,
-            game.uid.clone(),
-        );
+        let (i, was_owned) = merge_license(&mut self.games, game);
         let g = &mut self.games[i];
-        if g.owned {
-            // An Epic or local install might be the sole match for an online-only title.
-            // Keep its launch target, disk usage, favorite and shelf identity.
-            g.steam = game.steam;
-            if game.key != "custom" && (g.key == "custom" || g.key.starts_with("epic-")) {
-                g.key = game.key;
-            }
-            g.time = g.time.max(game.time);
-            g.recent = g.recent.max(game.recent);
-            g.stamp = g.stamp.max(game.stamp);
-            for source in game.sources {
-                library::attach(g, source);
-            }
-        } else {
-            *g = game;
+        if !was_owned {
             g.favorite = self
                 .rt
                 .prefs
@@ -1110,6 +1149,50 @@ impl Launcher {
             }
         }
     }
+    fn refresh_steam_licenses(&mut self, cx: &mut Cx) {
+        if self.rt.steam_enabled {
+            let session = self.rt.social_generation;
+            let user = self.rt.user;
+            self.rt.last_licenses = Some(Instant::now());
+            // Keep the first render independent of the Web API and append new rows
+            // without invalidating any selected game or a running game timer.
+            let job = cx.background_executor().spawn(async move {
+                let mut online = Report {
+                    games: library::catalog(),
+                    user,
+                    ..Default::default()
+                };
+                network::owned(&mut online);
+                online
+                    .games
+                    .into_iter()
+                    .filter(|g| g.owned)
+                    .collect::<Vec<_>>()
+            });
+            cx.spawn(async move |weak, cx| {
+                let games = job.await;
+                let _ = weak.update(cx, |app, cx| {
+                    if app.rt.social_generation != session
+                        || app.rt.user != user
+                        || games.is_empty()
+                    {
+                        return;
+                    }
+                    for game in &games {
+                        app.merge_steam(game.clone());
+                    }
+                    app.rt.steam_licenses = games;
+                    app.rt.shop_index.take();
+                    app.rt.spotlight_ids.take();
+                    app.rt.recommendations.get_mut().take();
+                    app.refresh_hidden();
+                    app.update_page(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
     fn refresh_friends(&mut self, cx: &mut Cx) {
         if let Some(rx) = self.rt.steam_queue.take() {
             rx.close();
@@ -1124,32 +1207,7 @@ impl Launcher {
             return;
         }
         self.rt.steam_busy = true;
-        if api {
-            // Keep the first render independent of the Web API and append new rows
-            // without invalidating any selected game or a running game timer.
-            let job = cx.background_executor().spawn(async move {
-                let mut online = Report {
-                    games: library::catalog(),
-                    user,
-                    ..Default::default()
-                };
-                network::owned(&mut online);
-                online.games
-            });
-            cx.spawn(async move |weak, cx| {
-                let games = job.await;
-                let _ = weak.update(cx, |app, cx| {
-                    if app.rt.social_generation != session {
-                        return;
-                    }
-                    for game in games.into_iter().filter(|g| g.owned) {
-                        app.merge_steam(game);
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        self.refresh_steam_licenses(cx);
         let mut history = true;
         cx.spawn(async move |weak, cx| loop {
             let Ok(Some(mut known)) = weak.update(cx, |app, _| {
@@ -2514,6 +2572,12 @@ impl Launcher {
         self.popup = D::Notice;
     }
     pub fn open_link(&mut self, uri: String, cx: &mut Cx) {
+        if uri.starts_with("steam://store/")
+            || uri.starts_with("com.epicgames.launcher://store/")
+            || uri.starts_with("https://store.epicgames.com/")
+        {
+            self.rt.checkout = Some(Instant::now());
+        }
         // Shell activation may pump Win32 messages. Never invoke it inside
         // GPUI's click dispatch or borrow the current window across the call.
         if matches!(self.popup, D::Prices(_)) {
@@ -2601,6 +2665,57 @@ impl Launcher {
         self.open_link(uri, cx);
     }
 }
+fn merge_license(games: &mut Vec<Game>, game: Game) -> (usize, bool) {
+    let i = library::index(
+        games,
+        game.steam,
+        &game.title,
+        Store::Steam,
+        game.uid.clone(),
+    );
+    let g = &mut games[i];
+    let was_owned = g.owned;
+    if g.owned {
+        // An Epic or local install might be the sole match for an online-only title.
+        // Keep its launch target, disk usage, favorite and shelf identity.
+        g.steam = game.steam;
+        if game.key != "custom" && (g.key == "custom" || g.key.starts_with("epic-")) {
+            g.key = game.key;
+        }
+        g.time = g.time.max(game.time);
+        g.recent = g.recent.max(game.recent);
+        g.stamp = g.stamp.max(game.stamp);
+        for source in game.sources {
+            library::attach(g, source);
+        }
+    } else {
+        *g = game;
+    }
+    (i, was_owned)
+}
+
+// A store preview and its newly acquired license can have different UIDs.
+fn acquired_game(old: &Game, games: &[Game]) -> Option<usize> {
+    let owned = |g: &Game| g.owned && g.store != Store::Local;
+    if let Some(i) = games
+        .iter()
+        .position(|g| owned(g) && (g.uid == old.uid || (old.steam != 0 && old.steam == g.steam)))
+    {
+        return Some(i);
+    }
+    let mut candidates = games.iter().enumerate().filter(|(_, g)| {
+        owned(g)
+            && (old.steam == 0 || g.steam == 0)
+            && if !old.epic_slug.is_empty() && !g.epic_slug.is_empty() {
+                old.epic_slug == g.epic_slug
+            } else {
+                g.matches_name(&old.title) || old.matches_name(&g.title)
+            }
+    });
+    let (i, _) = candidates.next()?;
+    candidates.next().is_none().then_some(i)
+}
+
 // A metadata match gives us artwork and news only. It never grants ownership
 // or changes the executable/launcher selected by the user.
 fn apply_metadata(g: &mut Game, id: u32) {

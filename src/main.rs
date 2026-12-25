@@ -1027,7 +1027,8 @@ impl Render for Launcher {
                 Some("storelive") => Some(691.),
                 Some("categories") => Some(2280.),
                 Some("tops") => Some(2480.),
-                Some("offers" | "football") => Some(1307.),
+                Some("offers") => Some(1387.),
+                Some("football") => Some(1307.),
                 _ => None,
             };
             if let Some(y) = offset {
@@ -1424,6 +1425,13 @@ fn main() -> Result<()> {
                         }
                     }
                     #[cfg(feature = "previews")]
+                    if matches!(
+                        app.snapshot.as_deref(),
+                        Some("home" | "offers" | "tracking")
+                    ) {
+                        app.rt.prefs.top_nav = true;
+                    }
+                    #[cfg(feature = "previews")]
                     match app.snapshot.as_deref() {
                         Some(scene) if scene.starts_with("release-") => {
                             let n = scene[8..].parse::<usize>().unwrap();
@@ -1529,7 +1537,7 @@ fn main() -> Result<()> {
                             app.scroll = 900.;
                         }
                         Some("docs-shop") => {
-                            app.rt.prefs.top_nav = true;
+                            app.rt.prefs.top_nav = false;
                             app.goto(P::Shop);
                         }
                         Some("flight-icon") => {
@@ -1632,7 +1640,6 @@ fn main() -> Result<()> {
                             app.rt.prefs.top_nav = true;
                             app.rt.name = "дич".into();
                             if mode == "docs-library" {
-                                app.rt.prefs.top_nav = false;
                                 app.rt.name = "Player".into();
                             }
                             if mode == "library-news" || mode == "docs-library" {

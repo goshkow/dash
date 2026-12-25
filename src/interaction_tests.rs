@@ -1816,3 +1816,111 @@ fn transfer_rate_tracks_only_the_visible_active_game(cx: &mut TestAppContext) {
         assert_eq!(a.poll_seconds(), 4);
     });
 }
+
+#[gpui::test]
+fn refresh_claim_on_open_product(cx: &mut TestAppContext) {
+    use super::{
+        library,
+        model::{Launch, Target},
+        studio::Product,
+    };
+    for (steam, epic) in [(0, true), (10000042, true), (10000042, false)] {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let report = || library::Report {
+                games: library::catalog(),
+                user: 42,
+                ..Default::default()
+            };
+            a.apply_report(report());
+            let title = "Sea of Stars: Sunset Edition";
+            let mut shop = library::network::Storefront::default();
+            shop.epic.push(library::network::FreeGame {
+                steam,
+                title: title.into(),
+                url: "https://store.epicgames.com/ru/p/sea-of-stars".into(),
+                ends: u64::MAX,
+                image: None,
+            });
+            a.rt.shop = Some(shop);
+            a.open_product(Product::Free(0));
+            let P::Game(old) = a.page else { panic!() };
+            assert!(!a.games[old].owned);
+            assert_eq!(a.license_intervals().0, 5);
+            a.open_link(
+                "com.epicgames.launcher://store/product/sea-of-stars".into(),
+                cx,
+            );
+            assert_eq!(a.license_intervals().0, 3);
+            a.scroll = 102.;
+            a.target = 102.;
+            let mut fresh = report();
+            library::index(
+                &mut fresh.games,
+                0,
+                "Sea of Stars II",
+                Store::Epic,
+                "epic:other".into(),
+            );
+            let (id, store, target) = if epic {
+                (0, Store::Epic, Target::Epic("test".into()))
+            } else {
+                (steam, Store::Steam, Target::Steam(steam))
+            };
+            let new = library::index(&mut fresh.games, id, title, store, "new-license".into());
+            library::attach(
+                &mut fresh.games[new],
+                Launch {
+                    target,
+                    dir: Default::default(),
+                    bytes: 0,
+                },
+            );
+            let mut repeat = report();
+            repeat.games = fresh.games.clone();
+            a.apply_report(fresh);
+            assert!(a.page == P::Game(new));
+            if !epic {
+                a.rt.steam_enabled = true;
+                a.rt.steam_licenses = vec![a.games[new].clone()];
+                repeat.games.pop();
+            }
+            a.apply_report(repeat);
+            assert!(a.page == P::Game(new));
+            assert!(a.games[new].owned && a.games[new].store == store && !a.games[new].installed());
+            assert_eq!(a.games[new].steam, steam);
+            assert_eq!(a.games.iter().filter(|g| g.title == title).count(), 1);
+            assert_eq!(a.scroll, 102.);
+            assert_eq!(a.target, 102.);
+        });
+    }
+}
+
+#[gpui::test]
+#[ignore = "requires a locally owned Epic game named by DASH_TEST_EPIC_TITLE"]
+fn local_epic_claim(cx: &mut TestAppContext) {
+    use super::library;
+    let title = std::env::var("DASH_TEST_EPIC_TITLE").unwrap();
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    let report = library::Sources::detect().scan();
+    app.update(cx, |a, _| {
+        a.apply_report(library::Report {
+            user: report.user,
+            games: library::catalog(),
+            ..Default::default()
+        });
+        let i = library::index(
+            &mut a.games,
+            0,
+            &title,
+            Store::Epic,
+            "store:epic:preview".into(),
+        );
+        a.goto(P::Game(i));
+        a.apply_report(report);
+        let P::Game(j) = a.page else {
+            panic!("lost open game")
+        };
+        assert!(a.games[j].matches_name(&title) && a.games[j].available(Some(Store::Epic), false));
+    });
+}

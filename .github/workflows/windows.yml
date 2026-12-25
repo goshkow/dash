@@ -51,6 +51,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: DASH-Windows
-      - run: gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "Windows x64. Два варианта навигации, новости библиотеки, плавное открытие игр из списка, сравнение цен и прогресс загрузки на странице игры. В хранилище видны три самые большие игры. Настройки и библиотека сохраняются."
+      - run: gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "Windows x64. Два варианта навигации, новости библиотеки, плавное открытие игр из списка, сравнение цен и прогресс загрузки на странице игры. После покупки или раздачи статус игры обновляется на открытой странице. В хранилище видны три самые большие игры. Настройки и библиотека сохраняются."
         env:
           GH_TOKEN: ${{ github.token }}
