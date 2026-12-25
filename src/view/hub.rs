@@ -11,16 +11,70 @@ fn bytes(n: u64) -> String {
     }
 }
 impl Launcher {
+    pub(super) fn transfer_pending(&self, t: &Transfer) -> bool {
+        self.rt
+            .steam_request
+            .is_some_and(|(id, _)| t.target == Target::Steam(id))
+            && matches!(t.phase, Phase::Update | Phase::Queued | Phase::Paused)
+    }
+    pub(super) fn active_transfer(&self, g: &Game) -> Option<&Transfer> {
+        self.transfer_for(g)
+            .and_then(|i| self.rt.transfers.get(i))
+            .filter(|t| t.phase != Phase::Update || self.transfer_pending(t))
+    }
+    fn meter(&self, w: f32, value: Option<f32>) -> Div {
+        let p = value.unwrap_or(0.24);
+        let x = if value.is_none() {
+            (w - w * p) * (0.5 - 0.5 * (self.start.elapsed().as_secs_f32() * 3.5).cos())
+        } else {
+            0.
+        };
+        rect(0., 0., w, 5.)
+            .bg(rgb(0x41454b))
+            .rounded_full()
+            .child(rect(x, 0., w * p, 5.).rounded_full().bg(rgb(0x4caafa)))
+    }
+    pub(super) fn inline_progress(&self, t: &Transfer, x: f32, y: f32, w: f32) -> Div {
+        let pending = self.transfer_pending(t);
+        let status = if pending {
+            "Запрос отправлен"
+        } else {
+            t.phase.label()
+        };
+        let value = if pending { None } else { t.progress() };
+        let count = if let Some(v) = value {
+            format!(
+                "{:.1}%  ·  {} / {}",
+                v * 100.,
+                bytes(t.done),
+                bytes(t.total)
+            )
+        } else if t.total > 0 {
+            format!("Объём · {}", bytes(t.total))
+        } else {
+            "Ждём данные клиента".into()
+        };
+        rect(x, y, w, 46.)
+            .child(label(0., 6., w, status, 13., BOLD, 0x78bfff))
+            .child(label(0., 25., w, count, 13., MED, WHITE))
+            .child(self.meter(w, value).top(px(41.)))
+    }
     pub(super) fn download_game(&self, t: &Transfer) -> Option<usize> {
         self.games.iter().position(|g| {
             g.sources.iter().any(|s| t.matches(&s.target)) || t.target == Target::Steam(g.steam)
         })
     }
     pub(super) fn show_download(&self, t: &Transfer) -> bool {
-        !matches!(t.target,Target::Steam(id) if self.rt.hidden_steam.contains(&id))
-            && self
-                .download_game(t)
-                .is_none_or(|i| !self.hidden(&self.games[i]))
+        !self.blocked(
+            if let Target::Steam(id) = t.target {
+                id
+            } else {
+                0
+            },
+            &t.title,
+        ) && self
+            .download_game(t)
+            .is_none_or(|i| !self.hidden(&self.games[i]))
     }
     pub(super) fn download_count(&self) -> usize {
         self.rt
@@ -42,18 +96,7 @@ impl Launcher {
                 A::Back,
                 cx,
             ))
-            .child(label(58., 62., w - 260., "Загрузки", 31., BOLD, WHITE))
-            .child(btn(
-                "dl-interval",
-                w - 188.,
-                43.,
-                188.,
-                40.,
-                &format!("Проверять каждые {} с", self.poll_seconds()),
-                "clock",
-                A::Ui(Cmd::CyclePoll),
-                cx,
-            ));
+            .child(label(58., 62., w - 58., "Загрузки", 31., BOLD, WHITE));
         let cw = (w - 16.) * 0.5;
         for (n, store) in [Store::Steam, Store::Epic].into_iter().enumerate() {
             let count = self
@@ -157,7 +200,7 @@ impl Launcher {
                     ));
                 }
                 let x = pic + 31.;
-                let inner = w - x - 180.;
+                let inner = w - x - if updates { 205. } else { 180. };
                 row = row
                     .child(label(x, 30., inner, title, 18., BOLD, WHITE))
                     .child(glyph(x, 61., t.target.store().icon(), 16., MUTED));
@@ -166,7 +209,7 @@ impl Launcher {
                     note.push_str(&format!("  ·  Диск {disk}"));
                 }
                 if let Some(value) = t.progress() {
-                    if updates || t.done == 0 {
+                    if updates && t.done == 0 {
                         note.push_str(&format!("    ·    {}", bytes(t.total)));
                     } else {
                         note.push_str(&format!(
@@ -216,14 +259,76 @@ impl Launcher {
                             }),
                     );
                 }
+                if t.progress().is_none()
+                    && matches!(
+                        t.phase,
+                        Phase::Downloading | Phase::Staging | Phase::Waiting | Phase::Verifying
+                    )
+                {
+                    if t.total > 0 {
+                        note.push_str(&format!("  ·  {}", bytes(t.total)));
+                    }
+                    row = row.child(self.meter(inner, None).left(px(x)).top(px(84.)));
+                }
+                if let Some((done, total)) = t.staged.filter(|(done, total)| {
+                    *done > 0 && *total > 0 && t.phase == Phase::Downloading
+                }) {
+                    let value = (done as f32 / total as f32).clamp(0., 1.);
+                    let x2 = x + inner * 0.47;
+                    row = row.child(
+                        label(
+                            x2,
+                            108.,
+                            inner * 0.53,
+                            format!("Файлы · {:.1}%", value * 100.),
+                            12.,
+                            MED,
+                            SOFT,
+                        )
+                        .text_align(TextAlign::Right),
+                    );
+                }
                 row = row.child(label(x + 23., 61., inner - 23., note, 14., MED, SOFT));
-                let (name, symbol) = t.phase.command();
-                let command =
-                    if matches!(t.phase, Phase::Waiting | Phase::Staging | Phase::Verifying) {
-                        Cmd::DownloadClient(t.target.store(), false)
-                    } else {
-                        Cmd::Transfer(n)
-                    };
+                if self.transfer_pending(t) {
+                    d = d.child(row.child(label(
+                        w - 178.,
+                        61.,
+                        158.,
+                        "Запрос отправлен",
+                        14.,
+                        MED,
+                        0x78bfff,
+                    )));
+                    y += 142.;
+                    continue;
+                }
+                if matches!(t.phase, Phase::Waiting | Phase::Staging | Phase::Verifying)
+                    || matches!(t.target, Target::Steam(_)) && t.phase == Phase::Downloading
+                {
+                    d = d.child(row);
+                    y += 142.;
+                    continue;
+                }
+                let (name, symbol) = t.command();
+                let command = Cmd::Transfer(n);
+                let update = if let Target::Steam(id) = t.target {
+                    (updates && id > 0).then_some(id)
+                } else {
+                    None
+                };
+                if let Some(id) = update {
+                    row = row.child(btn(
+                        format!("patch-play-{id}"),
+                        w - 188.,
+                        68.,
+                        168.,
+                        38.,
+                        "Обновить и играть",
+                        "play",
+                        A::Ui(Cmd::UpdateAndPlay(id)),
+                        cx,
+                    ));
+                }
                 if t.cancellable() {
                     row = row.child(btn(
                         format!("cancel-task-{n}"),
@@ -239,10 +344,18 @@ impl Launcher {
                 }
                 d = d.child(row.child(btn(
                     format!("transfer{n}"),
-                    w - 158.,
-                    if t.cancellable() { 20. } else { 41. },
-                    138.,
-                    if t.cancellable() { 38. } else { 44. },
+                    if update.is_some() { w - 188. } else { w - 158. },
+                    if t.cancellable() || update.is_some() {
+                        20.
+                    } else {
+                        41.
+                    },
+                    if update.is_some() { 168. } else { 138. },
+                    if t.cancellable() || update.is_some() {
+                        38.
+                    } else {
+                        44.
+                    },
                     name,
                     symbol,
                     A::Ui(command),

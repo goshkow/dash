@@ -190,7 +190,12 @@ impl Launcher {
         } else if playing {
             ("info", "Об игре")
         } else if let Some(index) = transfer {
-            let (title, icon) = self.rt.transfers[index].phase.command();
+            let t = &self.rt.transfers[index];
+            let (title, icon) = if self.transfer_pending(t) {
+                ("Загрузки", "download")
+            } else {
+                t.command()
+            };
             (icon, title)
         } else if !g.owned {
             (
@@ -294,12 +299,27 @@ impl Launcher {
         let action = A::Ui(Cmd::Open(id, self.studio.hero));
         let wide = w >= 840.;
         let ay = hh * 0.742;
-        let mut back = rect(-pad, 0., full, hh);
+        let lift = if self.motion {
+            self.scroll.min(hh) * 0.14
+        } else {
+            0.
+        };
+        let ay = ay + lift;
+        let mut back = rect(-pad, lift, full, hh);
         if !self.sharing_banner() {
-            back = back.child(scene(g, full, hh));
-            if let Some((old, t)) = self.studio.banner {
-                back =
-                    back.child(scene(&self.games[old], full, hh).opacity(1. - motion::smooth(t)));
+            let top = self.studio.inset[1];
+            back = back.child(scene(g, full, hh + top).top(px(-top)));
+            if let Some((game, t)) = self.studio.banner.and_then(|(old, t)| {
+                self.games
+                    .get(old)
+                    .filter(|g| self.visible(g))
+                    .map(|game| (game, t))
+            }) {
+                back = back.child(
+                    scene(game, full, hh + top)
+                        .top(px(-top))
+                        .opacity(1. - motion::smooth(t)),
+                );
             }
         }
         let info = rect(x, hh * 0.627, w - 20., 25.)
@@ -332,7 +352,7 @@ impl Launcher {
             ))
             .child(self.rotating_logo(g, x, hh * 0.353, w * 0.37, hh * 0.215))
             .child(info);
-        let clock = rect(9., (hh * 0.085).clamp(23., 35.), 344., 31.)
+        let clock = rect(9., lift + (hh * 0.085).clamp(23., 35.), 344., 31.)
             .flex()
             .items_center()
             .gap(px(9.))
@@ -350,7 +370,10 @@ impl Launcher {
             )
             .child(self.actions(id, 9., ay, wide, cx));
         let people = self.players(g).collect::<Vec<_>>();
-        if !people.is_empty() {
+        if let Some(t) = self.active_transfer(g) {
+            let left = if wide { 320. } else { 283. };
+            d = d.child(self.inline_progress(t, left, ay, (w - left).clamp(110., 300.)));
+        } else if !people.is_empty() {
             let names = match people.as_slice() {
                 [a] => format!("{} в игре", self.rt.contacts[*a].name),
                 [a, b] => format!(
@@ -485,6 +508,17 @@ impl Launcher {
         let mut strip = rect(-10., top - 10. + (1. - t) * 7., w + 20., ch + 62.)
             .overflow_hidden()
             .opacity(t);
+        let seconds = if self.motion {
+            self.start.elapsed().as_secs_f32()
+        } else {
+            0.
+        };
+        strip = strip.child(focus_rim(
+            (selected as f32 + self.studio.rim - cursor) * (cw + gap) + 10.,
+            cw,
+            ch,
+            seconds,
+        ));
         for (n, &i) in ids
             .iter()
             .enumerate()
@@ -508,14 +542,6 @@ impl Launcher {
                         .bg(rgba(0x121212bf))
                         .child(glyph(6., 13., "download", 14., WHITE)),
                 );
-            }
-            if hot {
-                let seconds = if self.motion {
-                    self.start.elapsed().as_secs_f32()
-                } else {
-                    0.
-                };
-                strip = strip.child(focus_rim(x, cw, ch, seconds));
             }
             let caption = if self.is_playing(g) {
                 "Сейчас в игре".into()
@@ -548,12 +574,59 @@ impl Launcher {
         }
         d.child(strip)
     }
+    fn friend_shelf(&self, now: u64) -> Vec<(usize, Vec<usize>, usize, u64)> {
+        let mut by_key = std::collections::HashMap::new();
+        for (i, g) in self.games.iter().enumerate() {
+            if self.hidden(g) || self.rt.prefs.private.contains(&g.uid) {
+                continue;
+            }
+            if g.steam > 0 {
+                by_key.insert(format!("steam:{}", g.steam), i);
+            }
+            by_key.insert(model::normalize(&g.title), i);
+        }
+        let mut groups = std::collections::BTreeMap::<usize, (Vec<usize>, usize, u64)>::new();
+        for (n, f) in self.rt.contacts.iter().enumerate() {
+            if f.availability == Availability::Private {
+                continue;
+            }
+            let current = self
+                .contact_game(n)
+                .filter(|i| !self.rt.prefs.private.contains(&self.games[*i].uid));
+            if let Some(i) = current {
+                let (ids, live, _) = groups.entry(i).or_default();
+                ids.insert(0, n);
+                *live += 1;
+            }
+            for (key, _) in &f.played {
+                let Some(&i) = by_key.get(key) else { continue };
+                if current == Some(i) {
+                    continue;
+                }
+                let at = f.last_played.get(key).copied().unwrap_or_default();
+                if at != 0 && now.saturating_sub(at) > 30 * 86400 {
+                    continue;
+                }
+                let (ids, _, last) = groups.entry(i).or_default();
+                if !ids.contains(&n) {
+                    ids.push(n);
+                }
+                *last = (*last).max(at);
+            }
+        }
+        let mut result = groups
+            .into_iter()
+            .map(|(i, (ids, n, t))| (i, ids, n, t))
+            .collect::<Vec<_>>();
+        result.sort_by_key(|(_, ids, n, t)| std::cmp::Reverse((*n, *t > 0, ids.len(), *t)));
+        result
+    }
     pub(super) fn home(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
         let [_, _, _, hh] = hero_bounds(w, h, 0.);
         let top = hh + shelf_gap(h);
         let stats = top + tile_height(w, h) + 94.;
+        let (mut d, stats) = self.giveaways(rect(0., 0., w, h), w, stats, cx);
         let picks = stats + 176.;
-        let mut d = rect(0., 0., w, h);
         if !self.games.iter().any(|g| self.public_game(g)) {
             return (d.child(panel(0.,0.,w,hh,18.).child(label(40.,hh*0.32,w-80.,"В библиотеке пока нет игр",29.,BOLD,WHITE))
             .child(label(40.,hh*0.48,w-80.,"Добавьте игру из файла или обновите библиотеку после установки Steam или Epic Games.",16.,REG,SOFT))
@@ -597,6 +670,112 @@ impl Launcher {
                         .child(self.summary(w - 48., 99., cx).left(px(24.)).top(px(-6.))),
                 );
         }
-        self.picks(d, w, h, picks, cx)
+        let (mut d, mut y) = self.picks(d, w, h, picks, cx);
+        let now = library::now();
+        let friends = self.friend_shelf(now);
+        let cols = if w > 1150. {
+            4
+        } else if w > 820. {
+            3
+        } else {
+            2
+        };
+        let cw = (w + 16.) / cols as f32 - 16.;
+        let ph = cw * 0.52;
+        if !friends.is_empty() {
+            y += 24.;
+            d = d.child(label(
+                0.,
+                y,
+                w,
+                "Во что играют ваши друзья",
+                23.,
+                BOLD,
+                WHITE,
+            ));
+            y += 36.;
+            if y < self.scroll + h + 50. && y + ph + 60. > self.scroll {
+                for (n, (i, people, count, last)) in friends.into_iter().take(cols).enumerate() {
+                    let avatars = 30. + (people.len().min(3) - 1) as f32 * 21.6;
+                    let text = if count > 0 {
+                        format!("Сейчас играют · {count}")
+                    } else if last > 0 {
+                        format!("Недавно играли · {}", people.len())
+                    } else {
+                        format!("Играли · {}", people.len())
+                    };
+                    let x = n as f32 * (cw + 16.);
+                    let g = &self.games[i];
+                    let card = rect(x, y, cw, ph + 61.)
+                        .child(self.spotlight_thumbnail(50000 + i as u64, g, cw, ph, 13.))
+                        .child(label(0., ph + 20., cw, g.title.clone(), 16., MED, WHITE))
+                        .child(rect(0., ph + 33., avatars, 30.).child(self.stack(&people, 30.)))
+                        .child(label(
+                            avatars + 8.,
+                            ph + 48.,
+                            cw - avatars - 8.,
+                            text,
+                            13.,
+                            REG,
+                            if count > 0 { GREEN } else { SOFT },
+                        ));
+                    d = d.child(
+                        click(
+                            format!("active-game-{i}"),
+                            card,
+                            A::Ui(Cmd::Open(i, [x, y - self.scroll, cw, ph])),
+                            cx,
+                        )
+                        .hover(|s| s.opacity(0.82)),
+                    );
+                }
+            }
+            y += ph + 88.;
+        }
+        if let Some(page) = &self.rt.shop {
+            let rows = page
+                .chart
+                .iter()
+                .filter(|r| {
+                    r.released <= now
+                        && now - r.released < 30 * 86400
+                        && !self.blocked(r.offer.id, &r.offer.name)
+                })
+                .take(cols)
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                y += 24.;
+                d = d.child(label(0., y, w, "Новые игры за 30 дней", 23., BOLD, WHITE));
+                y += 36.;
+                if y < self.scroll + h + 50. {
+                    for (n, row) in rows.iter().enumerate() {
+                        let o = &row.offer;
+                        let tile = rect(n as f32 * (cw + 16.), y, cw, ph + 65.)
+                            .child(Self::offer_banner(o, cw, ph))
+                            .child(label(0., ph + 20., cw, o.name.clone(), 16., MED, WHITE))
+                            .child(label(
+                                0.,
+                                ph + 44.,
+                                cw,
+                                format!("{} · {}", row.date, o.cost),
+                                14.,
+                                REG,
+                                SOFT,
+                            ));
+                        d = d.child(
+                            click(
+                                format!("home-release-{n}"),
+                                tile,
+                                A::Ui(Cmd::Product(studio::Product::Steam(o.id))),
+                                cx,
+                            )
+                            .hover(|s| s.opacity(0.84)),
+                        );
+                    }
+                }
+                y += ph + 82.;
+            }
+        }
+        (d, y)
     }
 }

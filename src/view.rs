@@ -1,9 +1,12 @@
 use super::*;
 mod browse;
+mod layout;
 pub(crate) use browse::ShopIndex;
 mod context;
 mod hub;
 mod motion;
+#[cfg(test)]
+pub(crate) use motion::banner_height;
 pub(crate) mod scroll;
 mod shelves;
 mod social;
@@ -115,12 +118,40 @@ fn click(id: impl Into<SharedString>, d: Div, a: A, cx: &mut Cx) -> Button {
     } else {
         0.72
     };
+    let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<[f32; 4]>));
+    let d = if matches!(a, A::Ui(Cmd::Product(_))) {
+        let target = anchor.clone();
+        d.child(
+            canvas(
+                |_, _, _| {},
+                move |b, _, _, _| {
+                    target.set(Some([
+                        b.origin.x.into(),
+                        b.origin.y.into(),
+                        b.size.width.into(),
+                        b.size.height.into(),
+                    ]))
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+    } else {
+        d
+    };
     d.id(ElementId::Name(id.into()))
         .cursor_pointer()
         .active(move |el| el.opacity(pressed))
         .on_click(cx.listener(move |me, _, _, cx| {
             cx.stop_propagation();
-            me.act(a, cx)
+            let [side, top] = me.studio.inset;
+            me.studio.origin = anchor
+                .get()
+                .map(|[x, y, w, h]| [x - side - me.studio.pad, y - top, w, h]);
+            me.act(a, cx);
+            me.studio.origin = None;
         }))
 }
 fn btn(
@@ -209,6 +240,9 @@ fn round(
 impl Launcher {
     fn contact_status(&self, i: usize) -> (String, u32) {
         let f = &self.rt.contacts[i];
+        if self.blocked(f.app, &f.game) {
+            return (f.availability.label().into(), MUTED);
+        }
         let (body, color) = if f.playing() {
             (format!("В игре · {}", self.contact_title(i)), GREEN)
         } else {
@@ -375,33 +409,20 @@ fn fit_logo(w: f32, h: f32, ratio: f32) -> (f32, f32) {
     ((h * ratio).min(w), (w / ratio).min(h))
 }
 fn logo_layer(g: &Game, x: f32, y: f32, w: f32, h: f32, kind: art::Kind) -> Div {
-    let ratio = art::logo_ratio(g.key).unwrap_or(1.0);
+    let ratio = art::logo_ratio(g.key);
+    let font_size = (h * 0.55)
+        .min(34.)
+        .min(w / (0.63 * g.title.chars().count().max(1) as f32))
+        .max(10.);
     if !art::has_logo(g.key) {
-        return label(
-            x,
-            y + h / 2.,
-            w,
-            g.title.clone(),
-            (h * 0.55).clamp(12., 34.),
-            BOLD,
-            WHITE,
-        );
+        return label(x, y + h / 2., w, g.title.clone(), font_size, BOLD, WHITE);
     }
-    let (width, height) = fit_logo(w, h, ratio);
+    let (width, height) = ratio.map(|r| fit_logo(w, h, r)).unwrap_or((w, h));
     let title = g.title.clone();
     rect(x, y, w, h).overflow_hidden().child(
         picture(g.key, kind, width, height, 0.)
             .with_fallback(move || {
-                label(
-                    0.,
-                    height * 0.5,
-                    w,
-                    title.clone(),
-                    (h * 0.55).clamp(12., 34.),
-                    BOLD,
-                    WHITE,
-                )
-                .into_any_element()
+                label(0., height * 0.5, w, title.clone(), font_size, BOLD, WHITE).into_any_element()
             })
             .absolute()
             .left(px(0.))
@@ -482,6 +503,7 @@ pub(crate) fn navigation(height: f32) -> (f32, f32) {
 }
 
 // These are window dimensions, independent of the sidebar and page layout.
+pub(crate) const TOP_NAV: f32 = 54.;
 const CAPTION_WIDTH: f32 = 44.;
 const CAPTION_HEIGHT: f32 = 30.;
 const WINDOW_CONTROLS: f32 = 3. * CAPTION_WIDTH;
@@ -538,8 +560,14 @@ impl Launcher {
     pub fn chrome(&self, w: f32, h: f32, side: f32) -> Div {
         let docked = matches!(self.page, P::Game(_))
             && details::dock_overlaps_caption(w - side, h, self.scroll);
-        let mut bar = rect(0., 0., w, CAPTION_HEIGHT);
-        for [x, _, width, height] in drag_spans(w, side, h, docked.then_some(self.scroll)) {
+        let upper = self.rt.prefs.top_nav;
+        let mut bar = rect(0., 0., w, if upper { TOP_NAV } else { CAPTION_HEIGHT });
+        let spans = if upper {
+            vec![]
+        } else {
+            drag_spans(w, side, h, docked.then_some(self.scroll))
+        };
+        for [x, _, width, height] in spans {
             if width > 0. {
                 bar = bar
                     .child(rect(x, 0., width, height).window_control_area(WindowControlArea::Drag));
@@ -554,6 +582,7 @@ impl Launcher {
         .enumerate()
         {
             let [left, top, width, height] = caption_rect(w, i);
+            let height = if upper { TOP_NAV } else { height };
             let close = matches!(area, WindowControlArea::Close);
             bar = bar.child(
                 rect(left, top, width, height)
@@ -677,20 +706,14 @@ impl Launcher {
             (P::Friends, "people", "Друзья"),
             (P::Storage, "disk", "Хранилище"),
         ];
-        for (i, (page, symbol, name)) in entries.into_iter().enumerate() {
+        for (i, (page, _symbol, name)) in entries.into_iter().enumerate() {
             let active = self.page == page
                 || (matches!(self.page, P::Sale(_)) && page == P::Shop)
                 || (matches!(self.page, P::Game(_) | P::Downloads) && page == P::Games);
             let col = if active { WHITE } else { SOFT };
             let mut item = rect(pad, nav_y + step * i as f32, inner, step - 4.)
                 .rounded(px(11.))
-                .child(glyph(
-                    14.,
-                    (step - 4.) / 2.,
-                    if active && i == 0 { "filled" } else { symbol },
-                    20.,
-                    if active { BRIGHT } else { MUTED },
-                ))
+                .child(rect(14., (step - 4.) / 2. - 10., 20., 20.).child(self.nav_symbol(i, 20.)))
                 .child(label(
                     48.,
                     (step - 4.) / 2.,
@@ -700,9 +723,9 @@ impl Launcher {
                     MED,
                     col,
                 ));
-            if active {
-                item = item.bg(rgb(0x363636));
-            }
+            item = item.bg(rgba(
+                0xffffff00 | (motion::smooth(self.studio.nav[i]) * 30.) as u32,
+            ));
             if page == P::Friends && (self.rt.live || self.rt.epic_live) {
                 item = item.child(
                     rect(inner - 35., (step - 25.) / 2., 22., 21.)
@@ -772,7 +795,13 @@ impl Launcher {
             );
         }
         let visible = (((bottom - section - 62.) / 55.).floor() as usize).min(4);
-        if visible > 0 && self.rt.contacts.iter().any(Contact::playing) {
+        if visible > 0
+            && self
+                .rt
+                .contacts
+                .iter()
+                .any(|f| f.playing() && !self.blocked(f.app, &f.game))
+        {
             d = d
                 .child(rect(pad + 9., section, inner - 18., 1.).bg(rgb(EDGE)))
                 .child(click(
@@ -796,7 +825,7 @@ impl Launcher {
                 .contacts
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.playing())
+                .filter(|(_, f)| f.playing() && !self.blocked(f.app, &f.game))
                 .take(visible)
                 .enumerate()
             {

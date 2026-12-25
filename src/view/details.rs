@@ -108,10 +108,10 @@ impl Launcher {
                 .opacity(edge),
             )
             .child(
-                art::banner_mask(full, hh)
+                art::banner_mask(full + 4., hh + 4.)
                     .absolute()
-                    .top_0()
-                    .left_0()
+                    .top(px(-2.))
+                    .left(px(-2.))
                     .opacity(edge),
             )
     }
@@ -128,8 +128,16 @@ impl Launcher {
         let opening = self.studio.flight.is_some_and(|flight| flight.game == i);
         if !opening {
             d = d.child(
-                self.game_scene(g, full, hh, progress * 0.94, 1., offset)
-                    .left(px(-pad)),
+                self.game_scene(
+                    g,
+                    full,
+                    hh + self.studio.inset[1],
+                    progress * 0.94,
+                    1.,
+                    offset,
+                )
+                .top(px(-self.studio.inset[1]))
+                .left(px(-pad)),
             );
         }
         // One continuous wash crosses the banner boundary and fades out on both sides.
@@ -785,19 +793,62 @@ impl Launcher {
         let end = w + inset - WINDOW_CONTROLS * dock;
         panel =
             panel.child(self.actions(i, play_x, center - if wide { 24.5 } else { 21.5 }, wide, cx));
-        let mut values = if g.owned {
-            vec![]
+        let mut values = Vec::new();
+        if let Some(t) = self.active_transfer(g) {
+            let span = (end - metrics_start - 20.).clamp(85., 345.);
+            panel = panel.child(self.inline_progress(t, metrics_start, center - 23., span));
+        } else if !g.owned {
+            let prices = self.product_prices(i);
+            let (best, usd) = self.rt.rates.compare(&prices);
+            let span = ((end - metrics_start) / prices.len().max(1) as f32).min(186.);
+            let converted = usd.len() == 2
+                && usd.iter().all(Option::is_some)
+                && prices.iter().any(|(_, v)| !v.contains('$'));
+            let mut order = (0..prices.len()).collect::<Vec<_>>();
+            order.sort_by_key(|i| Some(*i) != best);
+            for (n, j) in order.into_iter().enumerate() {
+                if span < 93. {
+                    break;
+                }
+                let (name, value) = &prices[j];
+
+                let steam = *name == "Steam";
+                let mut text = value.clone();
+                if converted
+                    && span >= 158.
+                    && !value.contains('$')
+                    && usd[j].is_some_and(|v| v > 0.)
+                {
+                    text.push_str(&format!(" ≈ ${:.2}", usd[j].unwrap()));
+                }
+                let tile = rect(
+                    metrics_start + span * n as f32,
+                    center - 24.,
+                    span - 8.,
+                    48.,
+                )
+                .rounded(px(11.))
+                .child(glyph(
+                    11.,
+                    14.,
+                    if steam { "steam" } else { "epic" },
+                    14.,
+                    SOFT,
+                ))
+                .child(label(31., 14., span - 42., *name, 12., MED, SOFT))
+                .child(label(11., 33., span - 22., text, 13., BOLD, WHITE));
+                panel = panel.child(tile);
+            }
         } else {
-            self.product_prices(i)
-        };
-        if g.time > 0 {
-            values.push(("В игре", duration(g.time)));
-        }
-        if !g.last.is_empty() && g.last != "Нет запусков" {
-            values.push(("Последний запуск", g.last.clone()));
-        }
-        if let Some((a, b)) = g.trophies.filter(|(_, b)| *b > 0) {
-            values.push(("Достижения", format!("{a} из {b}")));
+            if g.time > 0 {
+                values.push(("В игре", duration(g.time)));
+            }
+            if !g.last.is_empty() && g.last != "Нет запусков" {
+                values.push(("Последний запуск", g.last.clone()));
+            }
+            if let Some((a, b)) = g.trophies.filter(|(_, b)| *b > 0) {
+                values.push(("Достижения", format!("{a} из {b}")));
+            }
         }
         let n = values
             .len()
@@ -840,6 +891,13 @@ impl Launcher {
                 .opacity(smooth((dock - 0.76) / 0.24)),
             );
         }
+        panel = panel.child(
+            rect(0., 0., bar_width, bar_h)
+                .rounded(px(radius))
+                .border_color(rgba(0xffffff12))
+                .border_b_1()
+                .when(dock < 0.999, |el| el.border_t_1().border_l_1().border_r_1()),
+        );
         d = d.child(panel).when(!opening, |el| {
             el.child(logo(g, logo_x, logo_y, logo_w, logo_h))
         });

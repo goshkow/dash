@@ -391,6 +391,7 @@ pub(super) fn load(r: &mut Report, root: &Path, active: u32) {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         r.contacts.push(Contact {
+            last_played: Default::default(),
             played: Default::default(),
             id: BASE + n as u64,
             name,

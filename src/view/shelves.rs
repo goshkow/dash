@@ -69,7 +69,135 @@ impl Launcher {
         self.save();
     }
 
+    fn news_strip(&self, mut d: Div, w: f32, cx: &mut Cx) -> (Div, f32) {
+        if self.rt.prefs.hide_library_news {
+            return (d, 0.);
+        }
+        let mut items = self
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| self.public_game(g))
+            .filter_map(|(i, g)| self.rt.feed.get(&g.uid).map(|s| (i, g, s)))
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            return (d, 0.);
+        }
+        items.sort_by_key(|(_, _, s)| std::cmp::Reverse(s.timestamp));
+        let cols = if w >= 1120. {
+            4
+        } else if w >= 790. {
+            3
+        } else {
+            2
+        };
+        let count = items.len().min(cols);
+        let start = if count == items.len() {
+            0
+        } else {
+            self.studio.news_cursor % items.len()
+        };
+        let width = ((w + 16.) / count as f32 - 16.).min(480.);
+        let height = (width * 0.49).min(191.);
+        let total = height + 155.;
+        let pad = self.studio.pad;
+        d = d.child(
+            rect(
+                -pad,
+                -self.studio.inset[1],
+                w + pad * 2.,
+                total + self.studio.inset[1],
+            )
+            .bg(rgb(0x1e1e1f))
+            .child(fade(
+                w + pad * 2.,
+                total + self.studio.inset[1],
+                180.,
+                0x383531a8,
+                0x1e1e1f00,
+                1.,
+            )),
+        );
+        if self.scroll > total + TOP_NAV {
+            return (d, total);
+        }
+        d = d.child(label(0., 40., w - 140., "Что нового", 23., BOLD, WHITE));
+        let len = items.len();
+        if len > count {
+            let prev = (start + len - count) % len;
+            let next = (start + count) % len;
+            d = d
+                .child(round(
+                    "news-prev",
+                    w - 80.,
+                    22.,
+                    36.,
+                    "left",
+                    A::FeedPage(prev, -(count as isize)),
+                    cx,
+                ))
+                .child(round(
+                    "news-next",
+                    w - 36.,
+                    22.,
+                    36.,
+                    "right",
+                    A::FeedPage(next, count as isize),
+                    cx,
+                ));
+        }
+        let cursor = start as f32 + self.studio.news_motion.offset;
+        let mut strip = rect(0., 74., w, height + 58.).overflow_hidden();
+        for n in cursor.floor() as isize..cursor.ceil() as isize + count as isize {
+            let x = (n as f32 - cursor) * (width + 16.);
+            let visible = ((x + width).min(w - x) / width).clamp(0., 1.);
+            if visible <= 0. {
+                continue;
+            }
+            let (i, g, s) = items[n.rem_euclid(len as isize) as usize];
+            let art = if let Some(path) = &s.image {
+                art::framed(img(path.clone()), width, height, 12.)
+            } else {
+                picture(g.key, Small, width, height, 12.)
+            };
+            let tile = rect(x, 0., width, height + 52.)
+                .opacity(motion::smooth(visible))
+                .child(art)
+                .child(label(
+                    0.,
+                    height + 17.,
+                    width,
+                    s.title.clone(),
+                    14.5,
+                    MED,
+                    WHITE,
+                ))
+                .child(rect(0., height + 33., 17., 17.).child(picture(
+                    g.key,
+                    art::Kind::AppIcon(g.steam),
+                    17.,
+                    17.,
+                    4.,
+                )))
+                .child(label(
+                    24.,
+                    height + 41.,
+                    width - 24.,
+                    format!("{}  ·  {}", g.title, s.date),
+                    13.,
+                    REG,
+                    MUTED,
+                ));
+            strip = strip.child(
+                click(format!("news-item-{n}-{i}"), tile, A::FeedArticle(i), cx)
+                    .hover(|s| s.opacity(0.82)),
+            );
+        }
+        (d.child(strip), total)
+    }
     pub(super) fn library_view(&self, mut d: Div, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
+        let (base, offset) = self.news_strip(d, w, cx);
+        d = rect(0., offset, w, 188.);
         let ids = self.results();
         let allowed: std::collections::HashSet<_> = ids.iter().copied().collect();
         let filtered = self.studio.only_favorites || self.filter.is_some() || self.installed;
@@ -80,20 +208,11 @@ impl Launcher {
                 order[i] = pos;
             }
         }
-        let pad = self.studio.pad;
         let compact = w < 850.;
         let tools = if compact { 302. } else { 346. };
         let sw = (w - tools - 217.).clamp(140., 330.);
         let add_x = if compact { w - 166. } else { w - 346. };
         d = d
-            .child(rect(-pad, 0., w + pad * 2., 187.).child(fade(
-                w + pad * 2.,
-                187.,
-                0.,
-                0x18181800,
-                0x35312d99,
-                1.,
-            )))
             .child(label(
                 0.,
                 60.,
@@ -161,7 +280,8 @@ impl Launcher {
             "Загрузки".to_owned()
         };
         let left = if compact { 50. } else { 168. };
-        let right = w - if compact { 402. } else { 466. };
+        let right = w - if compact { 402. } else { 466. }
+            + motion::smooth(self.studio.flat_mix) * if compact { 122. } else { 145. };
         d = d
             .child(btn(
                 "downloads",
@@ -240,7 +360,8 @@ impl Launcher {
                 A::List,
                 cx,
             ));
-        let mut y = 209.;
+        d = base.child(d);
+        let mut y = 209. + offset;
         if ids.is_empty() {
             let empty = !self.games.iter().any(|g| self.visible(g));
             let (title, action, cmd) = if empty && self.games.iter().any(|g| g.owned) {
@@ -436,6 +557,30 @@ impl Launcher {
                     continue;
                 }
                 let x = (cw + gap) * (k % cols) as f32;
+                // The same game may be in several folders. Pin its shelf at
+                // pickup, then resolve the actual slot after a resize or feed update.
+                if let Some(f) = self
+                    .studio
+                    .flight
+                    .filter(|f| f.old == P::Games && f.game == i && f.from[0] >= 0.)
+                {
+                    let bounds = if self.list {
+                        [10., row + 6., 44., 66.]
+                    } else {
+                        [x, row, cw, (cw * 1.5).round()]
+                    };
+                    let selected = self.studio.picked_shelf.get().map_or_else(
+                        || {
+                            (bounds[0] - f.from[0]).abs() < 0.5
+                                && (bounds[1] - f.from[1] - f.offset).abs() < 0.5
+                        },
+                        |picked| picked == n,
+                    );
+                    if selected {
+                        self.studio.picked_shelf.set(Some(n));
+                        self.studio.landing.set(Some(bounds));
+                    }
+                }
                 let game = &self.games[i];
                 let key = game.key;
                 let title = game.title.clone();

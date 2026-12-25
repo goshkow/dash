@@ -200,6 +200,7 @@ fn steam_player(p: &Value) -> Option<Contact> {
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     Some(Contact {
+        last_played: Default::default(),
         played: Default::default(),
         id,
         name: name.into(),
@@ -248,6 +249,7 @@ fn read_public_profile(person: &mut Contact, data: &[u8]) -> Option<()> {
         "private" | "friendsonly" | "friendsOnly"
     ) {
         person.played.clear();
+        person.last_played.clear();
         person.availability = Availability::Private;
         return Some(());
     }
@@ -275,6 +277,16 @@ fn read_public_profile(person: &mut Contact, data: &[u8]) -> Option<()> {
                 .map(|h| (h * 60.).round() as u32)
                 .unwrap_or_default();
             person.played.insert(format!("steam:{app}"), minutes);
+            if value("hoursPlayed")
+                .replace(',', ".")
+                .parse::<f32>()
+                .is_ok_and(|v| v > 0.)
+            {
+                person
+                    .last_played
+                    .entry(format!("steam:{app}"))
+                    .or_insert(now().saturating_sub(14 * 86400));
+            }
         }
     }
     let state = field("onlineState");
@@ -453,6 +465,7 @@ pub fn contact_updates(
                         for row in v["response"]["games"].as_array().into_iter().flatten(){
                             if let (Some(id),Some(minutes))=(row["appid"].as_u64(),row["playtime_forever"].as_u64().filter(|&t|t>0)){
                                 f.played.insert(format!("steam:{id}"),minutes.min(u32::MAX as u64) as u32);
+if let Some(at)=row["rtime_last_played"].as_u64(){f.last_played.insert(format!("steam:{id}"),at);}
                             }
                         }
                         if tx.send_blocking(f).is_err(){break;}
@@ -520,6 +533,7 @@ pub fn owned(r: &mut Report) {
 }
 #[derive(Clone)]
 pub struct Story {
+    pub timestamp: u64,
     pub title: String,
     pub link: String,
     pub date: String,
@@ -554,6 +568,37 @@ pub fn game_info(id: u32, region: Region) -> GameInfo {
         released: text(&d["release_date"]["date"]).into(),
     }
 }
+pub fn epic_news() -> Vec<Story> {
+    let Some(data) = storefront_get("store-content.ak.epicgames.com", "/api/ru/content/blog")
+    else {
+        return vec![];
+    };
+    data.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let slug = text(&row["slug"]);
+            if slug.is_empty() || !slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                return None;
+            }
+            let timestamp = text(&row["date"])
+                .parse::<jiff::Timestamp>()
+                .ok()?
+                .as_second()
+                .max(0) as u64;
+            if timestamp > now() {
+                return None;
+            }
+            Some(Story {
+                timestamp,
+                link: format!("https://store.epicgames.com/ru/news/{slug}"),
+                date: age(timestamp),
+                title: one_line(text(&row["title"])),
+                image: None,
+            })
+        })
+        .collect()
+}
 pub fn news(id: u32) -> Vec<Story> {
     let mut items = vec![];
     let Some(result)=storefront_get("api.steampowered.com",&format!("/ISteamNews/GetNewsForApp/v2/?appid={id}&count=3&maxlength=440&feeds=steam_community_announcements&l=russian"))else{return items};
@@ -583,6 +628,7 @@ pub fn news(id: u32) -> Vec<Story> {
                 ))
             });
         items.push(Story {
+            timestamp: v["date"].as_u64().unwrap_or_default(),
             title: text(&v["title"]).into(),
             link,
             date: age(v["date"].as_u64().unwrap_or(0)),
@@ -605,6 +651,7 @@ pub struct Offer {
 }
 #[derive(Clone)]
 pub struct FreeGame {
+    pub steam: u32,
     pub ends: u64,
     pub title: String,
     pub url: String,
@@ -717,6 +764,7 @@ pub fn price(app: u32, region: Region) -> Option<String> {
 }
 #[derive(Default, Clone)]
 pub struct Storefront {
+    pub extra: Vec<Offer>,
     pub offers: Vec<Offer>,
     pub new: Vec<Offer>,
     pub popular: HashMap<u32, usize>,
@@ -1048,7 +1096,7 @@ fn steam_gifts(cc: &str) -> Vec<Offer> {
         })
         .collect()
 }
-fn free_games(region: Region) -> (Vec<FreeGame>, Option<(u64, Option<PathBuf>)>) {
+pub(crate) fn free_games(region: Region) -> (Vec<FreeGame>, Option<(u64, Option<PathBuf>)>) {
     let mut upcoming = None;
     let cc = region.epic().to_ascii_uppercase();
     let path = format!("/freeGamesPromotions?locale=ru&country={cc}&allowCountries={cc}");
@@ -1110,7 +1158,16 @@ fn free_games(region: Region) -> (Vec<FreeGame>, Option<(u64, Option<PathBuf>)>)
                 .flatten()
                 .find(|pic| pic["type"] == "OfferImageWide")
                 .and_then(|pic| image_cache(text(&pic["url"])));
+            let title = text(&item["title"]);
+            let steam =
+                search::steam_by_title(title, region.steam(), &crate::model::normalize(title))
+                    .and_then(|r| r.steam)
+                    .map_or(0, |p| p.0);
+            if steam != 0 {
+                art::register(format!("steam-{steam}"), Default::default());
+            }
             list.push(FreeGame {
+                steam,
                 ends,
                 title: text(&item["title"]).into(),
                 url: format!("https://store.epicgames.com/ru/p/{slug}"),
@@ -1173,18 +1230,64 @@ pub(super) fn asset(item: &Value, slots: &[&str]) -> Option<String> {
     ))
 }
 
+// StoreBrowse can omit logos even when Steam ships one in library_assets_full.
+pub(crate) fn hashed_logo(id: u32) -> Option<PathBuf> {
+    let v = storefront_get("api.steamcmd.net", &format!("/v1/info/{id}"))?;
+    let logos =
+        &v["data"][id.to_string()]["common"]["library_assets_full"]["library_logo"]["image"];
+    ["russian", "english"]
+        .iter()
+        .filter_map(|&lang| logos[lang].as_str())
+        .filter(|p| {
+            p.len() < 150
+                && !p.contains("..")
+                && p.ends_with(".png")
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        })
+        .find_map(|file| {
+            image_cache(&format!(
+                "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/{file}"
+            ))
+        })
+}
+
+fn art_index(id: u32) -> PathBuf {
+    data_path().join("art").join(format!("steam-{id}.json"))
+}
+pub(crate) fn cached_steam_art(id: u32) -> Option<[String; 3]> {
+    let path = art_index(id);
+    if path
+        .metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .ok()?
+        .as_secs()
+        > 7 * 86400
+    {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
 pub(crate) fn steam_art(id: u32) -> Option<[String; 3]> {
     let v = browse_items(&[id], "us")
         .into_iter()
         .find(|v| v["appid"].as_u64() == Some(id as u64))?;
-    Some(
-        [
-            asset(&v, &["library_capsule", "library_capsule_2x"]),
-            asset(&v, &["library_hero", "main_capsule", "header"]),
-            asset(&v, &["library_logo", "logo"]),
-        ]
-        .map(Option::unwrap_or_default),
-    )
+    let urls = [
+        asset(&v, &["library_capsule", "library_capsule_2x"]),
+        asset(&v, &["library_hero", "main_capsule", "header"]),
+        asset(&v, &["library_logo", "logo"]),
+    ]
+    .map(Option::unwrap_or_default);
+    let path = art_index(id);
+    if let (Some(dir), Ok(data)) = (path.parent(), serde_json::to_vec(&urls)) {
+        if fs::create_dir_all(dir).is_ok() {
+            let _ = fs::write(path, data);
+        }
+    }
+    Some(urls)
 }
 
 impl Storefront {
@@ -1196,6 +1299,7 @@ impl Storefront {
             .chain(&self.coming)
             .chain(&self.sale)
             .chain(self.chart.iter().map(|rank| &rank.offer))
+            .chain(&self.extra)
     }
     pub fn weight(&self, item: &Offer) -> i32 {
         item.tags
@@ -1357,7 +1461,7 @@ fn banner_art(v: &Value, id: u32) -> (String, String) {
         )
     }
 }
-fn major_releases(cc: &str) -> Vec<Ranked> {
+pub(crate) fn major_releases(cc: &str) -> Vec<Ranked> {
     let at = now();
     // Stable URLs let successive launches share the two-hour storefront cache.
     let bucket = at / 7200 * 7200;
@@ -1763,5 +1867,102 @@ mod profile_tests {
         assert!(f.playing());
         assert_eq!(f.app, 1422450);
         assert!(steam_player(&json!({"steamid":"bad"})).is_none());
+    }
+}
+
+pub fn more_games(region: Region, start: usize) -> Option<(Vec<Offer>, usize)> {
+    let cc = region.steam();
+    let data=storefront_get("store.steampowered.com",&format!("/search/results/?start={start}&count=36&filter=topsellers&category1=998&cc={cc}&l=russian&json=1"))?;
+    let items = data["items"].as_array()?;
+    let ids = items
+        .iter()
+        .filter_map(|row| {
+            text(&row["logo"])
+                .split("/apps/")
+                .nth(1)?
+                .split('/')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Some((vec![], start));
+    }
+    let epic = search::catalog_keys();
+    let assets = browse_items(&ids, cc);
+    if assets.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for v in assets {
+        let name = text(&v["name"]).trim();
+        if name.is_empty()
+            || hardware(name)
+            || v["type"] != 0
+            || v["visible"] != true
+            || v["content_descriptorids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|d| *d == 3 || *d == 4)
+        {
+            continue;
+        }
+        let Some(id) = v["appid"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
+            continue;
+        };
+        let Some(url) = asset(&v, &["main_capsule", "header"]) else {
+            continue;
+        };
+        let option = &v["best_purchase_option"];
+        let cost = if v["is_free"] == true {
+            "Бесплатно".into()
+        } else {
+            package_price(cc, option).unwrap_or_else(|| "В Steam".into())
+        };
+        rows.push(Offer {
+            id,
+            name: name.into(),
+            sale: option["discount_pct"].as_u64().unwrap_or_default() as u32,
+            cost,
+            intro: one_line(text(&v["basic_info"]["short_description"])),
+            tags: v["tagids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_u64().map(|t| t as u32))
+                .collect(),
+            poster: None,
+            epic: epic.contains(&crate::model::normalize(name)),
+            cover: art::remote(format!("deal-{id}"), [String::new(), url, String::new()]),
+        });
+    }
+    Some((rows, start + items.len()))
+}
+#[test]
+#[ignore = "Live Steam catalogue"]
+fn more_pages_are_distinct() {
+    let (a, next) = more_games(Region::default(), 0).unwrap();
+    let (b, end) = more_games(Region::default(), next).unwrap();
+    assert!(
+        next > 0
+            && end > next
+            && !a.is_empty()
+            && b.iter().any(|o| !a.iter().any(|p| o.id == p.id))
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "live news endpoints"]
+fn library_news_services() {
+    let epic = epic_news();
+    assert!(!epic.is_empty());
+    println!("Epic {}", epic.len());
+    for id in [730, 1422450, 252490] {
+        let items = news(id);
+        println!("Steam {id}: {}", items.len());
+        assert!(items.iter().any(|s| s.timestamp > 0 && !s.title.is_empty()));
     }
 }

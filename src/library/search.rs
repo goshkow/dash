@@ -280,7 +280,7 @@ pub fn find_stream(text: &str, region: Region, publish: impl Fn(&Results)) -> Re
     out
 }
 
-fn steam_by_title(title: &str, cc: &str, key: &str) -> Option<Match> {
+pub(super) fn steam_by_title(title: &str, cc: &str, key: &str) -> Option<Match> {
     steam(title, cc)?
         .into_iter()
         .find(|hit| crate::model::normalize(&hit.title) == key)

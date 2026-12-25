@@ -29,6 +29,7 @@ pub enum Kind {
     MistLogo,
     News(u8),
     Logo,
+    AppIcon(u32),
     Face,
     Small,
     Feature,
@@ -67,7 +68,7 @@ pub fn local_banner(key: &str) -> bool {
 }
 
 pub fn has_logo(key: &str) -> bool {
-    if key.starts_with("steam-") {
+    if key.starts_with("steam-") || key.starts_with("release-") || key.starts_with("pick-") {
         return true;
     }
     key != "custom"
@@ -96,6 +97,28 @@ impl Asset for Art {
 }
 fn decode((name, kind): Key) -> <Art as Asset>::Output {
     use Kind::*;
+    if let AppIcon(id) = kind {
+        // Steam caches the small square as a hash.jpg beside the library artwork folders.
+        static CACHE: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
+            crate::native::steam_folder().join("appcache/librarycache")
+        });
+        if id != 0 {
+            if let Ok(files) = std::fs::read_dir(CACHE.join(id.to_string())) {
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|v| v.to_str()) != Some("jpg") {
+                        continue;
+                    }
+                    if let Ok(icon) = image::open(path) {
+                        if icon.width() == icon.height() && icon.width() >= 16 {
+                            return Ok(render_bitmap(icon.thumbnail(48, 48)));
+                        }
+                    }
+                }
+            }
+        }
+        return decode((name, Face));
+    }
     let file = match kind {
         Cover => "cover.jpg",
         Logo | MistLogo => "logo.png",
@@ -122,8 +145,14 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
         let file = files[slot].clone().filter(|p|p.is_file()).or_else(|| {
             use crate::library::network::{image_cache,steam_art};
             let remote = LINKS.read().unwrap().get(name).map(|p|p[slot].clone());
-            if let Some(url) = remote { return image_cache(&url); }
-            let id = name.strip_prefix("steam-")?.parse::<u32>().ok()?;
+            if let Some(file)=remote.and_then(|url|image_cache(&url)){return Some(file);}
+            let id = name.strip_prefix("steam-").or_else(||name.strip_prefix("release-")).or_else(||name.strip_prefix("pick-"))?.parse::<u32>().ok()?;
+            if let Some(urls)=crate::library::network::cached_steam_art(id) {
+                if let Some(path)=image_cache(&urls[slot]) {
+                    LINKS.write().unwrap().entry(name).or_insert(urls);
+                    return Some(path);
+                }
+            }
             let resource = ["library_600x900.jpg","library_hero.jpg","logo.png"][slot];
             let base = format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/{resource}");
             image_cache(&base).or_else(|| {
@@ -131,7 +160,7 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
                 let file = urls[slot].clone();
                 LINKS.write().unwrap().insert(name, urls);
                 image_cache(&file)
-            })
+            }).or_else(|| if slot==2 {crate::library::network::hashed_logo(id)}else{None})
         }).or_else(|| if slot == 1 {files[0].clone()} else {None})
             .ok_or_else(||ImageCacheError::Asset(path.clone().into()))?;
         Cow::Owned(std::fs::read(file).map_err(|_| ImageCacheError::Asset(path.clone().into()))?)
@@ -145,6 +174,7 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
     let (w, h) = (image.width(), image.height());
     match kind {
         Cover => image = image.thumbnail(360, 540),
+        AppIcon(_) => unreachable!(),
         Face => {
             let (x, y, scale) = match name {
                 "hollow-knight" => (0.66, 0.39, 0.78),
@@ -237,11 +267,14 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
     if kind == MistLogo {
         image = image.thumbnail(190, 85).blur(3.5);
     }
+    Ok(render_bitmap(image))
+}
+fn render_bitmap(image: image::DynamicImage) -> Arc<RenderImage> {
     let mut data = image.into_rgba8();
     for pixel in data.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new([image::Frame::new(data)])))
+    Arc::new(RenderImage::new([image::Frame::new(data)]))
 }
 
 // Two scanlines at once. A new run starts only after transparent space.
@@ -500,7 +533,7 @@ mod tests {
         }
         image::imageops::crop_imm(&image, l, t, r - l + 1, b - t + 1).to_image()
     }
-    #[test]
+    #[core::prelude::v1::test]
     fn separate_dark_letters_become_white_without_changing_alpha() {
         let original = load_logo("cs2");
         let mut mark = original.clone();
@@ -658,4 +691,33 @@ mod tests {
             });
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Live regional Steam API and artwork"]
+fn live_release_art() {
+    let rows = crate::library::network::major_releases("ua");
+    assert!(!rows.is_empty());
+    let mut ids = vec![4435490, 2272360, 4530370];
+    for row in rows.iter().take(10) {
+        println!("{} {} {}", row.date, row.offer.id, row.offer.name);
+        assert!(
+            crate::library::network::release_window(crate::library::now()).contains(&row.released)
+        );
+        if !ids.contains(&row.offer.id) {
+            ids.push(row.offer.id)
+        }
+    }
+    let mut missing = Vec::new();
+    for id in ids {
+        let key = register(format!("steam-{id}"), Default::default());
+        let hero = decode((key, Kind::Hero)).is_ok();
+        let logo = decode((key, Kind::Logo)).is_ok();
+        println!("{id} banner={hero} logo={logo}");
+        if !hero || !logo {
+            missing.push(id);
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
 }

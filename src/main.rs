@@ -34,6 +34,7 @@ enum Page {
     Games,
     Shop,
     Friends,
+    Settings,
     Storage,
     Downloads,
     Sale(Store),
@@ -42,7 +43,15 @@ enum Page {
     Game(usize),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum SteamRequest {
+    Update,
+    Play,
+    Install(Option<char>),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Popup {
+    SteamConfirm(u32, SteamRequest),
+    Account,
     CancelDownload,
     InstallDisk(usize),
     Choose(usize, bool),
@@ -88,6 +97,12 @@ enum Action {
     Disk(char),
     Move(usize, char),
     Delete(usize),
+    TopNav,
+    FeedArticle(usize),
+    FeedPage(usize, isize),
+    ToggleSteamCommands,
+    ToggleBrowser,
+    ToggleLibraryNews,
     ToggleTint,
     ToggleMotion,
     Suggest,
@@ -186,6 +201,29 @@ impl Launcher {
                 matches!(
                     s.as_str(),
                     "home"
+                        | "patches"
+                        | "docs-library"
+                        | "docs-shop"
+                        | "credits"
+                        | "flight-icon"
+                        | "transfer-game"
+                        | "compact-transfer"
+                        | "transfer-wait"
+                        | "flight-home"
+                        | "flight-library"
+                        | "flight-return"
+                        | "flight-store"
+                        | "upper"
+                        | "compact-upper"
+                        | "upper-account"
+                        | "glass"
+                        | "glass-game"
+                        | "glass-dock"
+                        | "library-news"
+                        | "friends-shelf"
+                        | "home-gift"
+                        | "topics"
+                        | "shelf"
                         | "home-epic"
                         | "home-loved"
                         | "home-lower"
@@ -264,7 +302,9 @@ impl Launcher {
                         | "tilt"
                         | "morph"
                         | "recommend"
-                )
+                ) || s
+                    .strip_prefix("release-")
+                    .is_some_and(|n| n.parse::<usize>().is_ok_and(|v| v < 10))
             }),
         }
     }
@@ -343,6 +383,15 @@ impl Launcher {
         ids
     }
     fn goto(&mut self, page: Page) {
+        if let P::Game(i) = page {
+            if self.games.get(i).is_none_or(|g| self.hidden(g)) {
+                return;
+            }
+        }
+        if self.page == P::Shop && matches!(page, P::Game(_)) {
+            self.studio.from_search = self.editing || !self.store_query.is_empty();
+        }
+
         if self.page != page {
             if self.history.len() >= 32 {
                 self.history.remove(0);
@@ -368,7 +417,7 @@ impl Launcher {
             self.studio.home_tab = HomeTab::Recent;
         }
         self.page = page;
-        if page == P::Downloads {
+        if matches!(page, P::Downloads | P::Game(_)) {
             self.wake_transfers();
         }
         self.popup = D::None;
@@ -391,7 +440,7 @@ impl Launcher {
                 return;
             }
         }
-        if matches!(self.popup, D::Context(_)) && !matches!(action, A::Back) {
+        if matches!(self.popup, D::Context(_) | D::Account) && !matches!(action, A::Back) {
             self.popup = D::None;
         }
         if !self.demo {
@@ -446,7 +495,13 @@ impl Launcher {
                     self.popup = D::None;
                 } else if self.studio.rearrange {
                     self.studio.rearrange = false;
+                } else if self.page == P::Shop
+                    && self.studio.explore.is_some()
+                    && self.store_query.is_empty()
+                {
+                    self.command(Cmd::Explore(None), cx);
                 } else if self.page == P::Shop && (self.editing || !self.store_query.is_empty()) {
+                    self.studio.explore = None;
                     self.store_query.clear();
                     self.editing = false;
                     self.lookup(cx);
@@ -458,6 +513,7 @@ impl Launcher {
                     self.go_back();
                 }
             }
+            A::Show(D::Settings) => self.goto(P::Settings),
             A::Show(d) => {
                 if d == D::NewShelf {
                     self.studio.create_for = None;
@@ -509,6 +565,11 @@ impl Launcher {
                 } else {
                     self.studio.home_motion.shift(step, self.motion);
                 }
+                self.studio.rim = if self.motion && next.abs_diff(self.slide) < cols {
+                    self.studio.rim + self.slide as f32 - next as f32
+                } else {
+                    0.
+                };
                 self.slide = next;
                 if self.motion && previous != ids[self.slide] {
                     self.studio.banner = Some((previous, 0.));
@@ -516,6 +577,14 @@ impl Launcher {
             }
             A::Favorite(i) => self.games[i].favorite = !self.games[i].favorite,
             A::Search => {
+                if self.motion {
+                    self.studio.tab_enter = 0.;
+                }
+                if self.page == P::Shop {
+                    self.scroll = 0.;
+                    self.target = 0.;
+                    self.studio.explore = None;
+                }
                 if !matches!(self.page, P::Games | P::Shop) {
                     self.goto(P::Games)
                 }
@@ -576,6 +645,29 @@ impl Launcher {
                 self.popup = D::None;
             }
             A::ToggleMotion => self.motion = !self.motion,
+            A::FeedPage(index, step) => {
+                self.studio.news_motion.shift(step as f32, self.motion);
+                self.studio.news_cursor = index;
+            }
+            A::FeedArticle(i) => {
+                if let Some(story) = self
+                    .games
+                    .get(i)
+                    .filter(|g| self.public_game(g))
+                    .and_then(|g| self.rt.feed.get(&g.uid))
+                {
+                    self.open_link(story.link.clone(), cx);
+                }
+            }
+            A::ToggleSteamCommands => self.rt.prefs.steam_commands = !self.rt.prefs.steam_commands,
+            A::ToggleBrowser => self.rt.prefs.hide_browser = !self.rt.prefs.hide_browser,
+            A::ToggleLibraryNews => {
+                self.rt.prefs.hide_library_news = !self.rt.prefs.hide_library_news
+            }
+            A::TopNav => {
+                self.rt.prefs.top_nav = !self.rt.prefs.top_nav;
+                self.studio.flight = None;
+            }
             A::ToggleTint => self.tint = !self.tint,
             A::Suggest => self.suggestion = self.suggestion.wrapping_add(1),
             A::Run(i) => {
@@ -645,6 +737,10 @@ impl Launcher {
             action,
             A::Favorite(_)
                 | A::List
+                | A::TopNav
+                | A::ToggleSteamCommands
+                | A::ToggleBrowser
+                | A::ToggleLibraryNews
                 | A::ToggleTint
                 | A::ToggleMotion
                 | A::Ui(
@@ -808,7 +904,16 @@ impl Render for Launcher {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let width = f32::from(w.viewport_size().width);
         let height = f32::from(w.viewport_size().height);
-        let side = sidebar_width(width);
+        let screen_h = height;
+        let upper = self.rt.prefs.top_nav;
+        let top = if upper { view::TOP_NAV } else { 0. };
+        let height = screen_h - top;
+        let side = if !upper || (self.page == P::Games && !self.rt.prefs.hide_browser) {
+            sidebar_width(width)
+        } else {
+            0.
+        };
+        self.studio.inset = [side, top];
         self.studio.page_width = width - side;
         self.studio.pad = page_padding(width - side);
         let now = Instant::now();
@@ -866,6 +971,23 @@ impl Render for Launcher {
         self.studio.rearrange = cx.has_active_drag();
         self.advance(frame, w, cx);
         if self.motion
+            && w.is_window_active()
+            && matches!(self.page, P::Game(_) | P::Downloads | P::Home)
+            && (self.rt.steam_request.is_some()
+                || self.rt.transfers.iter().any(|t| {
+                    t.progress().is_none()
+                        && matches!(
+                            t.phase,
+                            library::downloads::Phase::Waiting
+                                | library::downloads::Phase::Downloading
+                                | library::downloads::Phase::Staging
+                                | library::downloads::Phase::Verifying
+                        )
+                }))
+        {
+            w.request_animation_frame();
+        }
+        if self.motion
             && (matches!(self.page,P::Game(i) if self.rt.pending_news.contains(&self.games[i].steam))
                 || (matches!(self.page, P::Shop | P::Sale(_))
                     && (self.rt.searching || self.rt.shop.as_ref().is_some_and(|s| !s.complete))))
@@ -876,6 +998,7 @@ impl Render for Launcher {
         if self.rt.shop.as_ref().is_some_and(|p| p.complete) {
             let offset = match self.snapshot.as_deref() {
                 Some("compact-store") => Some(555.),
+                Some("shelf") => Some(2480.),
                 Some("compact-offers") => Some(1167.),
                 Some("personal") => Some(1760.),
                 Some("scrolltest") => {
@@ -912,6 +1035,7 @@ impl Render for Launcher {
                 self.target = y;
             }
         }
+        let frame_left = if upper { 0. } else { side };
         let (body, full_h) = if self.rt.loading {
             (
                 div()
@@ -924,7 +1048,7 @@ impl Render for Launcher {
                 height,
             )
         } else {
-            self.composition(width - side, height, cx)
+            self.composition(width - frame_left, height, cx)
         };
         self.warm_store(w, cx);
         let deck = self.rt.curation.get_mut();
@@ -977,7 +1101,10 @@ impl Render for Launcher {
                 if !me.motion || me.popup != D::None || me.studio.flight.is_some() {
                     return;
                 }
-                let p = (f32::from(e.position.x) - side, f32::from(e.position.y));
+                let p = (
+                    f32::from(e.position.x) - side,
+                    f32::from(e.position.y) - top,
+                );
                 me.studio.pointer = p;
                 if me.studio.hover.is_some() {
                     cx.notify();
@@ -992,11 +1119,15 @@ impl Render for Launcher {
                 }
             }))
             .child(
-                rect(side, 0., width - side, height)
-                    .overflow_hidden()
+                rect(frame_left, top, width - frame_left, height)
+                    .when(!upper, |el| el.overflow_hidden())
                     .child(body),
             )
-            .child(self.sidebar(side, height, cx));
+            .child(if upper {
+                self.top_navigation(width, cx)
+            } else {
+                self.sidebar(side, height, cx)
+            });
         if let Some(rail) = self.scroll_rail(width, height, frame, w, cx) {
             root = root.child(rail);
         }
@@ -1004,7 +1135,7 @@ impl Render for Launcher {
             let actual = self.popup;
             self.popup = self.studio.shown_popup;
             let dialog = self
-                .popup_view(width, height, cx)
+                .popup_view(width, screen_h, cx)
                 .opacity(self.popup_opacity());
             self.popup = actual;
             root = root.child(dialog);
@@ -1013,7 +1144,7 @@ impl Render for Launcher {
             }
         }
         if !w.is_fullscreen() {
-            root = root.child(self.chrome(width, height, side));
+            root = root.child(self.chrome(width, screen_h, side));
         }
         if self.timing && self.first {
             let start = self.start;
@@ -1054,6 +1185,25 @@ impl Render for Launcher {
     }
 }
 fn main() -> Result<()> {
+    #[cfg(not(feature = "previews"))]
+    {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let place = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            native::log(&format!(
+                "panic at {place} thread={:?} {}",
+                std::thread::current().id(),
+                std::backtrace::Backtrace::force_capture()
+            ));
+            previous(info);
+        }));
+        if std::env::args().nth(1).as_deref() == Some("--queue-action") {
+            std::process::exit(if download_control::worker() { 0 } else { 2 });
+        }
+    }
     if std::env::args().any(|a| a == "--check-library") {
         library::scan_summary();
         return Ok(());
@@ -1141,6 +1291,8 @@ fn main() -> Result<()> {
                     } else if matches!(
                         name.as_str(),
                         "lookup"
+                            | "topics"
+                            | "shelf"
                             | "product"
                             | "buy-choice"
                             | "compact-store"
@@ -1161,6 +1313,8 @@ fn main() -> Result<()> {
                             | "offers"
                     ) {
                         58
+                    } else if name.starts_with("release-") {
+                        26
                     } else if name.starts_with("real") {
                         28
                     } else {
@@ -1259,12 +1413,36 @@ fn main() -> Result<()> {
                         app.games = library::catalog();
                         app.startup(cx);
                         #[cfg(not(feature = "previews"))]
-                        if !cfg!(debug_assertions) && !std::env::args().any(|a| a == "--measure") {
+                        if !cfg!(debug_assertions)
+                            && !std::env::current_exe().ok().is_some_and(|p| {
+                                p.file_stem()
+                                    .is_some_and(|s| s.to_string_lossy().ends_with("-local"))
+                            })
+                            && !std::env::args().any(|a| a == "--measure")
+                        {
                             update::watch(cx);
                         }
                     }
                     #[cfg(feature = "previews")]
                     match app.snapshot.as_deref() {
+                        Some(scene) if scene.starts_with("release-") => {
+                            let n = scene[8..].parse::<usize>().unwrap();
+                            let chart = library::network::major_releases("ua");
+                            let id = chart[n].offer.id;
+                            app.rt.shop = Some(library::network::Storefront {
+                                region: app.region,
+                                chart,
+                                complete: true,
+                                ..Default::default()
+                            });
+                            app.open_product(Product::Steam(id));
+                        }
+                        Some("topics" | "shelf") => {
+                            app.demo = false;
+                            app.goto(P::Shop);
+                            app.update_page(cx);
+                            app.editing = app.snapshot.as_deref() == Some("topics");
+                        }
                         Some("home-loved") => app.studio.home_tab = HomeTab::Loved,
                         Some("home-friends") => app.studio.home_tab = HomeTab::Friends,
                         Some("home-lower") => {
@@ -1344,7 +1522,169 @@ fn main() -> Result<()> {
                                 app.popup = D::InstallDisk(id);
                             }
                         }
-                        Some("settings") => app.popup = D::Settings,
+                        Some("settings") => app.goto(P::Settings),
+                        Some("credits") => {
+                            app.goto(P::Settings);
+                            app.target = 900.;
+                            app.scroll = 900.;
+                        }
+                        Some("docs-shop") => {
+                            app.rt.prefs.top_nav = true;
+                            app.goto(P::Shop);
+                        }
+                        Some("flight-icon") => {
+                            app.rt.prefs.top_nav = true;
+                            app.goto(P::Games);
+                            let width = f32::from(w.viewport_size().width);
+                            let side = sidebar_width(width);
+                            app.open_game(
+                                app.index("alan-wake"),
+                                [12. - side - page_padding(width - side), 51., 20., 20.],
+                            );
+                            app.studio.freeze = Some(0.33);
+                        }
+                        Some("transfer-game" | "compact-transfer" | "transfer-wait") => {
+                            let i = app.index("deadlock");
+                            app.rt.prefs.top_nav = true;
+                            app.goto(P::Game(i));
+                            let g = &app.games[i];
+                            let mut t = library::downloads::Transfer::pending(
+                                g.sources
+                                    .first()
+                                    .map(|s| s.target.clone())
+                                    .unwrap_or(Target::Steam(g.steam)),
+                                g.title.clone(),
+                                None,
+                            );
+                            t.requested = None;
+                            t.phase = library::downloads::Phase::Downloading;
+                            t.total = 585703200;
+                            if app.snapshot.as_deref() != Some("transfer-wait") {
+                                t.done = 260000000;
+                            }
+                            app.rt.transfers.push(t);
+                        }
+                        Some(
+                            "flight-home" | "flight-library" | "flight-return" | "flight-store",
+                        ) => {
+                            let mode = app.snapshot.clone().unwrap();
+                            app.rt.prefs.top_nav = true;
+                            let width = f32::from(w.viewport_size().width);
+                            let height = f32::from(w.viewport_size().height) - view::TOP_NAV;
+                            let pad = page_padding(width);
+                            let full = width - pad * 2.;
+                            let (game, origin) = if mode == "flight-home" {
+                                (app.current(), view::home::hero_bounds(full, height, 0.))
+                            } else if mode == "flight-store" {
+                                app.goto(P::Shop);
+                                (
+                                    app.spotlight().unwrap_or(0),
+                                    [
+                                        -pad,
+                                        0.,
+                                        width,
+                                        (width * 0.317)
+                                            .clamp(330., (height * 0.465).clamp(351., 540.)),
+                                    ],
+                                )
+                            } else {
+                                app.goto(P::Games);
+                                let area = width - sidebar_width(width);
+                                let inner = area - 2. * page_padding(area);
+                                let gap = (inner * 0.012).clamp(14., 21.).floor();
+                                let cw =
+                                    (inner + gap) / (inner / 175.).floor().clamp(4., 10.) - gap;
+                                (app.index("cyberpunk"), [0., 247., cw, (cw * 1.5).round()])
+                            };
+                            app.open_game(game, origin);
+                            if mode == "flight-return" {
+                                app.studio.progress = 1.;
+                                app.go_back();
+                            }
+                            app.studio.freeze =
+                                Some(if mode == "flight-home" { 0.31 } else { 0.42 });
+                        }
+                        Some("patches") => {
+                            app.goto(P::Games);
+                            for g in app
+                                .games
+                                .iter()
+                                .filter(|g| g.owned && g.installed())
+                                .take(3)
+                            {
+                                let mut t = library::downloads::Transfer::pending(
+                                    g.sources
+                                        .first()
+                                        .map(|s| s.target.clone())
+                                        .unwrap_or(Target::Steam(g.steam)),
+                                    g.title.clone(),
+                                    None,
+                                );
+                                t.phase = library::downloads::Phase::Update;
+                                app.rt.transfers.push(t);
+                            }
+                        }
+                        Some(
+                            "glass" | "glass-game" | "glass-dock" | "library-news" | "docs-library"
+                            | "friends-shelf" | "home-gift",
+                        ) => {
+                            let mode = app.snapshot.clone().unwrap();
+                            app.rt.prefs.top_nav = true;
+                            app.rt.name = "дич".into();
+                            if mode == "docs-library" {
+                                app.rt.prefs.top_nav = false;
+                                app.rt.name = "Player".into();
+                            }
+                            if mode == "library-news" || mode == "docs-library" {
+                                app.goto(P::Games);
+                                for g in app.games.iter().filter(|g| g.owned) {
+                                    if let Some(&(title, date, _)) = steam_data::news(g.key).first()
+                                    {
+                                        app.rt.feed.insert(
+                                            g.uid.clone(),
+                                            library::network::Story {
+                                                timestamp: 0,
+                                                title: title.into(),
+                                                date: date.into(),
+                                                link: String::new(),
+                                                image: None,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else if mode == "home-gift" {
+                                let (epic, _) = library::network::free_games(app.region);
+                                app.rt.shop = Some(library::network::Storefront {
+                                    epic,
+                                    complete: true,
+                                    ..Default::default()
+                                });
+                                app.scroll = 600.;
+                                app.target = 600.;
+                            } else if mode == "friends-shelf" {
+                                for (n, f) in app.rt.contacts.iter_mut().enumerate() {
+                                    f.played.insert(
+                                        format!("steam:{}", [730, 1422450, 252490][n % 3]),
+                                        60,
+                                    );
+                                }
+                                app.scroll = 1550.;
+                                app.target = 1550.;
+                            } else if mode != "glass" {
+                                app.goto(P::Game(app.index("deadlock")));
+                                if mode == "glass-dock" {
+                                    app.scroll = 560.;
+                                    app.target = 560.;
+                                }
+                            }
+                        }
+                        Some("upper" | "compact-upper" | "upper-account") => {
+                            app.rt.prefs.top_nav = true;
+                            app.goto(P::Games);
+                            if app.snapshot.as_deref() == Some("upper-account") {
+                                app.popup = D::Account;
+                            }
+                        }
                         Some("filters") => {
                             app.goto(P::Games);
                             app.popup = D::Filters;

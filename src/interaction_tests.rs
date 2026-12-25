@@ -943,7 +943,10 @@ fn game_and_home_accept_clicks_while_the_art_settles(cx: &mut TestAppContext) {
         (id, origin, side + a.studio.pad, a.games[id].favorite)
     });
     ui.run_until_parked();
-    let fav = point(px(left + 207.), px(768. * 0.45 - 6.));
+    let fav = point(
+        px(left + 207.),
+        px(super::view::banner_height(1366. - side, 768.) - 6.),
+    );
     ui.simulate_click(fav, Modifiers::default());
     app.update(ui, |a, cx| {
         assert!(a.studio.flight.is_some());
@@ -1237,9 +1240,11 @@ fn game_links_and_installation_keep_dash_open(cx: &mut TestAppContext) {
         assert_eq!(a.rt.opened.len(), 1);
         a.command(Cmd::InstallDisk(i, 'F'), cx);
         assert_eq!(a.rt.opened.len(), 1);
+        a.rt.prefs.steam_commands = true;
+        let before = a.page;
         a.command(Cmd::InstallDisk(i, 'D'), cx);
         assert_eq!(a.rt.opened.last().unwrap(), "steam://install/381210");
-        assert!(a.page == P::Downloads && a.popup == D::None);
+        assert!(a.page == before && a.popup == D::None);
     });
 }
 #[test]
@@ -1291,8 +1296,8 @@ fn cancel_does_not_retarget_the_next_game(cx: &mut TestAppContext) {
     let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
     app.update(cx, |a, cx| {
         a.rt.transfers = vec![
-            Transfer::pending(Target::Steam(42), "One".into(), Some('C')),
-            Transfer::pending(Target::Steam(73), "Two".into(), Some('D')),
+            Transfer::pending(Target::Epic("42".into()), "One".into(), Some('C')),
+            Transfer::pending(Target::Epic("73".into()), "Two".into(), Some('D')),
         ];
         a.command(Cmd::AskCancel(0), cx);
         assert!(a.popup == D::CancelDownload);
@@ -1383,7 +1388,16 @@ fn home_tabs_stats_and_picker_are_operable(cx: &mut TestAppContext) {
     assert!(app.read_with(ui, |a, _| a.scroll > 100. && a.page == P::Home));
     ui.simulate_keystrokes("home");
     ui.simulate_click(p(w - 70., tabs), Modifiers::default());
-    assert!(app.read_with(ui, |a, _| a.scroll == a.limit && a.scroll > 100.));
+    // The friends and new releases rows follow the picker, so the picker is no longer the page end.
+    app.read_with(ui, |a, _| {
+        let expected = a.studio.hero[3]
+            + super::view::home::shelf_gap(768.)
+            + super::view::home::tile_height(w, 768.)
+            + 94.
+            + 176.
+            - 38.;
+        assert!((a.scroll - expected.min(a.limit)).abs() < 1. && a.scroll > 100.);
+    });
 }
 #[gpui::test]
 fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
@@ -1423,6 +1437,7 @@ fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
                 score: 0,
             }],
             epic: vec![FreeGame {
+                steam: 0,
                 ends: u64::MAX,
                 title: "Example C".into(),
                 url: "https://store.epicgames.com/ru/p/example-c".into(),
@@ -1543,4 +1558,261 @@ fn game_window_close_does_not_navigate(cx: &mut TestAppContext) {
         assert!(app.read_with(&ui.cx, |a, _| (a.page, a.history.len())) == before);
         assert!(ui.windows().is_empty(), "DASH stayed open at {width} px");
     }
+}
+
+#[gpui::test]
+fn hiding_blocks_other_store_and_recommendations(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        a.rt = super::runtime::Runtime::preview();
+        let id = a.index("deadlock");
+        let title = a.games[id].title.clone();
+        let steam = a.games[id].steam;
+        a.game_action(id, super::GameAction::Hide, cx);
+        assert!(a.blocked(steam, ""));
+        assert!(a.blocked(0, &title.to_uppercase()));
+        assert!(!a.spotlights().contains(&id) && !a.results().contains(&id));
+        for tab in [
+            super::HomeTab::Friends,
+            super::HomeTab::Loved,
+            super::HomeTab::Recent,
+        ] {
+            assert!(!a.home_ids(tab, super::library::now()).contains(&id));
+        }
+        a.game_action(id, super::GameAction::Restore, cx);
+        assert!(!a.blocked(steam, &title));
+    });
+}
+
+#[gpui::test]
+fn upper_navigation_and_account_menu(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut a = Launcher::new(focus, Instant::now());
+        a.rt = super::runtime::Runtime::preview();
+        a.motion = false;
+        a.snapshot = None;
+        a.rt.prefs.top_nav = true;
+        a
+    });
+    for width in [920., 1366., 1920.] {
+        ui.simulate_resize(gpui::size(px(width), px(680.)));
+        ui.run_until_parked();
+        ui.simulate_click(
+            point(px(if width < 1110. { 250. } else { 335. }), px(20.)),
+            Modifiers::default(),
+        );
+        assert!(app.read_with(ui, |a, _| a.page == P::Games));
+        ui.simulate_click(point(px(width - 196.), px(21.)), Modifiers::default());
+        ui.run_until_parked();
+        assert!(app.read_with(ui, |a, _| a.popup == D::Account));
+        ui.simulate_click(point(px(width - 244.), px(196.)), Modifiers::default());
+        ui.run_until_parked();
+        assert!(app.read_with(ui, |a, _| a.page == P::Settings && a.popup == D::None));
+    }
+}
+
+#[gpui::test]
+fn steam_passive_mode_never_dispatches_transfer_actions(cx: &mut TestAppContext) {
+    use super::{
+        library::downloads::{Phase, Transfer},
+        model::Target,
+        studio::Cmd,
+    };
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.rt = super::runtime::Runtime::preview();
+        a.motion = false;
+        a
+    });
+    app.update(ui, |a, cx| {
+        assert!(!a.rt.prefs.steam_commands);
+        for id in [252490, 1422450, 4704690] {
+            a.rt.transfers = vec![Transfer::pending(
+                Target::Steam(id),
+                "test".into(),
+                Some('D'),
+            )];
+            for phase in [
+                Phase::Update,
+                Phase::Waiting,
+                Phase::Queued,
+                Phase::Paused,
+                Phase::Downloading,
+                Phase::Staging,
+                Phase::Verifying,
+            ] {
+                a.rt.transfers[0].phase = phase;
+                a.control_transfer(0, cx);
+                a.command(Cmd::UpdateAndPlay(id), cx);
+                assert!(a.rt.opened.is_empty() && !a.rt.transfer_busy);
+            }
+        }
+    });
+}
+
+#[gpui::test]
+fn library_lands_in_the_same_shelf_after_resize(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.rt = super::runtime::Runtime::preview();
+        a.rt.prefs.top_nav = true;
+        a.goto(P::Games);
+        a.studio.freeze = Some(0.13);
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    let x = super::view::sidebar_width(1366.) + 80.;
+    ui.simulate_click(point(px(x), px(350.)), Modifiers::default());
+    ui.run_until_parked();
+    let (from, shelf) = app.read_with(ui, |a, _| {
+        let f = a.studio.flight.unwrap();
+        assert!(f.old == P::Games);
+        let b = a.studio.landing.get().unwrap();
+        assert_eq!(b, f.from);
+        (b, a.studio.picked_shelf.get().unwrap())
+    });
+    app.update(ui, |a, cx| {
+        a.studio.freeze = Some(1.);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    ui.simulate_resize(gpui::size(px(1024.), px(720.)));
+    app.update(ui, |a, cx| {
+        a.act(A::Back, cx);
+        a.studio.freeze = Some(0.3);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    app.read_with(ui, |a, _| {
+        assert!(a.studio.flight.is_some_and(|f| f.closing));
+        assert_eq!(a.studio.picked_shelf.get(), Some(shelf));
+        assert_ne!(a.studio.landing.get().unwrap()[2], from[2]);
+    });
+}
+
+#[gpui::test]
+fn update_from_game_keeps_page_and_scroll(cx: &mut TestAppContext) {
+    use super::{
+        library::downloads::{Phase, Transfer},
+        Target,
+    };
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        let i = a.index("deadlock");
+        a.goto(P::Game(i));
+        a.scroll = 197.;
+        a.rt.prefs.steam_commands = true;
+        let mut t = Transfer::pending(Target::Steam(1422450), "Deadlock".into(), Some('C'));
+        t.requested = None;
+        t.phase = Phase::Update;
+        a.rt.transfers = vec![t];
+        a.control_transfer(0, cx);
+        assert!(a.page == P::Game(i) && a.scroll == 197.);
+        assert!(a.rt.steam_request.is_some_and(|(id, _)| id == 1422450));
+    });
+}
+
+#[gpui::test]
+fn library_rail_expands_from_icon_and_returns(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.rt = super::runtime::Runtime::preview();
+        a.rt.prefs.top_nav = true;
+        a.goto(P::Games);
+        a.studio.freeze = Some(0.33);
+        a
+    });
+    ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+    ui.run_until_parked();
+    ui.simulate_click(
+        point(px(78.), px(super::view::TOP_NAV + 61.)),
+        Modifiers::default(),
+    );
+    ui.run_until_parked();
+    app.update(ui, |a, cx| {
+        let f = a.studio.flight.unwrap();
+        assert_eq!(f.from[1..], [51., 20., 20.]);
+        assert_eq!(
+            f.from[0]
+                + super::view::sidebar_width(1366.)
+                + super::view::page_padding(1366. - super::view::sidebar_width(1366.)),
+            12.
+        );
+        a.act(A::Back, cx);
+        let back = a.studio.flight.unwrap();
+        assert!(back.closing && back.from == f.from && back.start == 0.33);
+        a.studio.freeze = Some(0.);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(app.read_with(ui, |a, _| a.page == P::Games && a.studio.flight.is_none()));
+}
+
+#[gpui::test]
+fn news_can_change_direction_without_a_jump(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        a.goto(P::Games);
+        a.motion = true;
+        a.act(A::FeedPage(4, 4), cx);
+        assert_eq!(a.studio.news_motion.offset, -4.);
+        a.studio.news_motion.offset = -1.25;
+        a.act(A::FeedPage(0, -4), cx);
+        assert_eq!(a.studio.news_motion.offset, 2.75);
+        a.motion = false;
+        a.act(A::FeedPage(4, 4), cx);
+        assert_eq!(a.studio.news_motion.offset, 0.);
+    });
+}
+
+#[gpui::test]
+fn transfer_rate_tracks_only_the_visible_active_game(cx: &mut TestAppContext) {
+    use super::{
+        library::downloads::{Phase, Transfer},
+        Target,
+    };
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, _| {
+        let i = a.index("deadlock");
+        let g = &a.games[i];
+        let target = g
+            .sources
+            .first()
+            .map(|s| s.target.clone())
+            .unwrap_or(Target::Steam(g.steam));
+        a.rt.transfers = vec![Transfer::pending(target, g.title.clone(), None)];
+        for phase in [
+            Phase::Update,
+            Phase::Waiting,
+            Phase::Paused,
+            Phase::Queued,
+            Phase::Downloading,
+            Phase::Staging,
+            Phase::Verifying,
+        ] {
+            a.rt.transfers[0].phase = phase;
+            for page in [
+                P::Game(i),
+                P::Downloads,
+                P::Game(a.index("cyberpunk")),
+                P::Home,
+                P::Games,
+                P::Shop,
+            ] {
+                a.page = page;
+                let fast = (page == P::Game(i) || page == P::Downloads)
+                    && matches!(
+                        phase,
+                        Phase::Downloading | Phase::Staging | Phase::Verifying
+                    );
+                assert_eq!(a.poll_seconds(), if fast { 1 } else { 4 }, "{phase:?}");
+            }
+        }
+        a.rt.transfers.clear();
+        a.page = P::Downloads;
+        assert_eq!(a.poll_seconds(), 4);
+    });
 }

@@ -10,17 +10,17 @@ pub(super) fn smooth(v: f32) -> f32 {
     let p = v.clamp(0., 1.);
     p * p * (3. - 2. * p)
 }
-pub(super) fn banner_height(w: f32, h: f32) -> f32 {
-    (w * 0.31).clamp(312., (h * 0.45).clamp(334., 540.))
+pub(crate) fn banner_height(w: f32, h: f32) -> f32 {
+    (w * 0.335).clamp(330., (h * 0.49).clamp(350., 576.))
 }
 
 // Angular frequency controls the initial response, independently of the rest threshold.
 // The closing motion has less distance to travel before the shelf is usable.
-const OPEN_RATE: f32 = 25.;
-const CLOSE_RATE: f32 = 31.;
+const OPEN_RATE: f32 = 18.5;
+const CLOSE_RATE: f32 = 21.;
 const DETAILS_READY: f32 = 0.82;
 const LIBRARY_READY: f32 = 0.12;
-const PORTRAIT_HANDOFF: f32 = 0.37;
+const PORTRAIT_HANDOFF: f32 = 0.52;
 
 // Exact solution of x'' + 2ωx' + ω²(x - target) = 0. Both position and
 // velocity are continuous if an input reverses the direction between frames.
@@ -127,7 +127,7 @@ mod tests {
         for hz in [30., 60., 120., 144., 240.] {
             for pixels in [1280., 1920., 3840.] {
                 for (closing, start, input_by, fast_by) in
-                    [(false, 0., 0.13, 0.16), (true, 1., 0.12, 0.13)]
+                    [(false, 0., 0.175, 0.216), (true, 1., 0.18, 0.19)]
                 {
                     let sample = |t| sample_flight(start, 0., closing, t, pixels);
                     assert_eq!(sample(0.), (start, 0.));
@@ -138,7 +138,7 @@ mod tests {
                     let mut prev_step = pixels;
                     let mut braking_frames = 0;
                     let mut settled = false;
-                    for i in 1..=140 {
+                    for i in 1..=195 {
                         let time = i as f32 / hz;
                         let (p, v) = sample(time);
                         let step = (p - prev).abs() * pixels;
@@ -199,7 +199,7 @@ mod tests {
                     assert!(velocity <= 0.);
                 }
             }
-            assert_eq!(sample_flight(p, v, true, 0.5, 1920.), (0., 0.));
+            assert_eq!(sample_flight(p, v, true, 0.65, 1920.), (0., 0.));
         }
     }
 
@@ -218,16 +218,16 @@ mod tests {
                 let [x, y, ..] = at(t).portrait;
                 (x - origin[0]).hypot(y - origin[1])
             };
-            assert!(at(0.18).banner_alpha < 0.02);
-            assert!(distance(0.18) > 5.);
-            let mut last = distance(0.18);
-            for ms in [200, 220, 240, 260, 280, 300] {
+            assert!(at(0.25).banner_alpha < 0.02);
+            assert!(distance(0.25) > 5.);
+            let mut last = distance(0.25);
+            for ms in [270, 290, 310, 340, 370, 400] {
                 let next = distance(ms as f32 * 0.001);
                 assert!(next > 0. && next < last);
                 last = next;
             }
-            assert_eq!(at(0.5).portrait, origin);
-            assert_eq!(at(0.5).banner_alpha, 0.);
+            assert_eq!(at(0.65).portrait, origin);
+            assert_eq!(at(0.65).banner_alpha, 0.);
         }
     }
 
@@ -486,14 +486,8 @@ impl Launcher {
         if s.shown_page != Some(self.page) {
             s.store_hover = None;
             s.store_reveal.clear();
-            s.departure = s
-                .shown_page
-                .filter(|_| self.motion && s.flight.is_none())
-                .map(|page| (page, s.shown_scroll));
-            s.page_enter = if s.departure.is_some() { 0. } else { 1. };
             s.shown_page = Some(self.page);
         }
-        s.shown_scroll = self.scroll;
         if s.shown_popup != self.popup && self.popup != D::None {
             s.popup_enter = 0.;
             s.shown_popup = self.popup;
@@ -506,10 +500,58 @@ impl Launcher {
             };
             *t < 1.
         };
-        let mut animating = tick(&mut s.page_enter, 0.17);
+        let mut animating = false;
+        if self.page == P::Games && self.rt.prefs.top_nav && !self.rt.prefs.hide_browser {
+            if self.motion {
+                approach(
+                    &mut s.browser_scroll,
+                    &mut s.browser_speed,
+                    s.browser_target,
+                    29.,
+                    dt,
+                );
+            } else {
+                s.browser_scroll = s.browser_target;
+                s.browser_speed = 0.;
+            }
+            animating |= s.browser_scroll != s.browser_target;
+        } else {
+            s.browser_grab = None;
+        }
+        let active = match self.page {
+            P::Home => 0,
+            P::Games | P::Game(_) | P::Downloads => 1,
+            P::Shop | P::Sale(_) => 2,
+            P::Friends => 3,
+            P::Storage => 4,
+            _ => 5,
+        };
+        let flat = s.flat || !self.query.is_empty() || s.only_favorites;
+        for (i, v) in s
+            .nav
+            .iter_mut()
+            .chain(std::iter::once(&mut s.flat_mix))
+            .enumerate()
+        {
+            let goal = if i == 5 { flat } else { i == active };
+            let target = if goal { 1. } else { 0. };
+            if !self.motion || (i == 5 && self.page != P::Games) {
+                *v = target
+            } else {
+                *v += (target - *v).clamp(-dt * 6.5, dt * 6.5);
+            }
+            animating |= *v != target;
+        }
+        if self.motion && s.rim.abs() > 0.001 {
+            s.rim *= (-dt * 23.).exp();
+            animating = true;
+        } else {
+            s.rim = 0.;
+        }
         animating |= tick(&mut s.tab_enter, 0.17);
         animating |= tick(&mut s.filter_enter, 0.16);
         for (track, page) in [
+            (&mut s.news_motion, P::Games),
             (&mut s.chart_motion, P::Shop),
             (&mut s.deals_motion, P::Shop),
             (&mut s.home_motion, P::Home),
@@ -537,9 +579,6 @@ impl Launcher {
             animating |= *v != goal;
             *v > 0.0 || goal > 0.0
         });
-        if !animating {
-            s.departure = None;
-        }
         if self.popup != D::None {
             animating |= tick(&mut s.popup_enter, 0.16);
         } else if s.shown_popup != D::None {
@@ -698,62 +737,74 @@ impl Launcher {
             w.request_animation_frame();
         }
     }
+    fn browser_width(&self, page: P, width: f32) -> f32 {
+        if page == P::Games && self.rt.prefs.top_nav && !self.rt.prefs.hide_browser {
+            sidebar_width(width)
+        } else {
+            0.
+        }
+    }
+    // A route owns its rail. Keep the transition canvas in window coordinates.
+    fn route_body(&mut self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
+        let rail = self.browser_width(self.page, w);
+        let old = (self.studio.pad, self.studio.page_width);
+        self.studio.pad = page_padding(w - rail);
+        self.studio.page_width = w - rail;
+        let (body, full) = self.body(w - rail, h, cx);
+        (self.studio.pad, self.studio.page_width) = old;
+        if rail == 0. {
+            return (body, full);
+        }
+        let top = self.studio.inset[1];
+        (
+            rect(0., -top, w, h + top)
+                .child(
+                    rect(rail, 0., w - rail, h + top)
+                        .overflow_hidden()
+                        .child(rect(0., top, w - rail, h).child(body)),
+                )
+                .child(self.library_browser(rail, h, cx)),
+            full,
+        )
+    }
     pub fn composition(&mut self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
         let Some(f) = self.studio.flight else {
-            let (body, full) = self.body(w, h, cx);
-            if let Some((page, scroll)) = self.studio.departure {
-                let t = self.studio.page_enter;
-                if t < 0.44 {
-                    let (current, position) = (self.page, self.scroll);
-                    self.page = page;
-                    self.scroll = scroll;
-                    let old = self.body(w, h, cx).0;
-                    self.page = current;
-                    self.scroll = position;
-                    return (
-                        rect(0., 0., w, h)
-                            .child(old)
-                            .child(rect(0., 0., w, h).bg(rgb(BG)).opacity(smooth(t / 0.44)))
-                            .child(rect(0., 0., w, h).block_mouse_except_scroll()),
-                        full,
-                    );
-                }
-                return (
-                    rect(0., 0., w, h).child(body).child(
-                        rect(0., 0., w, h)
-                            .bg(rgb(BG))
-                            .opacity(1. - smooth((t - 0.44) / 0.56)),
-                    ),
-                    full,
-                );
-            }
-            return (body, full);
+            return self.route_body(w, h, cx);
         };
         let size = self.studio.progress;
-        let pad = self.studio.pad;
+        let pad = page_padding(w);
+        let rail = self.browser_width(f.old, w);
+        let source_pad = page_padding(w - rail);
+        let inset = self.studio.inset[1];
         let (page, scroll) = (self.page, self.scroll);
         // Input can resume during settling. Follow the actual scroll offset of
         // the live page so neither the banner nor the returning card jumps.
         let source_scroll = if f.closing { scroll } else { f.offset };
         let detail_scroll = if f.closing { f.detail_offset } else { scroll };
-        let shared_banner = matches!(f.old, P::Home | P::Shop) && f.from[2] >= f.from[3];
+        let shared_banner = (f.from[1] + f.offset).abs() < 2.
+            && match f.old {
+                P::Home => (f.from[2] - w + 2. * pad).abs() < 2.,
+                P::Shop => (f.from[2] - w).abs() < 2.,
+                _ => false,
+            };
         let old_alpha = if shared_banner {
             1. - smooth(size / 0.51)
         } else {
-            1. - smooth((size - 0.035) / 0.66)
+            1. - smooth((size - 0.06) / 0.54)
         };
-        let blend = smooth((size - 0.16) / (DETAILS_READY - 0.16));
+        // Let the source text clear before the new controls appear over it.
+        let blend = smooth((size - 0.46) / (DETAILS_READY - 0.46));
         self.page = f.old;
         self.scroll = source_scroll;
         let (old, old_h) = if old_alpha > 0. || f.closing {
-            self.body(w, h, cx)
+            self.route_body(w, h, cx)
         } else {
             (div(), 0.)
         };
         self.page = P::Game(f.game);
         self.scroll = detail_scroll;
         let (new, detail_h) = if !f.closing || blend > 0. {
-            self.body(w, h, cx)
+            self.route_body(w, h, cx)
         } else {
             (div(), 0.)
         };
@@ -761,21 +812,61 @@ impl Launcher {
         self.scroll = scroll;
         let full_h = if f.closing { old_h } else { detail_h };
         let g = &self.games[f.game];
-        let [mut xx, yy, mut ww, hh] = f.from;
+        let [mut xx, yy, mut ww, hh] = if f.old == P::Games {
+            self.studio
+                .landing
+                .get()
+                .map(|[x, y, w, h]| [x, y - f.offset, w, h])
+                .unwrap_or(f.from)
+        } else {
+            f.from
+        };
         let home_banner = f.old == P::Home && shared_banner;
         if home_banner {
             xx -= pad;
             ww += 2. * pad;
         }
-        let source = [xx + pad, yy + (f.offset - source_scroll), ww, hh];
+        let from_icon = f.old == P::Games && f.from[0] < 0. && f.from[2] == 20.;
+        let lift = if home_banner && self.motion {
+            source_scroll.min(hh) * 0.14
+        } else {
+            0.
+        };
+        let source = [
+            if from_icon {
+                12.
+            } else {
+                xx + rail + source_pad
+            },
+            if from_icon {
+                yy
+            } else {
+                yy + (f.offset - source_scroll) + lift
+            },
+            ww,
+            hh,
+        ];
         let final_h = banner_height(w, h);
         let frame = surface(source, w, final_h, detail_scroll, size);
         let [left, top, width, height] = frame.bounds;
-        let is_tile = ww < hh && f.old != P::Friends;
+        let extension =
+            if home_banner || f.old == P::Shop && ww >= w - 1. && (yy + f.offset).abs() < 2. {
+                inset
+            } else {
+                inset * size
+            };
+        let (top, height) = (top - extension, height + extension);
+        let is_tile = from_icon || ww < hh && f.old != P::Friends;
         let compact = is_tile && ww <= 50.;
         let [radius, logo_x0, logo_y0, logo_w0, logo_h0] = if is_tile {
             [
-                if compact { 6. } else { COVER_RADIUS },
+                if from_icon {
+                    4.
+                } else if compact {
+                    6.
+                } else {
+                    COVER_RADIUS
+                },
                 ww * 0.1,
                 hh * 0.45,
                 ww * 0.8,
@@ -783,7 +874,7 @@ impl Launcher {
             ]
         } else if home_banner {
             [0., pad + 9., hh * 0.353, (ww - 2. * pad) * 0.37, hh * 0.215]
-        } else if f.old == P::Shop {
+        } else if f.old == P::Shop && ww >= w - 1. {
             [0., pad, hh * 0.298, (ww - 2. * pad) * 0.39, hh * 0.294]
         } else if f.old == P::Friends {
             [17., 18., 104., ww - 40., 53.]
@@ -796,16 +887,23 @@ impl Launcher {
                 hh * 0.267,
             ]
         };
-        let r = radius * (1. - size);
-        let mut canvas = rect(0., 0., w, h).overflow_hidden().bg(rgb(BG));
+        let r = radius * (1. - smooth(size))
+            + if shared_banner {
+                0.
+            } else {
+                4. * size * (1. - size) * 10.
+            };
+        let mut canvas = rect(0., 0., w, h).child(rect(0., -inset, w, h + inset).bg(rgb(BG)));
         let source_page = div().id("morph-from").size_full().absolute().child(old);
         let controls = if shared_banner {
             (old_alpha > 0.).then(|| source_page.opacity(old_alpha))
         } else {
             if old_alpha > 0. {
-                canvas = canvas
-                    .child(source_page)
-                    .child(rect(0., 0., w, h).bg(rgb(BG)).opacity(1. - old_alpha));
+                canvas = canvas.child(source_page).child(
+                    rect(0., -inset, w, h + inset)
+                        .bg(rgb(BG))
+                        .opacity(1. - old_alpha),
+                );
             }
             None
         };
@@ -814,7 +912,18 @@ impl Launcher {
         if is_tile && frame.banner_alpha < 1. {
             let [x, y, cw, ch] = frame.portrait;
             let slot = (yy + f.offset).round() as usize;
-            let art = if compact {
+            let art = if from_icon {
+                let edge = cw.min(48.);
+                rect((cw - edge) * 0.5, (ch - edge) * 0.5, edge, edge)
+                    .child(picture(
+                        g.key,
+                        art::Kind::AppIcon(g.steam),
+                        edge,
+                        edge,
+                        edge * 0.2,
+                    ))
+                    .opacity(1. - smooth(size / 0.30))
+            } else if compact {
                 poster(g, cw, ch, radius)
             } else {
                 self.card_art(f.game, slot, cw, ch)
@@ -823,8 +932,10 @@ impl Launcher {
         }
 
         let haze = 4. * size * (1. - size);
-        let scene_w = scene_width(is_tile, width, height, w, final_h);
-        let alpha = if shared_banner {
+        let scene_w = scene_width(is_tile, width, height, w, final_h + inset);
+        let alpha = if from_icon {
+            smooth(size / 0.32)
+        } else if shared_banner {
             1.
         } else if is_tile {
             frame.banner_alpha
@@ -833,13 +944,18 @@ impl Launcher {
         };
         if alpha > 0. && top + height > 0. {
             let offset = detail_scroll.min(final_h) * size;
-            let blur = (smooth(offset / (height * 0.93)) * 0.94).max(haze * 0.16);
+            let blur = (smooth(offset / (frame.bounds[3] * 0.93)) * 0.94).max(haze * 0.16);
             let banner = rect(left, top, width, height).overflow_hidden().child(
                 self.game_scene(g, scene_w, height, blur, 1., offset)
                     .left(px((width - scene_w) * 0.5)),
             );
-            let banner = if home_banner && size < 0.44 {
-                banner.child(home::scene(g, width, height).opacity(1. - smooth(size / 0.44)))
+            let banner = if shared_banner && size < 0.56 {
+                let prior = if home_banner {
+                    home::scene(g, width, height)
+                } else {
+                    Self::store_shade(backdrop(g, width, height, 0., 0.), width, height)
+                };
+                banner.child(prior.opacity(1. - smooth(size / 0.56)))
             } else {
                 banner
             };
@@ -853,13 +969,19 @@ impl Launcher {
             // the artwork. Use the same offset for the pinned bar and its logo.
             let rise = (12. + ((source[1] + hh - final_h) * 0.16).clamp(0., 40.))
                 * (1. - smooth(detail_scroll / (final_h * 0.5)));
+            // Reveal the detail chrome inside the same expanding surface.
+            // At input handoff the clip reaches the whole viewport.
+            let reveal = smooth((size - 0.46) / (DETAILS_READY - 0.46));
+            let x = mix(left, 0., reveal);
+            let y = mix(top, -inset, reveal);
+            let cw = mix(width, w, reveal);
+            let ch = mix(height, h + inset, reveal);
             canvas = canvas.child(
-                div()
-                    .id("morph-to")
-                    .top(px(rise * (1. - size)))
-                    .size_full()
-                    .absolute()
-                    .child(new.opacity(blend)),
+                rect(x, y, cw, ch).overflow_hidden().child(
+                    rect(0., rise * (1. - size) + inset, w, h)
+                        .id("morph-to")
+                        .child(new.opacity(blend)),
+                ),
             );
         }
 
@@ -871,7 +993,7 @@ impl Launcher {
                 .banner
                 .map_or(1., |(_, t)| 1. - smooth(smooth(t) / 0.64))
         } else {
-            1.
+            smooth(size / 0.28)
         };
         if logo_alpha > 0. {
             let [x, y, lw, lh] = details::game_header(w - 2. * pad, final_h, detail_scroll).logo;
@@ -898,9 +1020,15 @@ impl Launcher {
         (canvas, full_h)
     }
     pub(super) fn sharing_banner(&self) -> bool {
-        self.studio
-            .flight
-            .is_some_and(|f| f.old == self.page && f.from[2] >= f.from[3])
+        self.studio.flight.is_some_and(|f| {
+            f.old == self.page
+                && (f.from[1] + f.offset).abs() < 2.
+                && match f.old {
+                    P::Home => (f.from[2] - self.studio.hero[2]).abs() < 2.,
+                    P::Shop => (f.from[2] - self.studio.page_width).abs() < 2.,
+                    _ => false,
+                }
+        })
     }
 
     pub(super) fn rotating_banner(&self, g: &Game, w: f32, h: f32, r: f32) -> Div {
@@ -968,13 +1096,77 @@ impl Launcher {
     // game can still be visible in a second library shelf.
     pub(super) fn moving_source(&self, i: usize, x: f32, y: f32) -> bool {
         self.studio.flight.is_some_and(|f| {
-            f.old == self.page
-                && f.game == i
-                && (f.from[0] - x).abs() < 0.5
-                && (f.from[1] + f.offset - y).abs() < 0.5
+            let origin = if f.old == P::Games {
+                self.studio.landing.get()
+            } else {
+                None
+            };
+            let [left, top, ..] = origin.unwrap_or([f.from[0], f.from[1] + f.offset, 0., 0.]);
+            f.old == self.page && f.game == i && (left - x).abs() < 0.5 && (top - y).abs() < 0.5
         })
     }
 
+    pub(super) fn update_badge(&self, g: &Game, w: f32, h: f32, radius: f32) -> Div {
+        let mut d = rect(0., 0., w, h);
+        if let Some(row) = self.transfer_for(g).and_then(|i| self.rt.transfers.get(i)) {
+            let small = w < 130.;
+            let size = if small { 10. } else { 14. };
+            let pad = if small { 4. } else { 10. };
+            d = d
+                .rounded(px(radius))
+                .overflow_hidden()
+                .bg(rgba(0x10162162))
+                .children((0..16).map(|i| {
+                    let inset = i as f32;
+                    let alpha = (92. * (1. - inset / 16.).powi(2)) as u32;
+                    rect(inset, inset, w - inset * 2., h - inset * 2.)
+                        .rounded(px((radius - inset).max(0.)))
+                        .border_1()
+                        .border_color(rgba(0x42afff00 | alpha))
+                }))
+                .child(
+                    rect(w - pad - size, pad, size, size)
+                        .rounded_full()
+                        .bg(rgb(0x59bdff))
+                        .border_2()
+                        .border_color(rgb(0x153859)),
+                );
+            if !small {
+                let text = if let Some(p) = row.progress().filter(|v| *v > 0.) {
+                    format!("{:.0}%", p * 100.)
+                } else {
+                    match row.phase {
+                        library::downloads::Phase::Update => "Обновление",
+                        library::downloads::Phase::Waiting => "Ожидание",
+                        _ => row.phase.label(),
+                    }
+                    .to_string()
+                };
+                d = d.child(label(
+                    pad,
+                    pad + size / 2.,
+                    w - 3. * pad - size,
+                    text,
+                    12.,
+                    BOLD,
+                    WHITE,
+                ));
+            }
+            if let Some(progress) = row.progress().filter(|p| *p > 0.) {
+                d = d.child(
+                    rect(4., h - 8., w - 8., 4.)
+                        .rounded_full()
+                        .bg(rgba(0x000000aa))
+                        .child(
+                            rect(0., 0., (w - 8.) * progress, 4.)
+                                .rounded_full()
+                                .bg(rgb(0x59bdff)),
+                        ),
+                );
+            }
+        }
+        d
+    }
     fn card_art(&self, i: usize, slot: usize, w: f32, h: f32) -> Div {
         let g = &self.games[i];
         let projected = self
@@ -984,7 +1176,7 @@ impl Launcher {
             .find(|c| c.matches(i, slot))
             .and_then(|c| c.image.as_ref().map(|img| (img, c.pose[2])));
         let mut tile = rect(0., 0., w, h);
-        if let Some((img_data, lift)) = projected {
+        if let Some((img_data, lift)) = projected.filter(|_| self.transfer_for(g).is_none()) {
             tile = tile.child(
                 img(img_data.clone())
                     .absolute()
@@ -996,6 +1188,7 @@ impl Launcher {
         } else {
             tile = tile.child(poster(g, w, h, COVER_RADIUS));
         }
+        tile = tile.child(self.update_badge(g, w, h, COVER_RADIUS));
         let players: Vec<_> = self.players(g).collect();
         if !players.is_empty() {
             tile = tile.child(

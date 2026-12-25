@@ -30,6 +30,14 @@ impl Command {
                 "загрузить сейчас",
                 "resume",
                 "resume download",
+                "скачать",
+                "обновить",
+                "обновить сейчас",
+                "поставить в начало очереди",
+                "оновити",
+                "download",
+                "move to top",
+                "update now",
                 "download now",
             ],
             Self::Update => &[
@@ -39,6 +47,18 @@ impl Command {
                 "загрузить сейчас",
                 "update",
                 "update now",
+                "скачать обновление",
+                "загрузить обновление",
+                "обновить игру",
+                "оновити",
+                "оновити зараз",
+                "download update",
+                "скачать",
+                "поставить в начало очереди",
+                "скачати зараз",
+                "завантажити зараз",
+                "move to top",
+                "download",
                 "download now",
             ],
             Self::Install => &["установить", "install", "встановити"],
@@ -77,12 +97,59 @@ fn client(pid: u32, store: Store) -> bool {
                 name,
                 "epicgameslauncher.exe" | "epicgameslauncher2.exe" | "epicwebhelper.exe"
             ),
-            Store::Steam => matches!(name, "steam.exe" | "steamwebhelper.exe"),
             _ => false,
         }
     }
 }
 pub fn invoke(store: Store, title: &str, command: Command) -> bool {
+    use std::os::windows::process::CommandExt;
+    if store != Store::Epic || cfg!(any(test, feature = "previews")) {
+        return false;
+    }
+    let Ok(path) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(mut child) = std::process::Command::new(path)
+        .arg("--queue-action")
+        .arg("epic")
+        .arg(format!("{command:?}"))
+        .arg(title)
+        .creation_flags(0x08000000)
+        .spawn()
+    else {
+        return false;
+    };
+    for _ in 0..60 {
+        if let Ok(Some(status)) = child.try_wait() {
+            crate::native::log(&format!("queue {command:?} result={:?}", status.code()));
+            return status.success();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    crate::native::log("queue worker timed out");
+    false
+}
+
+pub fn worker() -> bool {
+    let mut args = std::env::args().skip(2);
+    let store = match args.next().as_deref() {
+        Some("epic") => Store::Epic,
+        _ => return false,
+    };
+    let command = match args.next().as_deref() {
+        Some("Pause") => Command::Pause,
+        Some("Resume") => Command::Resume,
+        Some("Update") => Command::Update,
+        Some("Install") => Command::Install,
+        Some("Cancel") => Command::Cancel,
+        _ => return false,
+    };
+    let Some(title) = args.next() else {
+        return false;
+    };
+    let title = title.as_str();
     if title.trim().is_empty() || store == Store::Local {
         return false;
     }
@@ -168,7 +235,7 @@ unsafe fn try_invoke(store: Store, title: &str, command: Command) -> windows::co
     Ok(false)
 }
 
-// Steam's install URI doesn't encode a library. Only select a disk in the
+// Only select a disk in the Epic
 // installer for this game, and leave the final Install action to the user.
 fn disk_label(label: &str, letter: char) -> bool {
     if !letter.is_ascii_uppercase() {
@@ -184,7 +251,7 @@ fn disk_label(label: &str, letter: char) -> bool {
 }
 #[cfg(not(test))]
 pub fn select_disk(store: Store, title: &str, letter: char) -> bool {
-    if title.is_empty() {
+    if store != Store::Epic || title.is_empty() {
         return false;
     }
     unsafe {

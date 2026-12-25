@@ -65,7 +65,11 @@ impl Launcher {
             .rounded(px(11.))
             .bg(rgb(PANEL))
             .when(!self.moving_source(i, 10., y + 6.), |el| {
-                el.child(rect(10., 6., 44., 66.).child(poster(g, 44., 66., 6.)))
+                el.child(
+                    rect(10., 6., 44., 66.)
+                        .child(poster(g, 44., 66., 6.))
+                        .child(self.update_badge(g, 44., 66., 6.)),
+                )
             })
             .child(label(70., 27., col - 88., g.title.clone(), 16., MED, WHITE))
             .child(glyph(70., 52., g.store.icon(), 15., MUTED))
@@ -275,6 +279,7 @@ impl Launcher {
     }
     pub(super) fn other(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
         let title = match self.page {
+            P::Settings => "Настройки",
             P::Shop => "Магазин",
             P::Friends => "Друзья",
             P::Stats => "Статистика",
@@ -283,6 +288,7 @@ impl Launcher {
         };
         let d = rect(0., 0., w, h).child(label(0., 60., w - 200., title, 33., BOLD, WHITE));
         match self.page {
+            P::Settings => self.settings_page(d, w, cx),
             P::Storage => self.storage(d, w, h, cx),
             P::Friends => self.friends(d, w, h, cx),
             P::Stats => self.stats(d, w, h, cx),

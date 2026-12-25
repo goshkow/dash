@@ -10,7 +10,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
-[assembly:AssemblyVersion("0.3.1.0")]
+[assembly:AssemblyVersion("1.0.0.0")]
 
 static class Setup {
     static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","DashLauncher");

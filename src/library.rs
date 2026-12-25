@@ -204,14 +204,20 @@ pub struct SavedShelf {
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Prefs {
+    #[serde(rename = "navigation_at_top", default = "default_enabled")]
+    pub top_nav: bool,
+    pub hide_browser: bool,
+    #[serde(rename = "direct_steam_requests", default = "default_enabled")]
+    pub steam_commands: bool,
+    pub hide_library_news: bool,
     pub seen: Vec<crate::curation::Seen>,
     pub favorites: Option<Vec<String>>,
     pub groups: Vec<SavedShelf>,
     pub shortcuts: Vec<(String, PathBuf)>,
     pub lookup_art: std::collections::HashSet<String>,
     pub start_page: usize,
-    pub poll: usize,
     pub hidden: std::collections::HashSet<String>,
+    pub hidden_metadata: HashMap<String, (u32, String)>,
     pub private: std::collections::HashSet<String>,
     pub steam_groups: HashMap<String, Vec<String>>,
     pub imported_favorites: Option<Vec<String>>,
@@ -255,7 +261,17 @@ pub fn hidden_name(name: &str) -> bool {
         "скрыто" | "скрытые" | "hidden" | "скрытые игры"
     )
 }
+fn default_enabled() -> bool {
+    true
+}
 impl Prefs {
+    fn load_navigation_and_prefs(data: &str) -> Self {
+        serde_json::from_str(data).unwrap_or_else(|_| Self {
+            top_nav: true,
+            steam_commands: true,
+            ..Default::default()
+        })
+    }
     // A changed total reveals play outside DASH. Keep at most one sample per day,
     // plus the last sample preceding the window. Never add a store total to a session.
     pub fn observe_time(&mut self, g: &Game, at: u64) -> bool {
@@ -560,7 +576,7 @@ impl Sources {
     pub fn scan(&self) -> Report {
         let mut r = self.collect();
         r.region = r.region.with_profile(r.user);
-        r.prefs = serde_json::from_str(&read(&Prefs::path(r.user))).unwrap_or_default();
+        r.prefs = Prefs::load_navigation_and_prefs(&read(&Prefs::path(r.user)));
         r.prefs.reconcile(&r.groups, &r.favorites);
         for (title, file) in &r.prefs.shortcuts {
             add_file(&mut r.games, title, file.clone());
@@ -844,5 +860,21 @@ mod tests {
         put(paths.classic.join("EpicGamesLauncher/Data/Manifests/b.item"),
             json!({"AppName":"b","DisplayName":"Title","InstallLocation":temp.path(),"bIsIncompleteInstall":true}).to_string());
         assert!(!paths.collect().games.iter().any(|g| g.owned));
+    }
+}
+
+#[test]
+fn upgrade_defaults_only_once() {
+    for old in [
+        "",
+        r#"{"top_nav":false,"steam_commands":false,"list":true}"#,
+    ] {
+        let mut p = Prefs::load_navigation_and_prefs(old);
+        assert!(p.top_nav && p.steam_commands);
+        p.top_nav = false;
+        p.steam_commands = false;
+        let restored = Prefs::load_navigation_and_prefs(&serde_json::to_string(&p).unwrap());
+        assert!(!restored.top_nav && !restored.steam_commands);
+        assert_eq!(restored.list, !old.is_empty());
     }
 }

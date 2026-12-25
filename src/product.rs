@@ -36,7 +36,7 @@ impl Launcher {
                         [None, Some(file.clone()), None],
                     )
                 });
-                (row.title.clone(), 0, true)
+                (row.title.clone(), row.steam, true)
             }
             Product::Search(n) => {
                 let Some(row) = self.rt.results.rows.get(n) else {
@@ -66,6 +66,9 @@ impl Launcher {
             {
                 steam = row.id;
             }
+        }
+        if self.blocked(steam, &title) {
+            return;
         }
         let platform = if steam > 0 { Store::Steam } else { Store::Epic };
         let uid = if steam > 0 {
@@ -105,7 +108,11 @@ impl Launcher {
         if let Some(value) = steam_price.filter(|s| !s.is_empty() && s != "В Steam" && steam > 0) {
             self.rt.prices.insert((steam, self.region), Some(value));
         }
-        self.goto(P::Game(i));
+        if let Some(origin) = self.studio.origin.take() {
+            self.open_game(i, origin)
+        } else {
+            self.goto(P::Game(i))
+        }
     }
 
     pub fn waiting_for_store(&self, i: usize) -> bool {
@@ -154,4 +161,136 @@ impl Launcher {
         }
         prices
     }
+}
+
+#[derive(Default)]
+pub struct Rates {
+    stamp: u64,
+    values: std::collections::HashMap<String, f64>,
+}
+impl Rates {
+    pub fn fresh(&self) -> bool {
+        self.stamp > 0
+            && self.stamp <= library::now() + 300
+            && library::now().saturating_sub(self.stamp) < 172800
+    }
+    pub fn load() -> Option<Self> {
+        let v: serde_json::Value =
+            serde_json::from_slice(&native::fetch("open.er-api.com", "/v6/latest/USD", false)?)
+                .ok()?;
+        if v["base_code"] != "USD" || v["result"] != "success" {
+            return None;
+        }
+        let r = Self {
+            stamp: v["time_last_update_unix"].as_u64()?,
+            values: serde_json::from_value(v["rates"].clone()).ok()?,
+        };
+        r.fresh().then_some(r)
+    }
+    fn amount(&self, s: &str) -> Option<(String, f64)> {
+        let s = s.rsplit(['·', '%']).next()?.trim().to_uppercase();
+        if s == "БЕСПЛАТНО" || s == "FREE" {
+            return Some(("USD".into(), 0.));
+        }
+        let code = s
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .find(|a| {
+                a.len() == 3
+                    && (self.values.contains_key(*a) || matches!(*a, "USD" | "UAH" | "EUR" | "GBP"))
+            })
+            .or_else(|| {
+                [
+                    ("₴", "UAH"),
+                    ("ГРН", "UAH"),
+                    ("€", "EUR"),
+                    ("£", "GBP"),
+                    ("₸", "KZT"),
+                    ("₽", "RUB"),
+                    ("R$", "BRL"),
+                    ("CDN$", "CAD"),
+                    ("A$", "AUD"),
+                    ("US$", "USD"),
+                    ("¥", "JPY"),
+                    ("₺", "TRY"),
+                    ("ZŁ", "PLN"),
+                    ("₹", "INR"),
+                    ("₩", "KRW"),
+                ]
+                .into_iter()
+                .find(|(symbol, _)| s.contains(symbol))
+                .map(|(_, code)| code)
+            })
+            .or_else(|| {
+                (s.contains('$') && !s.chars().any(|c| c.is_alphabetic())).then_some("USD")
+            })?;
+        let mut digits = s
+            .chars()
+            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+            .collect::<String>();
+        if let Some(i) = digits.rfind(['.', ',']).filter(|i| digits.len() - i <= 3) {
+            digits = format!(
+                "{}.{}",
+                digits[..i].replace([',', '.'], ""),
+                &digits[i + 1..]
+            )
+        } else {
+            digits = digits.replace([',', '.'], "")
+        }
+        let value = digits.parse::<f64>().ok()?;
+        (value.is_finite() && value > 0.).then(|| (code.into(), value))
+    }
+    pub fn compare(&self, prices: &[(&str, String)]) -> (Option<usize>, Vec<Option<f64>>) {
+        let local = prices
+            .iter()
+            .map(|(_, p)| self.amount(p))
+            .collect::<Vec<_>>();
+        let usd = local
+            .iter()
+            .map(|price| {
+                let (code, n) = price.as_ref()?;
+                if code == "USD" {
+                    Some(*n)
+                } else {
+                    let rate = self.values.get(code)?;
+                    (self.fresh() && *rate > 0.).then_some(n / rate)
+                }
+            })
+            .collect::<Vec<_>>();
+        let best = if prices.len() != 2 {
+            None
+        } else if let [Some((a, x)), Some((b, y))] = local.as_slice() {
+            let pair = if a == b {
+                Some((*x, *y))
+            } else {
+                usd[0].zip(usd[1])
+            };
+            pair.and_then(|(x, y)| ((x - y).abs() >= 0.005).then_some(usize::from(y < x)))
+                .or_else(|| {
+                    if x != y && (*x == 0. || *y == 0.) {
+                        Some(usize::from(*y == 0.))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            usd.iter().position(|v| *v == Some(0.))
+        };
+        (best, usd)
+    }
+}
+#[core::prelude::v1::test]
+fn local_prices_only_compare_when_known() {
+    let mut r = Rates::default();
+    let best = |r: &Rates, a: &str, b: &str| {
+        r.compare(&[("Steam", a.into()), ("Epic Games", b.into())])
+            .0
+    };
+    assert_eq!(best(&r, "674 ₴", "$15"), None);
+    assert_eq!(best(&r, "Уточнить цену", "Бесплатно"), Some(1));
+    assert_eq!(best(&r, "₴ 674", "674,00 ₴"), None);
+    r.stamp = library::now();
+    r.values.insert("UAH".into(), 45.);
+    assert_eq!(best(&r, "-50% · 674 ₴", "$15"), Some(0));
+    assert_eq!(best(&r, "1 890 ₴", "14.99 USD"), Some(1));
+    assert_eq!(best(&r, "0 ₴", "14.99 USD"), None);
 }

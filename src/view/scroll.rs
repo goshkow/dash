@@ -22,17 +22,30 @@ impl Launcher {
     fn grab_at(&mut self, y: f32, h: f32) {
         let Some(grab) = self.rail.grab else { return };
         let (thumb, travel) = geometry(h, self.limit);
-        self.scroll = ((y - TOP - grab * thumb) / travel).clamp(0., 1.) * self.limit;
+        self.scroll =
+            ((y - self.studio.inset[1] - TOP - grab * thumb) / travel).clamp(0., 1.) * self.limit;
         self.target = self.scroll;
         self.studio.scroll_velocity = 0.;
         self.studio.hover = None;
     }
     pub(crate) fn release_rail(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Cx) {
+        self.studio.browser_grab = None;
         if self.rail.grab.take().is_some() {
             cx.notify();
         }
     }
     pub(crate) fn move_rail(&mut self, e: &MouseMoveEvent, h: f32, cx: &mut Cx) -> bool {
+        if let Some((origin, offset, scale)) = self.studio.browser_grab {
+            if e.pressed_button == Some(MouseButton::Left) {
+                self.studio.browser_scroll =
+                    (offset + (f32::from(e.position.y) - origin) * scale).max(0.);
+                self.studio.browser_target = self.studio.browser_scroll;
+                self.studio.browser_speed = 0.;
+                cx.notify();
+                return true;
+            }
+            self.studio.browser_grab = None;
+        }
         if self.rail.grab.is_none() {
             return false;
         }
@@ -111,7 +124,7 @@ impl Launcher {
         let size = 3. + 3. * r.width;
         let alpha = if r.grab.is_some() { 0xcd } else { 0x9f };
         Some(
-            rect(w - 17., TOP, 17., h - TOP - 12.)
+            rect(w - 17., self.studio.inset[1] + TOP, 17., h - TOP - 12.)
                 .id("scroll-rail")
                 .cursor_pointer()
                 .child(
@@ -128,7 +141,7 @@ impl Launcher {
                     MouseButton::Left,
                     cx.listener(move |me, e: &MouseDownEvent, _, cx| {
                         let pointer = f32::from(e.position.y);
-                        let part = (pointer - TOP - y) / thumb;
+                        let part = (pointer - me.studio.inset[1] - TOP - y) / thumb;
                         me.rail.grab = Some(if (0.0..=1.0).contains(&part) {
                             part
                         } else {

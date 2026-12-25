@@ -94,6 +94,7 @@ impl Availability {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Contact {
+    pub last_played: std::collections::HashMap<String, u64>,
     pub played: std::collections::HashMap<String, u32>,
     pub id: u64,
     pub name: String,
@@ -116,6 +117,7 @@ impl Contact {
                 normalize(&self.game)
             };
             if !key.is_empty() {
+                self.last_played.insert(key.clone(), crate::library::now());
                 self.played.entry(key).or_default();
             }
         }

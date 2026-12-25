@@ -85,12 +85,14 @@ pub enum Cmd {
     RefreshStore,
     MarketTab(usize),
     Product(Product),
+    ProductAt(Product, [f32; 4]),
     Tag(u32),
     Transfer(usize),
     AskCancel(usize),
     ConfirmCancel,
+    ConfirmSteam(bool),
     ToggleArt,
-    CyclePoll,
+    UpdateAndPlay(u32),
     DownloadClient(Store, bool),
     OwnProfile,
     SelectSource(usize, usize, bool),
@@ -111,6 +113,7 @@ pub enum Cmd {
     Collapse(usize),
     FoldAll(bool),
     DealsPage(usize, i8),
+    Explore(Option<usize>),
     MoreCatalog,
     Genre(usize),
     FocusDisk(usize),
@@ -181,13 +184,29 @@ pub enum HomeTab {
 }
 
 pub struct Studio {
+    pub news_cursor: usize,
+    pub news_motion: PageMotion,
+    pub nav: [f32; 5],
+    pub flat_mix: f32,
+    pub browser_scroll: f32,
+    pub browser_target: f32,
+    pub browser_speed: f32,
+    pub browser_folded: std::collections::HashSet<usize>,
+    pub browser_grab: Option<(f32, f32, f32)>,
     pub home_tab: HomeTab,
+    pub rim: f32,
+    pub origin: Option<[f32; 4]>,
+    pub inset: [f32; 2],
+    pub picked_shelf: std::cell::Cell<Option<usize>>,
+    pub landing: std::cell::Cell<Option<[f32; 4]>>,
     pub home_motion: PageMotion,
     pub menu_more: bool,
     pub skip_art: bool,
     pub menu_at: (f32, f32),
     pub create_for: Option<usize>,
     pub deals_page: usize,
+    pub from_search: bool,
+    pub explore: Option<usize>,
     pub catalog_limit: usize,
     pub chart: usize,
     pub chart_motion: PageMotion,
@@ -217,11 +236,8 @@ pub struct Studio {
     pub flight_velocity: f32,
     pub scroll_velocity: f32,
     pub shown_page: Option<Page>,
-    pub shown_scroll: f32,
-    pub departure: Option<(Page, f32)>,
     pub backward: bool,
     pub shown_popup: Popup,
-    pub page_enter: f32,
     pub popup_enter: f32,
     pub banner: Option<(usize, f32)>,
     pub freeze: Option<f32>,
@@ -239,9 +255,25 @@ impl Default for Studio {
             menu_at: (0., 0.),
             create_for: None,
             deals_page: 0,
+            from_search: false,
+            explore: None,
             catalog_limit: 5,
             chart: 0,
             home_tab: Default::default(),
+            news_cursor: 0,
+            news_motion: PageMotion::default(),
+            nav: [1., 0., 0., 0., 0.],
+            flat_mix: 0.,
+            browser_scroll: 0.,
+            browser_target: 0.,
+            browser_speed: 0.,
+            browser_folded: Default::default(),
+            browser_grab: None,
+            rim: 0.,
+            origin: None,
+            inset: [0.; 2],
+            picked_shelf: Default::default(),
+            landing: Default::default(),
             home_motion: Default::default(),
             chart_motion: PageMotion::default(),
             deals_motion: PageMotion::default(),
@@ -276,11 +308,8 @@ impl Default for Studio {
             flight_velocity: 0.,
             scroll_velocity: 0.,
             shown_page: None,
-            shown_scroll: 0.,
-            departure: None,
             backward: false,
             shown_popup: D::None,
-            page_enter: 1.,
             popup_enter: 1.,
             banner: None,
             freeze: None,
@@ -305,11 +334,11 @@ impl Studio {
         self.scroll_velocity = 0.;
         self.banner = None;
         self.home_motion = PageMotion::default();
+        self.news_motion = PageMotion::default();
         self.chart_motion = PageMotion::default();
         self.deals_motion = PageMotion::default();
         self.tab_enter = 1.;
         self.filter_enter = 1.;
-        self.departure = None;
         self.backward = false;
         self.shown_popup = D::None;
         self.hover = None;
@@ -355,6 +384,11 @@ impl Launcher {
                         self.goto(P::Game(i));
                     }
                 }
+            }
+            Cmd::ProductAt(product, from) => {
+                self.studio.origin = Some(from);
+                self.open_product(product);
+                self.studio.origin = None;
             }
             Cmd::Product(product) => self.open_product(product),
             Cmd::Primary(i, n) => {
@@ -417,10 +451,57 @@ impl Launcher {
                 }
             }
             Cmd::ConfirmCancel => self.cancel_download(cx),
+            Cmd::ConfirmSteam(remember) => {
+                let D::SteamConfirm(id, request) = self.popup else {
+                    return;
+                };
+                self.popup = D::None;
+                self.rt.prefs.steam_commands = true;
+                match request {
+                    SteamRequest::Update => {
+                        if let Some(n) = self.rt.transfers.iter().position(|t| {
+                            t.target == Target::Steam(id)
+                                && matches!(
+                                    t.phase,
+                                    library::downloads::Phase::Queued
+                                        | library::downloads::Phase::Paused
+                                        | library::downloads::Phase::Update
+                                )
+                        }) {
+                            self.control_transfer(n, cx);
+                        }
+                    }
+                    SteamRequest::Play => self.command(Cmd::UpdateAndPlay(id), cx),
+                    SteamRequest::Install(disk) => {
+                        if let Some(i) = self.games.iter().position(|g| {
+                            g.sources
+                                .first()
+                                .is_some_and(|s| s.target == Target::Steam(id))
+                                && !self.hidden(g)
+                        }) {
+                            self.begin_install(i, disk, cx);
+                        }
+                    }
+                }
+                self.rt.prefs.steam_commands = remember;
+                if remember {
+                    self.save();
+                }
+            }
             Cmd::ToggleArt => st.skip_art = !st.skip_art,
-            Cmd::CyclePoll => {
-                self.rt.prefs.poll = (self.rt.prefs.poll + 1) % 3;
-                self.save();
+            Cmd::UpdateAndPlay(id) => {
+                if self.rt.transfers.iter().any(|t| {
+                    t.target == Target::Steam(id) && t.phase == library::downloads::Phase::Update
+                }) && !self.rt.blocked_apps.contains(&id)
+                {
+                    if !self.rt.prefs.steam_commands {
+                        self.popup = D::SteamConfirm(id, SteamRequest::Play);
+                        cx.notify();
+                        return;
+                    }
+                    self.open_link(format!("steam://run/{id}"), cx);
+                    self.wake_transfers();
+                }
             }
             Cmd::OwnProfile => {
                 if self.rt.user != 0 {
@@ -493,6 +574,15 @@ impl Launcher {
             Cmd::DealsPage(page, step) => {
                 st.deals_motion.shift(step as f32, self.motion);
                 st.deals_page = page;
+            }
+            Cmd::Explore(index) => {
+                st.explore = index;
+                self.editing = true;
+                self.scroll = 0.;
+                self.target = 0.;
+                if self.motion {
+                    st.tab_enter = 0.;
+                }
             }
             Cmd::MoreCatalog => st.catalog_limit = st.catalog_limit.saturating_add(12),
             Cmd::ChangeView => {
@@ -570,6 +660,9 @@ impl Launcher {
         }
     }
     pub fn open_game(&mut self, id: usize, origin: [f32; 4]) {
+        if self.games.get(id).is_none_or(|g| self.hidden(g)) {
+            return;
+        }
         let old = self.page;
         let offset = self.scroll;
         // Reopening the same item while it is still landing must not snap
@@ -582,6 +675,10 @@ impl Launcher {
                 && (f.from[1] + f.offset - origin[1] - offset).abs() < 0.5
                 && (f.from[2] - origin[2]).abs() < 0.5
         });
+        if old == P::Games && resume.is_none() {
+            self.studio.picked_shelf.set(None);
+            self.studio.landing.set(None);
+        }
         let (start, start_velocity) = if resume.is_some() {
             (self.studio.progress, self.studio.flight_velocity)
         } else {
@@ -652,6 +749,10 @@ impl Launcher {
             }
         }
         self.page = page;
+        if page == P::Shop && self.studio.from_search {
+            self.editing = true;
+            self.studio.from_search = false;
+        }
         self.scroll = offset;
         self.target = offset;
     }
@@ -664,6 +765,50 @@ impl Launcher {
                 .clone()
         } else {
             self.rank_spotlights()
+        }
+    }
+    pub fn prepare_spotlights(&mut self, shop: &library::network::Storefront) {
+        if self.demo {
+            return;
+        }
+        let day = library::now() / 14400 ^ self.rt.user;
+        let mut seen = std::collections::HashSet::new();
+        let mut picks = shop
+            .best
+            .iter()
+            .chain(&shop.offers)
+            .chain(&shop.new)
+            .chain(&shop.sale)
+            .filter(|o| {
+                o.id > 0
+                    && seen.insert(o.id)
+                    && !self.blocked(o.id, &o.name)
+                    && !self.games.iter().any(|g| {
+                        (g.steam == o.id || g.matches_name(&o.name))
+                            && (g.owned || self.hidden(g) || self.rt.prefs.private.contains(&g.uid))
+                    })
+            })
+            .collect::<Vec<_>>();
+        picks.sort_by_cached_key(|o| {
+            std::cmp::Reverse(
+                shop.weight(o) * 4
+                    + o.sale as i32
+                    + ((day ^ o.id as u64).wrapping_mul(11400714819323198485) >> 58) as i32,
+            )
+        });
+        for o in picks.into_iter().take(6) {
+            let i = library::index(
+                &mut self.games,
+                o.id,
+                &o.name,
+                Store::Steam,
+                format!("store:steam:{}", o.id),
+            );
+            let g = &mut self.games[i];
+            g.tags.clone_from(&o.tags);
+            if g.key == "custom" {
+                g.key = art::register(format!("steam-{}", o.id), Default::default());
+            }
         }
     }
     fn rank_spotlights(&self) -> Vec<usize> {
@@ -684,16 +829,35 @@ impl Launcher {
         })
         .collect();
         if !self.demo {
+            ids.retain(|&i| !self.games[i].owned);
+            ids.sort_by_cached_key(|&i| {
+                (self.games[i].steam as u64 ^ self.rt.user ^ (library::now() / 14400))
+                    .wrapping_mul(11400714819323198485)
+            });
             if let Some(shop) = self.rt.shop.as_ref().filter(|s| s.complete) {
-                let mut ranks = [0; 24];
+                ids.extend((24..self.games.len()).filter(|&i| {
+                    let g = &self.games[i];
+                    !g.owned
+                        && g.steam != 0
+                        && !self.hidden(g)
+                        && !self.rt.prefs.private.contains(&g.uid)
+                }));
+                let day = library::now() / 14400 ^ self.rt.user;
+                let mut ranks = vec![0; self.games.len()];
                 for o in shop.listings() {
                     if let Some(&i) = ids.iter().find(|&&i| self.games[i].steam == o.id) {
                         let weight = shop.weight(o);
-                        ranks[i] =
-                            weight * 4 + o.sale as i32 + if self.games[i].owned { 0 } else { 30 };
+                        ranks[i] = weight * 4
+                            + o.sale as i32
+                            + if self.games[i].owned { 0 } else { 70 }
+                            + ((day ^ o.id as u64).wrapping_mul(11400714819323198485) >> 58) as i32;
                     }
                 }
                 ids.sort_by_key(|&i| std::cmp::Reverse(ranks[i]));
+                let count = ids.iter().take(4).take_while(|&&i| ranks[i] > 0).count();
+                if count > 1 {
+                    ids.swap(0, day as usize % count);
+                }
             }
         }
         ids.truncate(6);

@@ -76,13 +76,134 @@ pub fn capacity(letter: char) -> Option<(u64, u64)> {
     };
     (ok != 0 && total > 0).then_some((total, free))
 }
+pub fn log(event: &str) {
+    use std::io::Write;
+    let dir = crate::library::data_path();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("dash.log");
+    if path.metadata().is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = std::fs::rename(&path, dir.join("dash.old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            f,
+            "{} {} {}",
+            crate::library::now(),
+            env!("CARGO_PKG_VERSION"),
+            event
+        );
+    }
+}
 pub fn open(target: &str) -> bool {
     open_uri(target, 1)
 }
-#[cfg(not(test))]
-pub fn install(app: u32) -> bool {
-    // Ask the shell not to activate the client. A mandatory Steam prompt can still appear.
-    open_uri(&format!("steam://install/{app}"), 4)
+// Restore DASH only when the Steam library takes focus immediately after a
+// user request. Never interfere with confirmation dialogs or a user switch.
+fn launch_install(exe: &Path, args: &str) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::{
+            Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+            WindowsAndMessaging::*,
+        },
+    };
+    unsafe {
+        let before = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(before, &mut pid);
+        let mut input = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        let watch = pid == std::process::id() && GetLastInputInfo(&mut input) != 0;
+        let stamp = input.dwTime;
+        let sent = ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(exe).as_ptr(),
+            wide(args).as_ptr(),
+            null(),
+            SW_HIDE,
+        ) as isize
+            > 32;
+        if !sent || !watch {
+            return sent;
+        }
+        let root = exe.parent().unwrap_or(exe).to_string_lossy().to_lowercase();
+        for _ in 0..75 {
+            std::thread::sleep(std::time::Duration::from_millis(32));
+            if GetLastInputInfo(&mut input) == 0 || input.dwTime != stamp {
+                break;
+            }
+            let win = GetForegroundWindow();
+            if win == before || win.is_null() {
+                continue;
+            }
+            let mut title = [0u16; 64];
+            GetWindowTextW(win, title.as_mut_ptr(), 64);
+            if string(&title) != "Steam" {
+                break;
+            }
+            GetWindowThreadProcessId(win, &mut pid);
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc.is_null() {
+                break;
+            }
+            let mut buffer = [0u16; 1024];
+            let mut len = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc, 0, buffer.as_mut_ptr(), &mut len);
+            CloseHandle(proc);
+            let path = PathBuf::from(string(&buffer).to_lowercase());
+            if ok != 0
+                && path.starts_with(&root)
+                && matches!(
+                    path.file_name().and_then(|v| v.to_str()),
+                    Some("steam.exe" | "steamwebhelper.exe")
+                )
+                && GetForegroundWindow() == win
+                && GetLastInputInfo(&mut input) != 0
+                && input.dwTime == stamp
+                && IsWindow(before) != 0
+            {
+                ShowWindowAsync(win, SW_SHOWMINNOACTIVE);
+                SetForegroundWindow(before);
+            }
+            break;
+        }
+        sent
+    }
+}
+pub fn install(app: u32, disk: Option<char>) -> bool {
+    if app == 0 {
+        return false;
+    }
+    let root = steam_folder();
+    let exe = root.join("steam.exe");
+    if !exe.is_absolute() || !exe.is_file() {
+        return false;
+    }
+    let mut args = format!("-silent +app_install {app}");
+    if let Some(letter) = disk {
+        let Some(index) = crate::library::downloads::volume(&root, letter) else {
+            return false;
+        };
+        args.push_str(&format!(" {index}"));
+    }
+    if cfg!(test) {
+        return false;
+    }
+    let sent = launch_install(&exe, &args);
+    log(&format!(
+        "Steam app={app} install request dispatched={sent}"
+    ));
+    sent
 }
 fn open_uri(target: &str, show: i32) -> bool {
     if !["https://", "steam://", "com.epicgames.launcher://"]
@@ -92,7 +213,32 @@ fn open_uri(target: &str, show: i32) -> bool {
     {
         return false;
     }
-    unsafe {
+    if let Some(route) = target.strip_prefix("steam://") {
+        let exe = steam_folder().join("steam.exe");
+        let kind = route.split('/').next().unwrap_or_default();
+        if exe.is_absolute() && exe.is_file() {
+            let mut command = std::process::Command::new(exe);
+            if let Some(id) = route
+                .strip_prefix("run/")
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                command.arg("-silent").arg("-applaunch").arg(id.to_string());
+            } else {
+                command.arg(target);
+            }
+            match command.spawn() {
+                Ok(_) => {
+                    log(&format!("Steam {kind}: dispatched"));
+                    return true;
+                }
+                Err(e) => log(&format!(
+                    "Steam {kind}: spawn failed {:?}",
+                    e.raw_os_error()
+                )),
+            }
+        }
+    }
+    let status = unsafe {
         ShellExecuteW(
             null_mut(),
             wide("open").as_ptr(),
@@ -101,8 +247,11 @@ fn open_uri(target: &str, show: i32) -> bool {
             null(),
             show,
         ) as isize
-            > 32
+    };
+    if status <= 32 {
+        log(&format!("Shell activation failed code={status}"));
     }
+    status > 32
 }
 
 pub fn folder(dir: &Path) -> bool {
@@ -295,6 +444,9 @@ fn fetch_part(host: &str, path: &str, auth: bool, limit: Option<usize>) -> Optio
             return None;
         }
         if code != 200 {
+            if host.ends_with("steampowered.com") || host == "steamcommunity.com" {
+                log(&format!("HTTP {host} status={code}"));
+            }
             if community && matches!(code, 429 | 503) {
                 COMMUNITY_PAUSED.store(
                     crate::library::now() + 180,

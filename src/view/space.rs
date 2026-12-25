@@ -1,8 +1,8 @@
 use super::*;
 
-const COLORS: [u32; 4] = [0xffc785, 0xe9e9e9, 0x939393, 0x494949];
+const COLORS: [u32; 6] = [0xffc785, 0x80caff, 0xb6df98, 0xe9e9e9, 0x939393, 0x494949];
 
-fn ring(size: f32, parts: [u64; 4]) -> Div {
+fn ring(size: f32, parts: [u64; 6]) -> Div {
     let total = parts.iter().sum::<u64>() as f32;
     rect(0., 0., size, size).child(
         canvas(
@@ -159,20 +159,18 @@ impl Launcher {
             .filter(|(_, g)| self.visible(g) && g.available(None, true) && physical(g) > 0)
             .map(|(i, _)| i)
             .collect();
-        if self.studio.space_sort {
-            list.sort_by_key(|&i| std::cmp::Reverse(physical(&self.games[i])));
-        } else {
+        list.sort_by_key(|&i| std::cmp::Reverse(physical(&self.games[i])));
+        let top = list.iter().copied().take(3).collect::<Vec<_>>();
+        let mut parts = [0, 0, 0, used, other, free];
+        for (rank, &i) in top.iter().enumerate() {
+            parts[rank] = physical(&self.games[i]);
+            parts[3] = parts[3].saturating_sub(parts[rank]);
+        }
+        if !self.studio.space_sort {
             list.sort_by_cached_key(|&i| self.games[i].title.to_lowercase());
         }
-        let selected = self
-            .studio
-            .disk_item
-            .filter(|i| list.contains(i))
-            .or(list.first().copied());
-        let (gb, title) = selected
-            .map(|i| (physical(&self.games[i]), self.games[i].title.clone()))
-            .unwrap_or((0, "Нет установленных игр".to_string()));
-        let parts = [gb, used - gb, other, free];
+        let selected = self.studio.disk_item.filter(|i| list.contains(i));
+        let gb = selected.map_or(used, |i| physical(&self.games[i]));
         let wide = w >= 1000.;
         let cw = if wide {
             (w * 0.30).clamp(335., 432.)
@@ -190,8 +188,8 @@ impl Launcher {
         let rx = if wide { (cw - r) / 2. } else { 35. };
         let ry = if wide { 87. } else { 30. };
         let lx = if wide { 26. } else { 273. };
-        let ly = if wide { 362. } else { 96. };
-        let cap_h = if wide { 550. } else { 260. };
+        let ly = if wide { 340. } else { 94. };
+        let cap_h = if wide { 578. } else { 287. };
         let mut plot = panel(0., cy, cw, cap_h, 19.)
             .child(label(
                 lx,
@@ -231,17 +229,22 @@ impl Launcher {
                             .text_align(TextAlign::Center),
                     ),
             );
-        for (j, text) in [
-            title,
-            "Остальные игры".into(),
-            "Другие файлы".into(),
-            "Свободно".into(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = ly + j as f32 * 43.;
-            let color = if j == 0 { COLORS[0] } else { BRIGHT };
+        let mut y = ly;
+        for j in 0..6 {
+            let text = match j {
+                0..=2 => {
+                    if let Some(&i) = top.get(j) {
+                        self.games[i].title.clone()
+                    } else {
+                        continue;
+                    }
+                }
+                3 if parts[3] == 0 => continue,
+                3 => "Остальные игры".into(),
+                4 => "Другие файлы".into(),
+                _ => "Свободно".into(),
+            };
+            let color = if j < 3 { COLORS[j] } else { BRIGHT };
             plot = plot
                 .child(rect(lx, y - 5., 11., 11.).bg(rgb(COLORS[j])).rounded_full())
                 .child(label(lx + 23., y, cw - lx - 127., text, 15., MED, color))
@@ -249,6 +252,7 @@ impl Launcher {
                     label(cw - 105., y, 79., amount(parts[j]), 15., MED, color)
                         .text_align(TextAlign::Right),
                 );
+            y += if wide { 39. } else { 33. };
         }
         d = d.child(plot);
         let drives: Vec<_> = if self.demo {
@@ -275,7 +279,7 @@ impl Launcher {
                 cx,
             ));
         }
-        let mut y = if wide { 132. } else { 419. };
+        let mut y = if wide { 132. } else { 446. };
         d = d
             .child(label(
                 split,
@@ -306,7 +310,10 @@ impl Launcher {
         for i in list {
             let g = &self.games[i];
             let hot = selected == Some(i);
-            let col = if hot { COLORS[0] } else { SOFT };
+            let col = top
+                .iter()
+                .position(|&id| id == i)
+                .map_or(if hot { WHITE } else { SOFT }, |j| COLORS[j]);
             if y + 97. >= self.scroll && y < h + self.scroll + 38. {
                 let (store, description) = location(g, disk);
                 let bw = (width * 0.22).clamp(162., 258.);

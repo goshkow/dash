@@ -24,7 +24,7 @@ impl Launcher {
         if pending {
             rows.push(("Отменить запуск", "x", action(G::Cancel)));
         } else if let Some(index) = self.transfer_for(g) {
-            let (name, icon) = self.rt.transfers[index].phase.command();
+            let (name, icon) = self.rt.transfers[index].command();
             rows.push((name, icon, A::Ui(Cmd::Transfer(index))));
         } else if !self.is_playing(g) {
             rows.push((

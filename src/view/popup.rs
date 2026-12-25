@@ -262,6 +262,7 @@ impl Launcher {
             ),
 
             D::Settings => ("Настройки", 467.),
+            D::Account => return self.account_menu(w, h, cx),
             D::Context(i) => return self.context_menu(i, w, h, cx),
             D::Filters => ("Фильтры библиотеки", 409.),
             D::Hidden => ("Скрытые игры", (h - 64.).min(520.)),
@@ -306,6 +307,7 @@ impl Launcher {
             D::Trophy(i, n) => return self.trophy_view(i, n, w, h, cx),
             D::Notice => ("Сообщение", 228.),
             D::Prices(_) => ("Выберите магазин", 341.),
+            D::SteamConfirm(..) => ("Передать команду Steam?", 258.),
             D::CancelDownload => ("Отменить загрузку?", 268.),
             D::InstallDisk(i) => (
                 "Куда установить игру?",
@@ -331,6 +333,51 @@ impl Launcher {
             .child(label(28., 39., INNER - 40., title, 24., BOLD, WHITE))
             .child(round("cancel", W - 60., 20., 34., "x", A::Dismiss, cx));
         d = match self.popup {
+            D::SteamConfirm(id, request) => {
+                let title = self
+                    .rt
+                    .transfers
+                    .iter()
+                    .find(|t| t.target == Target::Steam(id))
+                    .map(|t| t.title.clone())
+                    .or_else(|| {
+                        self.games
+                            .iter()
+                            .find(|g| g.steam == id)
+                            .map(|g| g.title.clone())
+                    })
+                    .unwrap_or_else(|| format!("Steam #{id}"));
+                let action = match request {
+                    SteamRequest::Update => "Обновить",
+                    SteamRequest::Play => "Обновить и играть",
+                    SteamRequest::Install(_) => "Установить",
+                };
+                d.child(line(85., format!("{action} · {title}")))
+                    .child(line(119., "Steam может показать своё окно."))
+                    .child(line(144., "Выбор можно изменить в настройках DASH."))
+                    .child(btn(
+                        "steam-once",
+                        28.,
+                        183.,
+                        INNER * 0.43,
+                        46.,
+                        "Один раз",
+                        "",
+                        A::Ui(Cmd::ConfirmSteam(false)),
+                        cx,
+                    ))
+                    .child(btn(
+                        "steam-remember",
+                        28. + INNER * 0.46,
+                        183.,
+                        INNER * 0.54,
+                        46.,
+                        "Разрешить всегда",
+                        "check",
+                        A::Ui(Cmd::ConfirmSteam(true)),
+                        cx,
+                    ))
+            }
             D::CancelDownload => {
                 let title = self
                     .rt
@@ -460,24 +507,28 @@ impl Launcher {
             D::Prices(i) => {
                 let g = &self.games[i];
                 let (steam_id, epic) = self.stores(i);
-                let value = self
-                    .rt
-                    .prices
-                    .get(&(steam_id, self.region))
-                    .and_then(|v| v.clone())
-                    .unwrap_or("Загрузка…".into());
+                let prices = self.product_prices(i);
+                let (best, _) = self.rt.rates.compare(&prices);
+                let best = best.map(|j| prices[j].0);
+                let value = prices
+                    .iter()
+                    .find(|p| p.0 == "Steam")
+                    .map(|p| p.1.clone())
+                    .unwrap_or("Уточнить цену".into());
                 d = d.child(line(86., g.title.clone()));
                 let offer = |y: f32, store: Store, cost: String| {
+                    let hot = best == Some(store.label());
+                    let fg = if hot { BG } else { WHITE };
                     rect(28., y, INNER, 65.)
                         .rounded(px(11.))
-                        .bg(rgb(0x323232))
-                        .child(glyph(16., 32., store.icon(), 21., WHITE))
-                        .child(label(50., 32., 118., store.label(), 16., MED, WHITE))
+                        .bg(rgb(if hot { WHITE } else { 0x323232 }))
+                        .child(glyph(16., 32., store.icon(), 21., fg))
+                        .child(label(50., 32., 118., store.label(), 16., MED, fg))
                         .child(
-                            label(168., 32., 235., cost, 15., MED, SOFT)
+                            label(168., 32., INNER - 213., cost, 15., MED, fg)
                                 .text_align(TextAlign::Right),
                         )
-                        .child(glyph(INNER - 28., 32., "right", 16., SOFT))
+                        .child(glyph(INNER - 28., 32., "right", 16., fg))
                 };
                 if steam_id > 0 {
                     d = d.child(
@@ -487,7 +538,7 @@ impl Launcher {
                             A::Ui(Cmd::Link(steam_id, Link::Store)),
                             cx,
                         )
-                        .hover(|s| s.bg(rgb(0x424242))),
+                        .hover(|s| s.opacity(0.86)),
                     );
                 } else {
                     d = d.child(line(
@@ -504,7 +555,11 @@ impl Launcher {
                     .shop
                     .as_ref()
                     .filter(|s| s.region == self.region)
-                    .and_then(|s| s.epic.iter().position(|o| g.score(&o.title, false) == 100));
+                    .and_then(|s| {
+                        s.epic
+                            .iter()
+                            .position(|o| o.ends > library::now() && g.matches_name(&o.title))
+                    });
                 d.child(
                     click(
                         "check-epic",
@@ -528,7 +583,7 @@ impl Launcher {
                         )),
                         cx,
                     )
-                    .hover(|s| s.bg(rgb(0x424242))),
+                    .hover(|s| s.opacity(0.86)),
                 )
                 .child(line(296., "Итоговую цену и регион определяет магазин."))
             }

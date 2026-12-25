@@ -17,6 +17,7 @@ pub struct Runtime {
     transfer_wake: Option<async_channel::Sender<()>>,
     pub cancel_download: Option<(Target, String)>,
     pub transfer_busy: bool,
+    pub steam_request: Option<(u32, Instant)>,
     pub results: library::search::Results,
     pub searching: bool,
     lookup_revision: u64,
@@ -55,8 +56,16 @@ pub struct Runtime {
     pub picked: Option<PathBuf>,
     pub playing: HashSet<String>,
     pub starting: HashSet<String>,
+    pub feed: HashMap<String, network::Story>,
+    pub feed_at: Option<Instant>,
     pub news: HashMap<u32, Vec<network::Story>>,
     pub info: HashMap<u32, network::GameInfo>,
+    pub blocked_names: HashSet<String>,
+    pub blocked_apps: HashSet<u32>,
+    pub rates: crate::product::Rates,
+    pub catalog_end: bool,
+    pub catalog_offset: usize,
+    pub more_pending: std::cell::Cell<bool>,
     pub shop: Option<network::Storefront>,
     pub spotlight_ids: std::cell::OnceCell<Vec<usize>>,
     pub shop_index: std::cell::OnceCell<crate::view::ShopIndex>,
@@ -112,6 +121,7 @@ impl Runtime {
             contacts: FRIENDS
                 .iter()
                 .map(|f| Contact {
+                    last_played: Default::default(),
                     played: Default::default(),
                     id: 0,
                     name: f.name.into(),
@@ -184,6 +194,10 @@ impl Launcher {
             .position(|g| Self::same_game(f, g) && !self.hidden(g))
     }
     pub fn contact_title(&self, i: usize) -> String {
+        let f = &self.rt.contacts[i];
+        if self.blocked(f.app, &f.game) {
+            return "В игре".into();
+        }
         self.contact_game(i)
             .map(|id| self.games[id].title.clone())
             .unwrap_or_else(|| {
@@ -202,8 +216,61 @@ impl Launcher {
             self.rt.name.clone()
         }
     }
+    pub fn refresh_hidden(&mut self) {
+        self.rt.blocked_names.clear();
+        self.rt.blocked_apps = self.rt.hidden_steam.clone();
+        // Keep a cross-store identity even when a hidden game is uninstalled.
+        for (uid, (id, title)) in &self.rt.prefs.hidden_metadata {
+            if self.rt.prefs.hidden.contains(uid) {
+                if *id > 0 {
+                    self.rt.blocked_apps.insert(*id);
+                }
+                self.rt.blocked_names.insert(model::normalize(title));
+            }
+        }
+
+        for g in &self.games {
+            if self.rt.prefs.hidden.contains(&g.uid) || self.rt.hidden_steam.contains(&g.steam) {
+                if g.steam > 0 {
+                    self.rt.blocked_apps.insert(g.steam);
+                }
+                self.rt.blocked_names.extend(
+                    crate::fixtures::aliases(g.key)
+                        .iter()
+                        .map(|name| model::normalize(name))
+                        .filter(|n| !n.is_empty()),
+                );
+                let name = crate::model::normalize(&g.title);
+                if !name.is_empty() {
+                    self.rt.blocked_names.insert(name);
+                }
+            }
+        }
+        if let Some(page) = &self.rt.shop {
+            for row in page
+                .listings()
+                .filter(|r| self.rt.blocked_apps.contains(&r.id))
+            {
+                self.rt.blocked_names.insert(model::normalize(&row.name));
+            }
+        }
+        self.rt.shop_index.take();
+        self.rt.spotlight_ids.take();
+        self.rt.home_frame = None;
+        self.rt.recommendations.get_mut().take();
+        let history = self.rt.curation.get_mut().history.clone();
+        self.rt.curation.get_mut().reset(history);
+    }
+    pub fn blocked(&self, id: u32, name: &str) -> bool {
+        (id > 0 && (self.rt.hidden_steam.contains(&id) || self.rt.blocked_apps.contains(&id)))
+            || (!self.rt.blocked_names.is_empty()
+                && self
+                    .rt
+                    .blocked_names
+                    .contains(&crate::model::normalize(name)))
+    }
     pub fn hidden(&self, g: &Game) -> bool {
-        self.rt.hidden_steam.contains(&g.steam) || self.rt.prefs.hidden.contains(&g.uid)
+        self.blocked(g.steam, &g.title) || self.rt.prefs.hidden.contains(&g.uid)
     }
     pub fn visible(&self, g: &Game) -> bool {
         g.owned && !self.hidden(g)
@@ -408,6 +475,7 @@ impl Launcher {
             return;
         }
         self.sync(cx);
+        let (rescan, finished) = async_channel::bounded(1);
         let (wake, rx) = async_channel::bounded(1);
         self.rt.transfer_wake = Some(wake);
         cx.spawn(async move |weak, cx| {
@@ -440,8 +508,26 @@ impl Launcher {
                         }
                     }
                     if next != app.rt.transfers {
+                        for entry in &next {
+                            if let Target::Steam(id) = entry.target {
+                                if !app
+                                    .rt
+                                    .transfers
+                                    .iter()
+                                    .any(|t| t.target == entry.target && t.phase == entry.phase)
+                                {
+                                    native::log(&format!(
+                                        "Steam app={id} {:?} bytes={}/{}",
+                                        entry.phase, entry.done, entry.total
+                                    ));
+                                }
+                            }
+                        }
                         if !app.rt.transfer_busy {
                             app.rt.transfer_msg.clear();
+                        }
+                        if app.rt.transfers.iter().any(|old|!next.iter().any(|t|t.matches(&old.target)) && old.requested.is_none()) {
+                            let _=rescan.try_send(());
                         }
                         app.rt.transfers = next;
                         if timed_out {
@@ -450,30 +536,20 @@ impl Launcher {
                         }
                         cx.notify();
                     }
-                    if matches!(app.page, P::Shop | P::Sale(_)) && app.shop_expired() {
+                    if matches!(app.page, P::Home | P::Shop | P::Sale(_)) && app.shop_expired() {
                         app.update_page(cx);
                     }
-                    let visible = matches!(app.page, P::Downloads | P::Game(_) | P::Games);
-                    if app.rt.transfers.iter().any(|t| {
-                        t.requested.is_some()
-                            || matches!(
-                                t.phase,
-                                library::downloads::Phase::Downloading
-                                    | library::downloads::Phase::Staging
-                            )
-                    }) {
-                        1
-                    } else if visible
-                        || app
-                            .rt
-                            .transfers
-                            .iter()
-                            .any(|t| t.phase == library::downloads::Phase::Downloading)
-                    {
-                        app.poll_seconds()
-                    } else {
-                        5
+                    if let Some((id,since))=app.rt.steam_request{
+                        use library::downloads::Phase;
+                        let active=app.rt.transfers.iter().any(|t|t.target==Target::Steam(id)&&matches!(t.phase,Phase::Downloading|Phase::Verifying|Phase::Staging));
+                        if active || since.elapsed().as_secs()>=45 {
+                            if !active {app.notice("Steam не подтвердил загрузку за 45 секунд.");}
+                            app.rt.steam_request=None;
+                            app.rt.transfer_msg=if active {String::new()} else {"Steam не подтвердил начало загрузки. Повторный запрос не отправлен.".into()};
+                            cx.notify();
+                        }
                     }
+                    app.poll_seconds()
                 }) else {
                     break;
                 };
@@ -530,6 +606,7 @@ impl Launcher {
                         cx.notify();
                     }
                     if app.set_steam_game(id) {
+                        app.wake_transfers();
                         cx.notify();
                     }
                 })
@@ -541,9 +618,20 @@ impl Launcher {
         })
         .detach();
         cx.spawn(async move |weak, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(45))
-                .await;
+            use std::future::{poll_fn, Future};
+            let mut tick = std::pin::pin!(cx.background_executor().timer(Duration::from_secs(45)));
+            let mut event = std::pin::pin!(finished.recv());
+            let closed = poll_fn(|ctx| {
+                if let std::task::Poll::Ready(result) = event.as_mut().poll(ctx) {
+                    std::task::Poll::Ready(result.is_err())
+                } else {
+                    tick.as_mut().poll(ctx).map(|_| false)
+                }
+            })
+            .await;
+            if closed {
+                break;
+            }
             let Ok(ticket) = weak.update(cx, |app, _| app.refresh_ticket()) else {
                 break;
             };
@@ -698,6 +786,8 @@ impl Launcher {
         self.rt.recommendations.get_mut().take();
         if self.rt.loading || !same_profile || self.region != report.region {
             self.rt.news.clear();
+            self.rt.feed.clear();
+            self.rt.feed_at = None;
             self.rt.info.clear();
             self.rt.pending_news.clear();
             self.rt.prices.clear();
@@ -731,6 +821,7 @@ impl Launcher {
             self.rt.live = false;
             self.rt.contacts.retain(|f| f.store == Store::Epic);
             self.rt.contacts.extend(contacts);
+            self.add_contact_games();
         }
         self.rt.hidden_steam = report.hidden_steam;
         self.rt.drives = drives;
@@ -900,6 +991,7 @@ impl Launcher {
             self.target = 0.;
         }
         self.games = games;
+        self.refresh_hidden();
         self.slide %= self.featured().len();
     }
     pub(super) fn merge_steam(&mut self, game: Game) {
@@ -973,6 +1065,7 @@ impl Launcher {
                 {
                     prev.remember_game();
                     p.played = std::mem::take(&mut prev.played);
+                    p.last_played = std::mem::take(&mut prev.last_played);
                 }
                 p.remember_game();
             }
@@ -995,6 +1088,28 @@ impl Launcher {
         }
     }
 
+    fn add_contact_games(&mut self) {
+        for f in &self.rt.contacts {
+            if f.availability == Availability::Private
+                || !f.playing()
+                || f.app == 0
+                || f.game.is_empty()
+                || self.blocked(f.app, &f.game)
+            {
+                continue;
+            }
+            let i = library::index(
+                &mut self.games,
+                f.app,
+                &f.game,
+                Store::Steam,
+                format!("store:steam:{}", f.app),
+            );
+            if self.games[i].key == "custom" {
+                self.games[i].key = art::register(format!("steam-{}", f.app), Default::default());
+            }
+        }
+    }
     fn refresh_friends(&mut self, cx: &mut Cx) {
         if let Some(rx) = self.rt.steam_queue.take() {
             rx.close();
@@ -1063,6 +1178,8 @@ impl Launcher {
                     if let Some(previous) = cache.get(&f.id) {
                         if f.availability != Availability::Private {
                             f.played = previous.played.clone();
+                            f.last_played = previous.last_played.clone();
+                            f.remember_game();
                         }
                         if f.photo_url == previous.photo_url || f.photo_url.is_empty() {
                             f.avatar = previous.avatar.clone();
@@ -1130,6 +1247,7 @@ impl Launcher {
                             }
                             next = stream.try_recv().ok();
                         }
+                        app.add_contact_games();
                         if public {
                             app.rt.steam_public = true;
                             app.rt.live = app.rt.contacts.iter().any(|p| {
@@ -1179,7 +1297,7 @@ impl Launcher {
         self.rt.epic_enabled = epic_social::ready();
         if !self.rt.epic_enabled {
             if mode == SignIn::Portal {
-                self.notice("Для входа нужен продукт Epic Account Services с правами Friends и Presence. Параметры перечислены в README.");
+                self.notice("В этой сборке доступна локальная библиотека Epic. Вход для друзей пока недоступен.");
             }
             return;
         }
@@ -1289,9 +1407,122 @@ impl Launcher {
                 .shop_updated
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(7200))
     }
+    fn refresh_library_news(&mut self, cx: &mut Cx) {
+        if self.rt.prefs.hide_library_news
+            || self
+                .rt
+                .feed_at
+                .is_some_and(|t| t.elapsed().as_secs() < 7200)
+        {
+            return;
+        }
+        let mut games = self
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| self.public_game(g) && g.store != Store::Local)
+            .map(|(i, g)| {
+                (
+                    g.uid.clone(),
+                    g.title.clone(),
+                    self.stores(i).0,
+                    g.store == Store::Epic || g.available(Some(Store::Epic), false),
+                    g.installed(),
+                    g.time,
+                )
+            })
+            .collect::<Vec<_>>();
+        if games.is_empty() {
+            return;
+        }
+        games.sort_by_key(|g| std::cmp::Reverse((g.4, g.5)));
+        self.rt.feed_at = Some(Instant::now());
+        let user = self.rt.user;
+        let (tx, rx) = async_channel::unbounded();
+        if games.iter().any(|g| g.3) {
+            let epic = games
+                .iter()
+                .filter(|g| g.3)
+                .map(|g| (g.0.clone(), model::normalize(&g.1)))
+                .collect::<Vec<_>>();
+            let tx = tx.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for article in network::epic_news() {
+                        let name = model::normalize(&article.title);
+                        if let Some((uid, _)) = epic
+                            .iter()
+                            .filter(|(_, k)| k.len() >= 4 && name.contains(k))
+                            .max_by_key(|(_, k)| k.len())
+                        {
+                            let _ = tx.send_blocking((uid.clone(), article));
+                        }
+                    }
+                })
+                .detach();
+        }
+        let steam = games
+            .into_iter()
+            .filter(|g| g.2 != 0)
+            .take(32)
+            .collect::<Vec<_>>();
+        for lane in 0..3 {
+            let jobs = steam
+                .iter()
+                .skip(lane)
+                .step_by(3)
+                .map(|g| (g.0.clone(), g.2))
+                .collect::<Vec<_>>();
+            let tx = tx.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for (uid, id) in jobs {
+                        if tx.is_closed() {
+                            break;
+                        }
+                        if let Some(article) =
+                            network::news(id).into_iter().max_by_key(|s| s.timestamp)
+                        {
+                            let _ = tx.send_blocking((uid, article));
+                        }
+                    }
+                })
+                .detach();
+        }
+        drop(tx);
+        cx.spawn(async move |weak, cx| {
+            while let Ok((uid, article)) = rx.recv().await {
+                if weak
+                    .update(cx, |app, cx| {
+                        if app.rt.user != user {
+                            return false;
+                        }
+                        if app
+                            .rt
+                            .feed
+                            .get(&uid)
+                            .is_none_or(|s| s.timestamp < article.timestamp)
+                        {
+                            app.rt.feed.insert(uid, article);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                    == false
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
     pub fn update_page(&mut self, cx: &mut Cx) {
         if self.demo || self.rt.loading {
             return;
+        }
+        if self.page == P::Games {
+            self.refresh_library_news(cx);
         }
         if let D::Friend(i) = self.popup {
             let person = &self.rt.contacts[i];
@@ -1385,6 +1616,7 @@ impl Launcher {
             }
         }
         if (matches!(self.page, P::Shop | P::Sale(_))
+            || (self.page == P::Home && self.rt.session > 0 && self.rt.shop.is_some())
             || (!cfg!(test) && self.rt.session > 0 && self.rt.shop.is_none()))
             && (self
                 .rt
@@ -1397,6 +1629,8 @@ impl Launcher {
             // Drop old prices when the store is refreshed. Search and checkout
             // should never keep a previous sale price for the rest of the session.
             self.rt.prices.clear();
+            self.rt.catalog_end = false;
+            self.rt.catalog_offset = 0;
             self.rt.shop_generation += 1;
             let ticket = self.rt.shop_generation;
             self.rt.shop_refresh = true;
@@ -1434,6 +1668,21 @@ impl Launcher {
                     )
                 })
                 .collect();
+            if !self.demo && !cfg!(test) && !self.rt.rates.fresh() {
+                cx.spawn(async move |weak, cx| {
+                    let rates = cx
+                        .background_executor()
+                        .spawn(async { crate::product::Rates::load() })
+                        .await;
+                    if let Some(rates) = rates {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.rt.rates = rates;
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
             let shop_user = self.rt.user;
             let (tx, rx) = async_channel::unbounded();
             std::thread::spawn(move || {
@@ -1454,6 +1703,15 @@ impl Launcher {
                             if data.complete || app.rt.shop.as_ref().is_none_or(|p| !p.complete) {
                                 app.rt.shop_index.take();
                                 app.rt.spotlight_ids.take();
+                                if data.complete {
+                                    for row in data
+                                        .listings()
+                                        .filter(|r| app.rt.blocked_apps.contains(&r.id))
+                                    {
+                                        app.rt.blocked_names.insert(model::normalize(&row.name));
+                                    }
+                                    app.prepare_spotlights(&data);
+                                }
                                 app.rt.shop = Some(data);
                                 cx.notify();
                             }
@@ -1636,7 +1894,13 @@ impl Launcher {
                 self.popup = D::NewShelf;
             }
             Hide => {
+                self.rt
+                    .prefs
+                    .hidden_metadata
+                    .insert(uid.clone(), (g.steam, g.title.clone()));
                 self.rt.prefs.hidden.insert(uid);
+                self.refresh_hidden();
+                self.studio.cancel_motion();
                 self.studio.disk_item = None;
                 self.slide = 0;
                 self.studio.banner = None;
@@ -1647,7 +1911,9 @@ impl Launcher {
                 self.save();
             }
             Restore => {
+                self.rt.prefs.hidden_metadata.remove(&uid);
                 self.rt.prefs.hidden.remove(&uid);
+                self.refresh_hidden();
                 self.save();
                 self.popup = D::Hidden;
             }
@@ -1711,14 +1977,39 @@ impl Launcher {
             self.rt.transfer_msg = "Дождитесь ответа клиента и повторите отмену.".into();
             return;
         }
-        self.request_download(target.store(), title, download_control::Command::Cancel, cx);
+        self.request_download(target, title, download_control::Command::Cancel, cx);
     }
     pub fn poll_seconds(&self) -> u64 {
-        [4, 2, 12][self.rt.prefs.poll.min(2)]
+        use library::downloads::Phase;
+        let active = |t: &library::downloads::Transfer| {
+            matches!(
+                t.phase,
+                Phase::Downloading | Phase::Verifying | Phase::Staging
+            )
+        };
+        let watching = match self.page {
+            P::Downloads => self.rt.transfers.iter().any(active),
+            P::Game(i) => self
+                .games
+                .get(i)
+                .and_then(|g| self.transfer_for(g))
+                .is_some_and(|n| active(&self.rt.transfers[n])),
+            _ => false,
+        };
+        if watching {
+            1
+        } else {
+            4
+        }
     }
     pub fn transfer_for(&self, g: &Game) -> Option<usize> {
-        let target = &g.sources.first()?.target;
-        self.rt.transfers.iter().position(|t| t.matches(target))
+        if !g.owned {
+            return None;
+        }
+        let target = g.sources.first().map(|s| s.target.clone()).or_else(|| {
+            (g.store == Store::Steam && g.steam != 0).then_some(Target::Steam(g.steam))
+        })?;
+        self.rt.transfers.iter().position(|t| t.matches(&target))
     }
     pub fn control_transfer(&mut self, index: usize, cx: &mut Cx) {
         use download_control::Command;
@@ -1726,7 +2017,10 @@ impl Launcher {
         let Some(row) = self.rt.transfers.get(index) else {
             return;
         };
-        let store = row.target.store();
+        if matches!(row.target, Target::Steam(_)) && row.phase == Phase::Downloading {
+            self.goto(P::Downloads);
+            return;
+        }
         let title = self
             .games
             .iter()
@@ -1742,11 +2036,11 @@ impl Launcher {
                 return;
             }
         };
-        self.request_download(store, title, command, cx);
+        self.request_download(row.target.clone(), title, command, cx);
     }
     fn request_download(
         &mut self,
-        store: Store,
+        target: Target,
         title: String,
         op: download_control::Command,
         cx: &mut Cx,
@@ -1754,28 +2048,70 @@ impl Launcher {
         if self.rt.transfer_busy {
             return;
         }
-        self.rt.transfer_busy = true;
-        self.wake_transfers();
-        cx.notify();
-        self.rt.transfer_msg = format!("Проверяем доступные действия для «{title}»…");
-        if self.page != P::Downloads {
-            self.goto(P::Downloads);
+        let steam = matches!(target, Target::Steam(_));
+        if steam
+            && !matches!(
+                op,
+                download_control::Command::Update | download_control::Command::Resume
+            )
+        {
+            self.rt.transfer_msg =
+                "Steam не поддерживает эту команду для отдельной игры в фоновом режиме.".into();
+            cx.notify();
+            return;
         }
+        let steam_id = if let Target::Steam(id) = target {
+            if self.rt.steam_request.is_some() {
+                self.rt.transfer_msg = "Ожидаем ответа Steam…".into();
+                cx.notify();
+                return;
+            }
+            if !self.rt.prefs.steam_commands {
+                self.popup = D::SteamConfirm(id, SteamRequest::Update);
+                cx.notify();
+                return;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        self.rt.transfer_busy = true;
+        if let Some(id) = steam_id {
+            self.rt.steam_request = Some((id, Instant::now()));
+        }
+        self.wake_transfers();
+        self.rt.transfer_msg = format!("Отправляем запрос для «{title}»…");
+        cx.notify();
         cx.spawn(async move |weak, cx| {
+            let store = target.store();
             let ok = cx
                 .background_executor()
-                .spawn(async move { download_control::invoke(store, &title, op) })
+                .spawn(async move {
+                    if cfg!(test) {
+                        return false;
+                    }
+                    match target {
+                        Target::Steam(id) => native::install(id, None),
+                        Target::Epic(_) => download_control::invoke(store, &title, op),
+                        _ => false,
+                    }
+                })
                 .await;
             let _ = weak.update(cx, |app, cx| {
                 app.rt.transfer_busy = false;
+                if !ok && steam_id.is_some() {
+                    app.rt.steam_request = None;
+                    app.notice("Не удалось передать запрос Steam.");
+                }
                 app.wake_transfers();
                 app.rt.transfer_msg = if ok {
-                    "Команда передана. Ожидаем подтверждения клиента.".into()
+                    if steam_id.is_some() && app.rt.steam_request.is_none() {
+                        String::new()
+                    } else {
+                        "Команда передана. Ожидаем подтверждения клиента.".into()
+                    }
                 } else {
-                    format!(
-                        "{} не предоставил кнопку для этой игры. Откройте очередь в клиенте.",
-                        store.label()
-                    )
+                    format!("{} не подтвердил действие.", store.label())
                 };
                 cx.notify();
             });
@@ -1935,15 +2271,20 @@ impl Launcher {
             return;
         }
         if self.rt.transfers.iter().any(|r| r.matches(&target)) {
-            self.goto(P::Downloads);
+            self.popup = D::None;
             return;
         }
+        if let (Target::Steam(id), false) = (&target, self.rt.prefs.steam_commands) {
+            self.popup = D::SteamConfirm(*id, SteamRequest::Install(disk));
+            cx.notify();
+            return;
+        }
+        self.popup = D::None;
         let title = g.title.clone();
         self.rt.transfers.insert(
             0,
             library::downloads::Transfer::pending(target.clone(), title.clone(), disk),
         );
-        self.goto(P::Downloads);
         self.rt.transfer_msg = format!("Открываем установку «{title}» в {}…", store.label());
         #[cfg(test)]
         {
@@ -1961,7 +2302,7 @@ impl Launcher {
                 let request=target.clone();
                 let (opened,selected)=cx.background_executor().spawn(async move{
                     let ok=match request{
-                        Target::Steam(id)=>native::install(id),
+                        Target::Steam(id)=>return (native::install(id,disk),disk.is_some()),
                         Target::Epic(_)=>download_control::invoke(store,&query,download_control::Command::Install),
                         _=>false,
                     };
@@ -1970,11 +2311,12 @@ impl Launcher {
                 let _=weak.update(cx,|app,cx|{
                     app.rt.transfer_busy=false;
                     if user!=app.rt.user{return;}
-                    if !opened{app.rt.transfers.retain(|r|r.target!=target||r.requested.is_none());}
+                    if !opened{app.notice("Клиент не принял запрос установки.");app.rt.transfers.retain(|r|r.target!=target||r.requested.is_none());}
                     let client=store.label();
                     app.rt.transfer_msg=match (opened,selected,disk){
                         (_,_,_) if app.rt.transfers.iter().any(|r|r.requested.is_none()&&r.matches(&target))=>String::new(),
                         (false,_,_)=>format!("Клиент {client} не предоставил установку «{title}». Откройте его библиотеку."),
+                        (true,_,_) if store==Store::Steam=>"Команда передана. Ожидаем подтверждения Steam.".into(),
                         (true,true,Some(d))=>format!("Выбран диск {d}. Подтвердите установку «{title}» в {client}."),
                         (true,false,Some(d))=>format!("Для «{title}» выберите диск {d} в окне {client} и подтвердите установку."),
                         _=>format!("Подтвердите установку «{title}» в {client}.")
@@ -1986,8 +2328,8 @@ impl Launcher {
         }
     }
     pub fn execute_selected(&mut self, i: usize, cx: &mut Cx) {
-        let g = &self.games[i];
-        if self.is_playing(g) || self.rt.starting.contains(&g.uid) {
+        let Some(g) = self.games.get(i) else { return };
+        if self.hidden(g) || self.is_playing(g) || self.rt.starting.contains(&g.uid) {
             return;
         }
         let Some(source) = g.sources.first().cloned() else {
@@ -2009,6 +2351,7 @@ impl Launcher {
         }
         let uid = g.uid.clone();
         let mut child = None;
+        let mut uri = None;
         let ok = if let Target::File(path) = &source.target {
             if valid_file(path) {
                 child = std::process::Command::new(path)
@@ -2018,7 +2361,8 @@ impl Launcher {
             }
             child.is_some()
         } else {
-            library::launch_url(&source.target, installed).is_some_and(|url| native::open(&url))
+            uri = library::launch_url(&source.target, installed);
+            uri.is_some()
         };
         if !ok {
             self.notice("Запуск не удался. Проверьте путь к игре и установку клиента.");
@@ -2041,6 +2385,45 @@ impl Launcher {
         let mut confirmed = false;
         cx.spawn(async move |weak, cx| {
             let started = Instant::now();
+            if let Some(url) = uri {
+                let target = source.target.clone();
+                let (update, accepted) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let update = if matches!(target, Target::Steam(_)) {
+                            library::downloads::Tracker::default()
+                                .snapshot(&library::Sources::detect())
+                                .into_iter()
+                                .find(|t| t.matches(&target))
+                        } else {
+                            None
+                        };
+                        let accepted = update.is_none() && native::open(&url);
+                        (update, accepted)
+                    })
+                    .await;
+                if !accepted {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.rt.pending.get(&uid) != Some(&serial) {
+                            return;
+                        }
+                        app.rt.pending.remove(&uid);
+                        app.rt.starting.remove(&uid);
+                        app.rt.playing.remove(&uid);
+                        if let Some(row) = update {
+                            native::log("launch blocked by active transfer");
+                            app.rt.transfers.retain(|t| !row.matches(&t.target));
+                            app.rt.transfers.insert(0, row);
+                            app.notice("Игра требует обновления");
+                            app.wake_transfers();
+                        } else {
+                            app.notice("Не удалось передать запуск клиенту.");
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(if child.is_some() {
@@ -2094,13 +2477,19 @@ impl Launcher {
                         app.rt.starting.remove(&uid);
                     }
                     if done {
+                        app.wake_transfers();
+                        if !confirmed {
+                            native::log("game launch not confirmed within 60s");
+                        }
                         app.rt.playing.remove(&uid);
                     }
                     if running || confirmed || child.is_some() {
                         let p = app.rt.prefs.played.entry(uid.clone()).or_default();
                         let old = p.seconds / 60;
                         p.record(time, elapsed, !confirmed);
-                        let g = &mut app.games[i];
+                        let Some(g) = app.games.iter_mut().find(|g| g.uid == uid) else {
+                            return false;
+                        };
                         g.time = (p.seconds / 60) as u32;
                         g.recent += (p.seconds / 60 - old) as u32;
                         g.stamp = time;

@@ -42,7 +42,7 @@ impl Launcher {
                         self.rt
                             .epic_error
                             .unwrap_or(
-                                "Для статусов Epic Games нужен доступ Epic Account Services.",
+                                "Друзья Epic недоступны в этой сборке. Установленные игры видны в библиотеке.",
                             )
                             .into()
                     } else if self.rt.live || self.rt.steam_enabled || self.rt.steam_busy {
@@ -62,7 +62,7 @@ impl Launcher {
                     214.,
                     41.,
                     if epic {
-                        if self.rt.epic_live {
+                        if self.rt.epic_live || !epic_social::ready() {
                             "Библиотека Epic"
                         } else if self.rt.epic_busy {
                             "Ожидание входа…"
@@ -73,7 +73,7 @@ impl Launcher {
                         "Друзья Steam"
                     },
                     if epic { "epic" } else { "steam" },
-                    A::Ui(if epic && !self.rt.epic_live {
+                    A::Ui(if epic && !self.rt.epic_live && epic_social::ready() {
                         Cmd::ConnectEpic
                     } else {
                         Cmd::External(if epic { Route::Games } else { Route::Friends })
@@ -145,8 +145,13 @@ impl Launcher {
                 let left = (cw * 0.42).min(352.);
                 let banner = rect(0., 0., left, 185.)
                     .rounded(px(17.))
+                    .overflow_hidden()
                     .child(picture(g.key, Small, left, 185., 17.))
-                    .child(fade(left, 185., 0., 0x080808ee, 0x08080800, 0.64).rounded(px(17.)))
+                    .child(
+                        fade(left + 4., 189., 0., 0x080808f5, 0x08080800, 0.64)
+                            .left(px(-2.))
+                            .top(px(-2.)),
+                    )
                     .when(
                         !thumbnail_has_title(g) && !self.moving_source(i, x, y),
                         |el| el.child(logo(g, 18., 104., left - 40., 53.)),
@@ -157,7 +162,7 @@ impl Launcher {
                     .child(
                         click(
                             format!("session{i}-{slot}"),
-                            banner,
+                            rounded_edges(banner, left, 185., 17.),
                             A::Ui(Cmd::Open(i, [x, y - self.scroll, left, 185.])),
                             cx,
                         )

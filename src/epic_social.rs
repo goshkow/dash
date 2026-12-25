@@ -467,6 +467,7 @@ unsafe fn connect(tx: &Sender<Message>, requests: Receiver<SignIn>) -> Result<()
                 free_link(link);
             }
             let mut user = Contact {
+                last_played: Default::default(),
                 played: Default::default(),
                 linked_steam,
                 // A stable, opaque handle within this SDK session, never persisted.

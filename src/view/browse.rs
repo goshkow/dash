@@ -18,6 +18,7 @@ impl WarmArt {
 }
 // Rebuild the ranking only on store, library or filter changes.
 pub(crate) struct ShopIndex {
+    topics: Vec<Topic>,
     warm: std::cell::RefCell<WarmArt>,
     hidden: std::collections::HashSet<u32>,
     deals: Vec<Deal>,
@@ -153,7 +154,7 @@ impl Launcher {
         }
     }
 
-    fn offer_banner(o: &library::network::Offer, w: f32, h: f32) -> Div {
+    pub(super) fn offer_banner(o: &library::network::Offer, w: f32, h: f32) -> Div {
         let cover = o.cover;
         let key = o.poster.unwrap_or(cover);
         let stage = rect(0., 0., w, h)
@@ -225,7 +226,7 @@ impl Launcher {
         };
         let mut line = rect(x, mid - 11., width, 22.);
         let count = steam.is_some() as usize + epic.is_some() as usize;
-        let slot = width / count.max(1) as f32;
+        let slot = (width / count.max(1) as f32).min(145.);
         for (i, (icon, price)) in steam
             .map(|v| ("steam", v))
             .into_iter()
@@ -524,8 +525,16 @@ impl Launcher {
             .child(label(0., 19., w - width - 24., "Магазин", 30., BOLD, WHITE))
             .child(self.search_field(w - width, 0., width, cx))
     }
+    pub(super) fn store_shade(image: Div, w: f32, h: f32) -> Div {
+        image
+            .child(fade(w, h, 0., 0x181818ff, 0x18181800, 0.44))
+            .child(fade(w, h, 180., 0x111111c9, 0x11111100, 0.37))
+    }
     pub(super) fn browse(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
-        if !self.store_query.is_empty() || self.editing {
+        if !self.store_query.is_empty()
+            || self.editing
+            || (self.studio.flight.is_some() && self.studio.from_search)
+        {
             return self.store_results(w, h, cx);
         }
         let pad = self.studio.pad;
@@ -546,20 +555,29 @@ impl Launcher {
         }
         let g = &self.games[id];
         let action = A::Ui(Cmd::Open(id, [-pad, -self.scroll, full, hh]));
-        let mut hero = self
-            .rotating_banner(g, full, hh, 0.)
-            .child(fade(full, hh, 0., 0x181818ff, 0x18181800, 0.44))
-            .child(fade(full, hh, 180., 0x111111c9, 0x11111100, 0.37))
+        let top = self.studio.inset[1];
+        let banner_h = hh + top;
+        let mut hero = rect(0., 0., full, hh)
+            .when(!self.sharing_banner(), |d| {
+                d.child(
+                    Self::store_shade(self.rotating_banner(g, full, banner_h, 0.), full, banner_h)
+                        .top(px(-top)),
+                )
+            })
             .child(self.rotating_logo(g, pad, hh * 0.298, w * 0.39, hh * 0.294))
             .child(label(
                 pad,
                 hh * 0.66,
                 w * 0.7,
                 format!(
-                    "{}    ·    {}    ·    {}",
+                    "Для вас    ·    {}    ·    {}    ·    {}",
                     g.title,
                     GENRES[genre(g)],
-                    g.store.label()
+                    if self.stores(id).0 > 0 && self.stores(id).1 {
+                        "Steam + Epic Games"
+                    } else {
+                        g.store.label()
+                    }
                 ),
                 16.,
                 MED,
@@ -616,11 +634,7 @@ impl Launcher {
                 click(
                     format!("spot{n}"),
                     tile,
-                    if hot {
-                        A::Ui(Cmd::Open(item, [x, hh - 13. - self.scroll, tw, th]))
-                    } else {
-                        A::Ui(Cmd::Spotlight(n))
-                    },
+                    A::Ui(Cmd::Open(item, [x, hh - 13. - self.scroll, tw, th])),
                     cx,
                 )
                 .on_hover(cx.listener(move |app, inside: &bool, _, cx| {
@@ -643,6 +657,7 @@ impl Launcher {
         } else {
             self.live_offers(d, w, h, y, cx)
         };
+        let (d, y) = self.discovery(d, w, h, y, false, cx);
         let (d, y) = self.market_shelves(d, w, h, y, cx);
         (d, y + 32.)
     }
@@ -671,6 +686,18 @@ impl Launcher {
                 A::Back,
                 cx,
             ));
+        if self.store_query.trim().chars().count() < 2 {
+            let t = motion::smooth(self.studio.tab_enter);
+            let (body, end) = self.discovery(
+                rect(0., (1. - t) * 9., w, h).opacity(t),
+                w,
+                h,
+                205.,
+                true,
+                cx,
+            );
+            return (d.child(body), end);
+        }
         if self.rt.searching {
             return (d.child(self.loading_rows(0., 195., w, 4)), h);
         }
@@ -683,8 +710,9 @@ impl Launcher {
                 .iter()
                 .find(|g| g.matches_name(&self.store_query));
             let matches = |r: &library::search::Match| {
-                crate::model::normalize(&r.title) == query
-                    || exact.is_some_and(|g| g.matches_name(&r.title))
+                !self.blocked(r.steam.as_ref().map_or(0, |(id, _)| *id), &r.title)
+                    && (crate::model::normalize(&r.title) == query
+                        || exact.is_some_and(|g| g.matches_name(&r.title)))
             };
             let steam = if !data.steam_ok {
                 "нет ответа"
@@ -709,7 +737,8 @@ impl Launcher {
                 item.steam.as_ref().is_some_and(|(id, _)| *id == g.steam)
                     || g.matches_name(&item.title)
             });
-            if game.is_some_and(|g| self.hidden(g))
+            if self.blocked(0, &item.title)
+                || game.is_some_and(|g| self.hidden(g))
                 || item
                     .steam
                     .as_ref()
@@ -801,7 +830,10 @@ impl Launcher {
             .map(|&i| &idx.pool[i])
             .find(|o| Some(o.id) != hero)
             .or_else(|| idx.featured_sales.first().map(|&i| &idx.pool[i]));
-        let free = page.epic.iter().find(|f| f.ends > library::now());
+        let free = page
+            .epic
+            .iter()
+            .find(|f| f.ends > library::now() && !self.blocked(0, &f.title));
         let deal = idx.epic_deal.map(|i| &page.epic_sales[i]);
         let epic = deal.is_some() || free.is_some() || !page.events.is_empty();
         if pick.is_none() && !epic {
@@ -999,6 +1031,9 @@ impl Launcher {
                 start += 66.;
             }
             for (n, item) in page.epic.iter().enumerate() {
+                if self.blocked(0, &item.title) || item.ends <= library::now() {
+                    continue;
+                }
                 let hh = 109.;
                 let mut tile = rect(0., start, w, hh)
                     .rounded(px(14.))
@@ -1066,7 +1101,8 @@ impl Launcher {
             page.epic_sales
                 .iter()
                 .filter(|r| {
-                    r.offer.sale >= self.studio.discount
+                    !self.blocked(r.steam.unwrap_or_default(), &r.offer.name)
+                        && r.offer.sale >= self.studio.discount
                         && !r.steam.is_some_and(|id| hidden.contains(&id))
                 })
                 .map(|r| &r.offer)
@@ -1286,10 +1322,14 @@ impl Launcher {
                 .epic_sales
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| !r.steam.is_some_and(|id| hidden.contains(&id)))
+                .filter(|(_, r)| {
+                    !self.blocked(r.steam.unwrap_or_default(), &r.offer.name)
+                        && !r.steam.is_some_and(|id| hidden.contains(&id))
+                })
                 .max_by_key(|(_, r)| (r.score, r.offer.sale))
                 .map(|(i, _)| i);
             ShopIndex {
+                topics: self.build_topics(page, &hidden, &used),
                 warm: Default::default(),
                 hidden,
                 deals,
@@ -1433,11 +1473,13 @@ impl Launcher {
                 .iter()
                 .find(|o| o.tags.contains(&tag) && category_art.insert(model::normalize(&o.name)))
                 .map(|o| o.poster.unwrap_or(o.cover))
-                .unwrap_or(["arc", "kcd", "rdr2", "aw2", "hades"][n]);
+                .unwrap_or("custom");
             let tile = rect((cw + 13.) * n as f32, y, cw, ch)
                 .rounded(px(13.))
                 .bg(rgb(tint))
-                .child(picture(art, Small, cw, ch, 13.).opacity(0.51))
+                .when(art != "custom", |e| {
+                    e.child(picture(art, Small, cw, ch, 13.).opacity(0.51))
+                })
                 .child(fade(cw, ch, 0., 0x0a0a0ae8, 0x10101018, 1.).rounded(px(13.)))
                 .child(
                     label(
@@ -1527,7 +1569,20 @@ impl Launcher {
                 ));
             y += 78.;
         }
+        if self.studio.market_tab == 0 {
+            pool.extend(page.extra.iter().filter(|o| {
+                !self.blocked(o.id, &o.name)
+                    && self.studio.tag.is_none_or(|tag| o.tags.contains(&tag))
+            }));
+        }
         let has_more = pool.len() > self.studio.catalog_limit;
+        let fetch_more = !self.demo
+            && !cfg!(test)
+            && !has_more
+            && !self.rt.catalog_end
+            && !self.rt.shop_refresh
+            && self.studio.market_tab == 0
+            && self.studio.tag.is_none();
         for o in pool.into_iter().take(self.studio.catalog_limit) {
             if visible(y, 116.) {
                 let thumb = if w > 850. { 192. } else { 142. };
@@ -1581,29 +1636,81 @@ impl Launcher {
             }
             y += 120.;
         }
-        if has_more {
-            d = d.child(btn(
-                "more-catalog",
-                (w - 180.) / 2.,
-                y + 6.,
-                180.,
-                40.,
-                "Показать ещё",
-                "down",
-                A::Ui(Cmd::MoreCatalog),
-                cx,
-            ));
-            y += 52.;
+        if has_more || fetch_more {
+            if y < self.scroll + h + 300. {
+                d = d.child(self.loading_rows(0., y, w, 2));
+                if !self.rt.more_pending.replace(true) {
+                    let limit = self.studio.catalog_limit;
+                    let tab = self.studio.market_tab;
+                    let generation = self.rt.shop_generation;
+                    let region = self.region;
+                    let start = self.rt.catalog_offset;
+                    cx.spawn(async move |weak, cx| {
+                        let chunk = if fetch_more {
+                            cx.background_executor()
+                                .spawn(async move { library::network::more_games(region, start) })
+                                .await
+                        } else {
+                            None
+                        };
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                        let _ = weak.update(cx, |app, cx| {
+                            app.rt.more_pending.set(false);
+                            if app.rt.shop_generation != generation {
+                                return;
+                            }
+                            if fetch_more {
+                                if let Some((rows, next)) = chunk {
+                                    app.rt.catalog_offset = next;
+                                    app.rt.catalog_end = next <= start;
+                                    if let Some(shop) = &mut app.rt.shop {
+                                        let mut known = shop
+                                            .listings()
+                                            .map(|o| o.id)
+                                            .collect::<std::collections::HashSet<_>>();
+                                        shop.extra.extend(
+                                            rows.into_iter().filter(|o| known.insert(o.id)),
+                                        );
+                                    }
+                                } else {
+                                    app.rt.catalog_end = true;
+                                }
+                                cx.notify();
+                            }
+                            if app.page == P::Shop
+                                && app.studio.catalog_limit == limit
+                                && app.studio.market_tab == tab
+                            {
+                                app.act(A::Ui(Cmd::MoreCatalog), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            y += 200.;
         }
         (d, y + 10.)
     }
     fn hidden_apps(&self) -> std::collections::HashSet<u32> {
-        self.games
-            .iter()
-            .filter(|g| self.rt.prefs.hidden.contains(&g.uid))
-            .map(|g| g.steam)
-            .chain(self.rt.hidden_steam.iter().copied())
-            .collect()
+        let mut ids = self.rt.blocked_apps.clone();
+        ids.extend(&self.rt.hidden_steam);
+        ids.extend(
+            self.games
+                .iter()
+                .filter(|g| g.steam != 0 && self.hidden(g))
+                .map(|g| g.steam),
+        );
+        if let Some(page) = &self.rt.shop {
+            ids.extend(
+                page.listings()
+                    .filter(|o| o.id > 0 && self.blocked(o.id, &o.name))
+                    .map(|o| o.id),
+            );
+        }
+        ids
     }
     fn release_chart(&self, d: Div, w: f32, viewport: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
         let Some(page) = self.rt.shop.as_ref() else {
@@ -1752,7 +1859,12 @@ impl Launcher {
                 .iter()
                 .position(|g| g.steam == offer.id && g.owned);
             let action = local.map_or_else(
-                || self.market_action(offer),
+                || {
+                    A::Ui(Cmd::ProductAt(
+                        studio::Product::Steam(offer.id),
+                        [x, y + top - self.scroll, pw, ph],
+                    ))
+                },
                 |i| A::Ui(Cmd::Open(i, [x, y + top - self.scroll, pw, ph])),
             );
             let poster = rect(pos, 0., pw, ph)
@@ -1834,7 +1946,8 @@ impl Launcher {
                 }
             }
             if let Some(row) = page.epic_sales.get(n).filter(|r| {
-                epic && !r.steam.is_some_and(|id| hidden.contains(&id))
+                epic && !self.blocked(r.steam.unwrap_or_default(), &r.offer.name)
+                    && !r.steam.is_some_and(|id| hidden.contains(&id))
                     && used.insert(model::normalize(&r.offer.name))
             }) {
                 let action = A::Ui(Cmd::Product(studio::Product::Epic(n)));
@@ -1853,20 +1966,18 @@ impl Launcher {
         }
         offers
     }
-    fn giveaways(&self, mut d: Div, w: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
+    pub(super) fn giveaways(&self, mut d: Div, w: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
         let Some(page) = self.rt.shop.as_ref() else {
             return (d, y);
         };
         let now = library::now();
-        let epic = page
-            .epic
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.ends > now && self.shop_filter != Some(Store::Steam));
+        let epic = page.epic.iter().enumerate().filter(|(_, r)| {
+            r.ends > now && (self.page == P::Home || self.shop_filter != Some(Store::Steam))
+        });
         let steam = page
             .gifts
             .iter()
-            .filter(|_| self.shop_filter != Some(Store::Epic));
+            .filter(|_| self.page == P::Home || self.shop_filter != Some(Store::Epic));
         let mut rows = epic
             .map(|(i, f)| {
                 let until = jiff::Timestamp::from_second(f.ends as i64)
@@ -1878,7 +1989,8 @@ impl Launcher {
                     format!("До {}", until.strftime("%d.%m · %H:%M")),
                     Some(studio::Product::Free(i)),
                     f.image.clone(),
-                    None,
+                    (f.steam > 0)
+                        .then(|| art::register(format!("steam-{}", f.steam), Default::default())),
                 )
             })
             .chain(steam.map(|o| {
@@ -1888,12 +2000,41 @@ impl Launcher {
                     "Можно оставить навсегда".into(),
                     Some(studio::Product::Steam(o.id)),
                     None,
-                    Some(o.cover),
+                    Some(o.poster.unwrap_or_else(|| {
+                        art::register(format!("steam-{}", o.id), Default::default())
+                    })),
                 )
             }))
             .collect::<Vec<_>>();
+        if self.page == P::Home {
+            rows.retain(|(title, _, _, product, ..)| {
+                let id = match product {
+                    Some(studio::Product::Steam(id)) => *id,
+                    Some(studio::Product::Free(n)) => page.epic[*n].steam,
+                    _ => 0,
+                };
+                !self.blocked(id, title)
+                    && !self
+                        .games
+                        .iter()
+                        .any(|g| g.owned && ((id > 0 && g.steam == id) || g.matches_name(title)))
+            });
+        }
+        rows.retain(|(title, _, _, product, ..)| {
+            !self.blocked(
+                if let Some(studio::Product::Steam(id)) = product {
+                    *id
+                } else {
+                    0
+                },
+                title,
+            )
+        });
         let mystery = "Тайная игра".to_string();
-        if self.shop_filter != Some(Store::Steam) && page.epic.iter().any(|g| g.ends > now) {
+        if self.page != P::Home
+            && self.shop_filter != Some(Store::Steam)
+            && rows.iter().any(|r| r.1 == Store::Epic)
+        {
             if let Some((at, pic)) = &page.upcoming {
                 if *at > now {
                     let date = jiff::Timestamp::from_second(*at as i64)
@@ -1917,7 +2058,11 @@ impl Launcher {
             36.,
             y,
             w - 40.,
-            "Бесплатные раздачи",
+            if self.page == P::Home {
+                "Успейте забрать"
+            } else {
+                "Бесплатные раздачи"
+            },
             23.,
             BOLD,
             WHITE,
@@ -1934,10 +2079,37 @@ impl Launcher {
                 .rounded(px(14.))
                 .bg(rgb(PANEL))
                 .overflow_hidden();
-            if let Some(path) = file {
-                pic = pic.child(art::framed(img(path), cw, ph, 14.));
-            } else if let Some(key) = key {
-                pic = pic.child(picture(key, Feature, cw, ph, 14.));
+            let known = self
+                .games
+                .iter()
+                .find(|g| g.matches_name(title) && g.key != "custom" && !thumbnail_has_title(g));
+            let key = known.map(|g| g.key).or(key);
+            if let Some(key) = key {
+                let mh = ph - 32.;
+                let fallback = file.clone();
+                pic = pic
+                    .child(
+                        picture(key, Hero, cw, mh, 0.)
+                            .with_fallback(move || {
+                                div()
+                                    .children(
+                                        fallback.clone().map(|p| art::framed(img(p), cw, mh, 0.)),
+                                    )
+                                    .into_any_element()
+                            })
+                            .absolute()
+                            .top_0()
+                            .left_0(),
+                    )
+                    .child(rect(0., 0., cw, mh).bg(rgba(0x00000030)))
+                    .child(
+                        picture(key, Logo, cw * 0.52, mh * 0.43, 0.)
+                            .absolute()
+                            .left(px(cw * 0.24))
+                            .top(px(mh * 0.285)),
+                    );
+            } else if let Some(path) = file {
+                pic = pic.child(art::framed(img(path), cw, ph - 32., 0.));
             }
             let strip = rect(0., ph - 32., cw, 32.)
                 .rounded_b(px(14.))
@@ -1986,8 +2158,21 @@ impl Launcher {
                 continue;
             };
             d = d.child(
-                click(format!("gift-{n}"), tile, A::Ui(Cmd::Product(product)), cx)
-                    .hover(|s| s.opacity(0.9)),
+                click(
+                    format!("gift-{n}"),
+                    tile,
+                    A::Ui(Cmd::ProductAt(
+                        product,
+                        [
+                            (n % cols) as f32 * (cw + 18.),
+                            top - self.scroll,
+                            cw,
+                            ph - 32.,
+                        ],
+                    )),
+                    cx,
+                )
+                .hover(|s| s.opacity(0.9)),
             );
         }
         (d, end)
@@ -2070,6 +2255,30 @@ impl Launcher {
                     } else {
                         0.
                     };
+                if wide {
+                    let pad = self.studio.pad;
+                    let full = w + 2. * pad;
+                    let height = bh + 56.;
+                    let mut bg = rect(-pad, y - 2., full, height).overflow_hidden();
+                    for p in (cursor.floor() as i32)..=(cursor.ceil() as i32) {
+                        let page = p.rem_euclid(pages as i32) as usize;
+                        if let Some((_, _, o, _)) =
+                            offers[deal_range(page, pages, offers.len())].first()
+                        {
+                            bg = bg.child(
+                                picture(o.poster.unwrap_or(o.cover), Small, full, height, 0.)
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .opacity(0.12 * (1. - (p as f32 - cursor).abs())),
+                            );
+                        }
+                    }
+                    d = d.child(
+                        bg.child(fade(full, height, 180., 0x181818ff, 0x18181800, 0.43))
+                            .child(fade(full, height, 0., 0x181818ff, 0x18181800, 0.55)),
+                    );
+                }
                 let mut viewport = rect(0., y + (1. - t) * 6., w, bh)
                     .overflow_hidden()
                     .opacity(t);
@@ -2251,6 +2460,9 @@ impl Launcher {
             .child(self.filters(w - 274., y - 17., false, cx));
         let mut row = y + 68.;
         for (n, &(key, price, steam, epic)) in OFFERS.iter().enumerate() {
+            if self.hidden(&self.games[self.index(key)]) {
+                continue;
+            }
             if self.shop_filter == Some(Store::Steam) && steam == 0 {
                 continue;
             }
@@ -2399,5 +2611,364 @@ fn no_missing_or_repeated_offer_across_page_boundaries() {
                 (0..len).collect::<Vec<_>>()
             );
         }
+    }
+}
+
+struct Topic {
+    art: Option<&'static str>,
+    tag: u32,
+    name: &'static str,
+    items: Vec<(Offer, studio::Product)>,
+}
+const TOPICS: &[(u32, &str)] = &[
+    (0, "Лидеры продаж"),
+    (1, "Скидки и мероприятия"),
+    (21978, "Виртуальная реальность"),
+    (1685, "Вместе с друзьями"),
+    (1695, "Открытые миры"),
+    (122, "Ролевые игры"),
+    (1774, "Шутеры"),
+    (1667, "Хорроры"),
+    (9, "Стратегии"),
+    (19, "Экшен"),
+    (21, "Приключения"),
+    (492, "Инди"),
+    (599, "Симуляторы"),
+    (701, "Спорт"),
+    (699, "Гонки"),
+    (1662, "Выживание"),
+    (1742, "Глубокий сюжет"),
+    (3942, "Научная фантастика"),
+    (1684, "По следам фэнтези"),
+    (4106, "Для компании"),
+    (1741, "С тактическим подходом"),
+    (1716, "Рогалики"),
+    (3964, "Головоломки"),
+    (3839, "От первого лица"),
+    (4182, "Для одного игрока"),
+];
+impl Launcher {
+    fn build_topics(
+        &self,
+        page: &Storefront,
+        hidden: &std::collections::HashSet<u32>,
+        reserved: &std::collections::HashSet<String>,
+    ) -> Vec<Topic> {
+        let mut topics = Vec::new();
+        let day = library::now() / 86400;
+        for &(tag, name) in TOPICS {
+            let mut items = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut push = |o: &Offer, p: studio::Product| {
+                let key = model::normalize(&o.name);
+                if !self.blocked(0, &o.name)
+                    && seen.insert(key.clone())
+                    && !self
+                        .games
+                        .iter()
+                        .any(|g| self.hidden(g) && g.matches_name(&o.name))
+                {
+                    items.push((o.clone(), p))
+                }
+            };
+            let applies = |o: &Offer| match tag {
+                0 => true,
+                1 => o.sale > 0,
+                _ => o.tags.contains(&tag),
+            };
+            let mut steam = page
+                .best
+                .iter()
+                .chain(
+                    page.offers
+                        .iter()
+                        .chain(&page.sale)
+                        .chain(&page.new)
+                        .filter(|_| tag != 0),
+                )
+                .filter(|o| !hidden.contains(&o.id) && applies(o));
+            let mut epic = page.epic_sales.iter().enumerate().filter(|(_, r)| {
+                !r.steam.is_some_and(|id| hidden.contains(&id)) && applies(&r.offer)
+            });
+            loop {
+                let (s, e) = (steam.next(), epic.next());
+                if s.is_none() && e.is_none() {
+                    break;
+                }
+                if let Some(o) = s {
+                    push(o, studio::Product::Steam(o.id))
+                }
+                if let Some((n, r)) = e {
+                    push(&r.offer, studio::Product::Epic(n))
+                }
+            }
+            if tag > 1 {
+                items.sort_by_cached_key(|(o, _)| {
+                    (
+                        reserved.contains(&model::normalize(&o.name)),
+                        std::cmp::Reverse(page.weight(o)),
+                        (o.id as u64 ^ day).wrapping_mul(11400714819323198485),
+                    )
+                })
+            }
+            if !items.is_empty() {
+                topics.push(Topic {
+                    art: None,
+                    tag,
+                    name,
+                    items,
+                });
+            }
+        }
+        topics.sort_by_key(|t| {
+            (
+                t.tag.min(2),
+                std::cmp::Reverse(page.affinity.get(&t.tag).copied().unwrap_or_default()),
+                (t.tag as u64 ^ day).wrapping_mul(11400714819323198485),
+            )
+        });
+        let mut pics = std::collections::HashSet::new();
+        for topic in &mut topics {
+            if let Some(n) = topic.items.iter().position(|(o, _)| pics.insert(o.cover)) {
+                topic.art = Some(topic.items[n].0.cover)
+            }
+        }
+        topics
+    }
+    fn discovery(
+        &self,
+        mut d: Div,
+        w: f32,
+        h: f32,
+        mut y: f32,
+        search: bool,
+        cx: &mut Cx,
+    ) -> (Div, f32) {
+        let Some(page) = self.rt.shop.as_ref().filter(|s| s.complete) else {
+            return if search {
+                (d.child(self.loading_rows(0., y, w, 3)), h)
+            } else {
+                (d, y)
+            };
+        };
+        let idx = self.shop_index(page);
+        let selected = if search {
+            self.studio
+                .explore
+                .and_then(|id| idx.topics.iter().find(|t| t.tag as usize == id))
+        } else {
+            None
+        };
+        let mut used = self.showcased(page);
+        used.extend(
+            idx.deals
+                .iter()
+                .map(|(_, _, o, _)| model::normalize(&o.name)),
+        );
+        let mut emitted = 0;
+        for topic in &idx.topics {
+            let banner = search && selected.is_none();
+            if selected.is_some_and(|t| t.tag != topic.tag)
+                || (!search && (topic.tag < 2 || emitted >= 6))
+            {
+                continue;
+            }
+            if banner {
+                let n = emitted;
+                let cw = (w - 16.) * 0.5;
+                let x = (n % 2) as f32 * (cw + 16.);
+                let top = y + (n / 2) as f32 * 117.;
+                if top + 104. > self.scroll && top < self.scroll + h + 60. {
+                    let color = [0x6a2c91aa, 0x126b6caa, 0x314998aa, 0x89373eaa][n % 4];
+                    let card = rect(x, top, cw, 103.)
+                        .rounded(px(14.))
+                        .overflow_hidden()
+                        .child(picture(
+                            topic.art.unwrap_or(topic.items[0].0.cover),
+                            Small,
+                            cw,
+                            103.,
+                            14.,
+                        ))
+                        .child(rect(0., 0., cw, 103.).bg(rgba(color)).rounded(px(14.)))
+                        .child(
+                            rect((cw - 246.) / 2., 30., 246., 43.)
+                                .rounded_full()
+                                .bg(rgba(0x101014ca))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(font(topic.name, 16., BOLD, WHITE)),
+                        );
+                    d = d.child(
+                        click(
+                            format!("browse-topic-{n}"),
+                            card,
+                            A::Ui(Cmd::Explore(Some(topic.tag as usize))),
+                            cx,
+                        )
+                        .hover(|s| s.opacity(0.82)),
+                    );
+                }
+                emitted += 1;
+                continue;
+            }
+            let mut cols = if w > 1040. { 4 } else { 3 };
+            if !search && emitted % 2 == 0 {
+                cols -= 1;
+            }
+            let items = topic
+                .items
+                .iter()
+                .filter(|(o, _)| search || !used.contains(&model::normalize(&o.name)))
+                .take(if search { usize::MAX } else { cols })
+                .collect::<Vec<_>>();
+            if !search && items.len() < cols {
+                continue;
+            }
+            let cw = (w + 16.) / cols as f32 - 16.;
+            let ph = (cw * 0.55).min(290.);
+            let step = ph + 79.;
+            let rows = items.len().div_ceil(cols);
+            let height = rows as f32 * step + 79.;
+            let show = y + height > self.scroll - 60. && y < self.scroll + h + 50.;
+            if show {
+                let t = if self.motion {
+                    motion::smooth(((self.scroll + h - y) / 100.).clamp(0., 1.))
+                } else {
+                    1.
+                };
+                let mut section = rect(0., y + 9. * (1. - t), w, height).opacity(t);
+                if !search && emitted % 3 == 0 {
+                    let pad = self.studio.pad;
+                    let full = w + 2. * pad;
+                    section = section.child(
+                        rect(-pad, -40., full, height)
+                            .child(picture(items[0].0.cover, Small, full, height, 0.).opacity(0.12))
+                            .child(fade(full, height, 180., 0x181818ff, 0x18181800, 0.44))
+                            .child(fade(full, height, 0., 0x181818ff, 0x18181800, 0.55)),
+                    );
+                }
+                section = section.child(label(0., 0., w - 180., topic.name, 23., BOLD, WHITE));
+                if search {
+                    section = section.child(chip(
+                        "other-topics",
+                        w - 168.,
+                        -19.,
+                        168.,
+                        "Все подборки",
+                        false,
+                        A::Ui(Cmd::Explore(None)),
+                        cx,
+                    ));
+                }
+                for (n, (o, p)) in items.iter().copied().enumerate() {
+                    let top = 36. + (n / cols) as f32 * step;
+                    if y + top + step < self.scroll || y + top > self.scroll + h + 60. {
+                        continue;
+                    }
+                    let card = rect((n % cols) as f32 * (cw + 16.), top, cw, step - 10.)
+                        .child(picture(o.cover, Small, cw, ph, 13.))
+                        .child(label(0., ph + 20., cw, o.name.clone(), 16., MED, WHITE))
+                        .child(self.price_line(
+                            0.,
+                            ph + 44.,
+                            cw,
+                            o,
+                            matches!(p, studio::Product::Epic(_)),
+                        ));
+                    section = section.child(
+                        click(
+                            format!("topic-{}-{n}", topic.tag),
+                            card,
+                            A::Ui(Cmd::Product(*p)),
+                            cx,
+                        )
+                        .hover(|s| s.opacity(0.84)),
+                    );
+                }
+                d = d.child(section);
+            }
+            for (o, _) in items {
+                used.insert(model::normalize(&o.name));
+            }
+            y += height;
+            emitted += 1;
+        }
+        if search && selected.is_none() {
+            y += emitted.div_ceil(2) as f32 * 117.;
+        }
+        (d, y + 15.)
+    }
+}
+
+#[cfg(all(test, feature = "previews"))]
+mod visibility_tests {
+    use super::{library, studio, Launcher, Offer, Storefront, P};
+    use gpui::{div, prelude::*};
+    use std::time::Instant;
+    #[gpui::test]
+    fn hidden_game_skipped_in_all_shelves(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let i = a.index("deadlock");
+            let id = a.games[i].steam;
+            let name = a.games[i].title.clone();
+            let steam = Offer {
+                id,
+                name: name.clone(),
+                tags: vec![19],
+                sale: 50,
+                cost: "20 USD".into(),
+                cover: "deadlock",
+                intro: String::new(),
+                epic: true,
+                poster: Some("deadlock"),
+            };
+            let mut epic = steam.clone();
+            epic.id = 0;
+            a.rt.shop = Some(Storefront {
+                best: vec![steam.clone()],
+                offers: vec![steam.clone()],
+                gifts: vec![steam.clone()],
+                chart: vec![library::network::Ranked {
+                    offer: steam,
+                    released: library::now() - 60,
+                    date: "today".into(),
+                }],
+                epic_sales: vec![library::network::EpicSale {
+                    offer: epic,
+                    steam: None,
+                    rank: 0,
+                    score: 0,
+                    slug: "example".into(),
+                }],
+                complete: true,
+                ..Default::default()
+            });
+            a.page = P::Shop;
+            assert!(!a.shop_index(a.rt.shop.as_ref().unwrap()).topics.is_empty());
+            a.game_action(i, studio::GameAction::Hide, cx);
+            let idx = a.shop_index(a.rt.shop.as_ref().unwrap());
+            assert!(
+                idx.hidden.contains(&id)
+                    && idx.topics.is_empty()
+                    && idx.personal.is_empty()
+                    && idx.pool.is_empty()
+                    && idx.deals.is_empty()
+                    && idx.epic_deal.is_none()
+            );
+            for page in [P::Home, P::Shop, P::Games, P::Game(0)] {
+                a.page = page;
+                assert!(!a.recommendations(0).contains(&i));
+                assert_eq!(a.giveaways(div(), 990., 123., cx).1, 123.);
+                assert_eq!(a.release_chart(div(), 990., 780., 123., cx).1, 123.);
+                a.open_product(studio::Product::Epic(0));
+                assert!(a.page == page);
+            }
+            a.games[i].title = "Removed".to_owned();
+            a.refresh_hidden();
+            assert!(a.blocked(0, &name));
+        });
     }
 }
