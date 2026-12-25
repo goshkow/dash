@@ -77,6 +77,22 @@ impl Launcher {
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
+        .when_some(self.rt.updater.badge(), |bar, status| {
+            let item = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(36.))
+                .px(px(8.))
+                .gap(px(6.))
+                .rounded(px(9.))
+                .bg(rgba(0x74bcff20))
+                .child(icon("download", 16., 0x74bcff))
+                .when(w >= 1300., |item| item.child(font(status, 13., MED, WHITE)));
+            bar.child(
+                click("upper-update", item, A::Go(P::Downloads), cx).hover(|s| s.bg(rgb(HOVER))),
+            )
+        })
         .when_some(
             self.rt.transfers.iter().find(|t| {
                 self.show_download(t)
@@ -515,6 +531,10 @@ impl Launcher {
         ];
         let mut y = 126.;
         let width = w.min(950.);
+        if self.rt.updater.state != crate::update::State::Off {
+            d = d.child(self.app_update_panel(y, width, cx));
+            y += 82.;
+        }
         for (title, rows) in sections {
             d = d.child(label(0., y, width, title, 20., MED, SOFT));
             y += 28.;

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub struct Runtime {
+    pub updater: crate::update::Updater,
     // Shared by the hero, sidebar, asset retention and row for one render only.
     pub home_frame: Option<Vec<usize>>,
     #[cfg(test)]

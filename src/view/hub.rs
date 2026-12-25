@@ -83,6 +83,45 @@ impl Launcher {
             .filter(|t| self.show_download(t))
             .count()
     }
+    pub(super) fn app_update_panel(&self, y: f32, w: f32, cx: &mut Cx) -> Div {
+        let update = &self.rt.updater;
+        let mut d = panel(0., y, w, 64., 13.)
+            .child(glyph(18., 32., "download", 20., 0x74bcff))
+            .child(label(
+                52.,
+                32.,
+                w - if update.action().is_some() { 235. } else { 72. },
+                update.label(),
+                15.,
+                MED,
+                WHITE,
+            ));
+        if let Some(action) = update.action() {
+            d = d.child(chip(
+                "app-update",
+                w - 172.,
+                13.,
+                158.,
+                action,
+                true,
+                A::AppUpdate,
+                cx,
+            ));
+        }
+        if let crate::update::State::Downloading(_, percent) = update.state {
+            d = d.child(
+                rect(52., 50., w - 76., 3.)
+                    .rounded_full()
+                    .bg(rgb(HOVER))
+                    .child(
+                        rect(0., 0., (w - 76.) * percent as f32 / 100., 3.)
+                            .rounded_full()
+                            .bg(rgb(0x74bcff)),
+                    ),
+            );
+        }
+        d
+    }
     pub(super) fn downloads(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
         let mut d = rect(0., 0., w, h)
             .child(btn(
@@ -153,6 +192,10 @@ impl Launcher {
         };
         d = d.child(label(0., 261., w, info.to_string(), 14., REG, SOFT));
         let mut y = 306.;
+        if self.rt.updater.state != crate::update::State::Off {
+            d = d.child(self.app_update_panel(y, w, cx));
+            y += 88.;
+        }
         for updates in [false, true] {
             let mut heading = false;
             for (n, t) in self.rt.transfers.iter().enumerate() {

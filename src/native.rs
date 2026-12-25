@@ -360,6 +360,15 @@ thread_local! {static PUBLIC_HTTP: std::rc::Rc<Handle>=std::rc::Rc::new(http_ses
 static COMMUNITY_PAUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn fetch_part(host: &str, path: &str, auth: bool, limit: Option<usize>) -> Option<Vec<u8>> {
+    fetch_progress(host, path, auth, limit, |_| {})
+}
+pub fn fetch_progress(
+    host: &str,
+    path: &str,
+    auth: bool,
+    limit: Option<usize>,
+    mut progress: impl FnMut(usize),
+) -> Option<Vec<u8>> {
     if auth && host != "api.steampowered.com" {
         return None;
     }
@@ -467,6 +476,7 @@ fn fetch_part(host: &str, path: &str, auth: bool, limit: Option<usize>) -> Optio
                 return Some(data);
             }
             data.extend_from_slice(&buf[..n as usize]);
+            progress(data.len());
             if limit.is_some_and(|cap| data.len() >= cap) {
                 return Some(data);
             }

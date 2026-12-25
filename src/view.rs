@@ -758,7 +758,21 @@ impl Launcher {
             .transfers
             .iter()
             .find(|t| t.phase != library::downloads::Phase::Update && self.show_download(t));
-        let bottom = h - 98. - if transfer.is_some() { 72. } else { 0. };
+        let mut bottom = h - 98.;
+        if let Some(status) = self.rt.updater.badge() {
+            bottom -= 50.;
+            let tile = rect(pad, bottom, inner, 42.)
+                .rounded(px(11.))
+                .bg(rgba(0x74bcff20))
+                .child(glyph(14., 21., "download", 16., 0x74bcff))
+                .child(label(40., 21., inner - 46., status, 13., MED, WHITE));
+            d = d.child(
+                click("side-update", tile, A::Go(P::Downloads), cx).hover(|s| s.bg(rgb(HOVER))),
+            );
+        }
+        if transfer.is_some() {
+            bottom -= 72.;
+        }
         if let Some(t) = transfer {
             let i = self.download_game(t);
             let name = i.map_or_else(|| t.title.clone(), |i| self.games[i].title.clone());

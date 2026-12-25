@@ -51,6 +51,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: DASH-Windows
-      - run: gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "Windows x64. Два варианта навигации, новости библиотеки, плавное открытие игр из списка, сравнение цен и прогресс загрузки на странице игры. После покупки или раздачи статус игры обновляется на открытой странице. В хранилище видны три самые большие игры. Настройки и библиотека сохраняются."
+      - name: Publish verified installer
+        run: |
+          notes="Windows x64. Два варианта навигации, новости библиотеки, плавное открытие игр из списка, сравнение цен и прогресс загрузки на странице игры. После покупки или раздачи статус игры обновляется на открытой странице. В хранилище видны три самые большие игры. В «Загрузках» и настройках появились статус обновления DASH, причина ожидания и кнопка перезапуска. Если уже установлена первая сборка 1.0.0, закройте DASH и запустите этот установщик вручную. Библиотека и настройки сохраняются."
+          if [[ "$GITHUB_REF_NAME" != "v1.0.0" ]]; then
+            gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --generate-notes
+          elif gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+            gh release upload "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "$notes"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

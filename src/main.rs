@@ -15,7 +15,6 @@ mod product;
 mod runtime;
 mod steam_data;
 mod studio;
-#[cfg(any(not(feature = "previews"), test))]
 mod update;
 use studio::*;
 mod fixtures;
@@ -78,6 +77,7 @@ enum Popup {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    AppUpdate,
     Ui(Cmd),
     Go(Page),
     Back,
@@ -426,6 +426,7 @@ impl Launcher {
         self.target = 0.;
     }
     fn act(&mut self, action: A, cx: &mut Cx) {
+        self.rt.updater.activity();
         self.select_all = false;
         if !self.demo {
             let item = match action {
@@ -489,6 +490,7 @@ impl Launcher {
                 self.go_back()
             }
             A::Go(p) => self.goto(p),
+            A::AppUpdate => self.rt.updater.request(),
             A::Ui(cmd) => self.command(cmd, cx),
             A::Back => {
                 if self.popup != D::None {
@@ -760,6 +762,7 @@ impl Launcher {
         cx.notify();
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Cx) {
+        self.rt.updater.activity();
         let key = &event.keystroke;
         let ctrl = key.modifiers.control;
         let typing = matches!(self.popup, D::Add | D::NewShelf) || self.editing;
@@ -1096,6 +1099,9 @@ impl Render for Launcher {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_rail))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_rail))
             .on_mouse_move(cx.listener(move |me, e: &MouseMoveEvent, _, cx| {
+                if e.pressed_button.is_some() {
+                    me.rt.updater.activity();
+                }
                 if me.move_rail(e, height, cx) {
                     return;
                 }
@@ -1112,6 +1118,7 @@ impl Render for Launcher {
                 }
             }))
             .on_scroll(cx.listener(|me, e: &ScrollEvent, _, cx| {
+                me.rt.updater.activity();
                 if me.popup == D::None {
                     me.studio.hover = None;
                     me.target =
@@ -1421,7 +1428,7 @@ fn main() -> Result<()> {
                             })
                             && !std::env::args().any(|a| a == "--measure")
                         {
-                            update::watch(cx);
+                            app.rt.updater = update::watch(cx);
                         }
                     }
                     #[cfg(feature = "previews")]
@@ -1733,6 +1740,7 @@ fn main() -> Result<()> {
                             app.target = 1100.;
                         }
                         Some("tracking") => {
+                            app.rt.updater.state = update::State::Downloading("v1.0.0".into(), 57);
                             use library::downloads::{Phase, Transfer};
                             for (name, phase, disk) in [
                                 ("cyberpunk", Phase::Downloading, 'D'),
