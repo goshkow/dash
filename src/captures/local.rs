@@ -326,17 +326,23 @@ pub(super) fn export_png(
     if !super::filename(name) || !name.to_ascii_lowercase().ends_with(".png") {
         return Err("Для копии выберите имя файла с расширением .png.");
     }
-    if parent.iter().any(|c| {
-        c.to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("userdata"))
-    }) || parent.ancestors().any(|p| {
-        p.as_os_str()
-            .eq_ignore_ascii_case(crate::library::data_path().join("Screenshots").as_os_str())
-    }) {
+    let blocked = |dir: &Path| {
+        dir.iter().any(|c| {
+            c.to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("userdata"))
+        }) || dir.ancestors().any(|p| {
+            p.as_os_str()
+                .eq_ignore_ascii_case(crate::library::data_path().join("Screenshots").as_os_str())
+        })
+    };
+    if blocked(parent) {
         return Err(DESTINATION);
     }
     let mut folder = Folder::pinned(parent, Path::new(""), false).map_err(|_| DESTINATION)?;
-    if path.try_exists().map_err(|_| DESTINATION)? {
+    if blocked(&folder.path) {
+        return Err(DESTINATION);
+    }
+    if folder.path.join(name).try_exists().map_err(|_| DESTINATION)? {
         return Err("Этот файл уже существует. Выберите другое имя.");
     }
     let (pending, _) = Pending::create(&folder)?;

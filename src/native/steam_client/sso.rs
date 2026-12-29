@@ -380,6 +380,7 @@ pub(super) fn upsert_loginusers(
     save_atomic(&path, &serialize_vdf(&doc))
 }
 
+#[cfg_attr(feature = "previews", allow(dead_code))]
 pub(super) fn upsert_config_account(
     root: &Path,
     steam_id: u64,

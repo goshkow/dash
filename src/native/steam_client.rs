@@ -46,6 +46,7 @@ pub(crate) fn register_library_folder(root: &Path, game_dir: &Path) {
 }
 
 #[derive(Clone)]
+#[cfg_attr(any(test, feature = "previews"), allow(dead_code))]
 pub(crate) struct SsoCredentials {
     pub(crate) account_name: String,
     pub(crate) refresh_token: zeroize::Zeroizing<String>,

@@ -175,7 +175,7 @@ fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn local_path(file: &File, expected: &Path) -> bool {
+fn final_local_path(file: &File) -> Option<String> {
     let mut path = vec![0u16; 32_768];
     let len = unsafe {
         GetFinalPathNameByHandleW(
@@ -186,14 +186,47 @@ fn local_path(file: &File, expected: &Path) -> bool {
         )
     } as usize;
     if len == 0 || len >= path.len() {
-        return false;
+        return None;
     }
-    let (Ok(actual), Some(expected)) = (String::from_utf16(&path[..len]), expected.to_str()) else {
+    String::from_utf16(&path[..len])
+        .ok()?
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+}
+
+fn local_path(file: &File, expected: &Path) -> bool {
+    let Some(expected) = expected.to_str() else {
         return false;
     };
-    actual
-        .strip_prefix(r"\\?\")
-        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+    final_local_path(file).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+fn verify_pinned_component(
+    actual: &str,
+    parent: &Path,
+    expected: &Path,
+    allow_short_name: bool,
+) -> Option<PathBuf> {
+    if expected
+        .to_str()
+        .is_some_and(|e| actual.eq_ignore_ascii_case(e))
+    {
+        return Some(expected.to_path_buf());
+    }
+    if !allow_short_name {
+        return None;
+    }
+    let actual_path = Path::new(actual);
+    let actual_parent = actual_path.parent()?.to_str()?;
+    let expected_parent = parent.to_str()?;
+    if !actual_parent.eq_ignore_ascii_case(expected_parent) {
+        return None;
+    }
+    let leaf = actual_path.file_name()?.to_str()?;
+    if leaf.is_empty() || leaf.contains(':') || leaf.ends_with(['.', ' ']) {
+        return None;
+    }
+    Some(actual_path.to_path_buf())
 }
 
 struct Folder {
@@ -248,6 +281,7 @@ impl Folder {
             if name.contains(':') || name.ends_with(['.', ' ']) || guards.len() >= 64 {
                 return Err(deny());
             }
+            let parent = path.clone();
             path.push(name);
             let open = || {
                 OpenOptions::new()
@@ -273,10 +307,12 @@ impl Folder {
             };
             if info(&dir)?.dwFileAttributes & (BAD_ATTRIBUTES | FILE_ATTRIBUTE_DIRECTORY)
                 != FILE_ATTRIBUTE_DIRECTORY
-                || (create && !local_path(&dir, &path))
             {
                 return Err(deny());
             }
+            let actual = final_local_path(&dir).ok_or_else(deny)?;
+            path = verify_pinned_component(&actual, &parent, &path, depth < root_depth)
+                .ok_or_else(deny)?;
             guards.push(dir);
         }
         if !guards.last().is_some_and(|file| local_path(file, &path)) {
@@ -949,5 +985,72 @@ mod tests {
         assert!(!gallery.finish(&token, Ok(mixed)));
         let token = gallery.begin(0, None);
         assert!(gallery.finish(&token, Ok(fixture_batch(new, 0))));
+    }
+
+    #[test]
+    fn verify_pinned_component_handles_short_names_and_rejects_redirections() {
+        assert_eq!(
+            verify_pinned_component(
+                r"C:\Users\runneradmin",
+                Path::new(r"C:\Users"),
+                Path::new(r"C:\Users\runneradmin"),
+                false,
+            ),
+            Some(PathBuf::from(r"C:\Users\runneradmin"))
+        );
+        assert_eq!(
+            verify_pinned_component(
+                r"C:\Users\runneradmin",
+                Path::new(r"C:\Users"),
+                Path::new(r"C:\Users\RUNNER~1"),
+                true,
+            ),
+            Some(PathBuf::from(r"C:\Users\runneradmin"))
+        );
+        assert_eq!(
+            verify_pinned_component(
+                r"C:\Program Files",
+                Path::new(r"C:\"),
+                Path::new(r"C:\PROGRA~1"),
+                true,
+            ),
+            Some(PathBuf::from(r"C:\Program Files"))
+        );
+        assert_eq!(
+            verify_pinned_component(
+                r"C:\Users\runneradmin",
+                Path::new(r"C:\Users"),
+                Path::new(r"C:\Users\RUNNER~1"),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            verify_pinned_component(
+                r"C:\real\foo",
+                Path::new(r"X:\"),
+                Path::new(r"X:\foo"),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            verify_pinned_component(
+                r"C:\sub\foo",
+                Path::new(r"C:\"),
+                Path::new(r"C:\foo"),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            verify_pinned_component(
+                r"UNC\server\share\dir",
+                Path::new(r"C:\"),
+                Path::new(r"C:\dir"),
+                true,
+            ),
+            None
+        );
     }
 }
