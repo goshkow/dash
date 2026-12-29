@@ -1,0 +1,538 @@
+// Modified by Aurelia; see README.
+use depot::AppDepots;
+use futures::TryStreamExt;
+use inner::InnerClient;
+use manifest::DepotManifest;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use steam_vent::{Connection, ConnectionTrait};
+use steam_vent_proto::{
+    steammessages_clientserver_2::{
+        CMsgClientGetDepotDecryptionKey, CMsgClientGetDepotDecryptionKeyResponse,
+    },
+    steammessages_contentsystem_steamclient::CContentServerDirectory_GetManifestRequestCode_Request,
+};
+
+use crate::{error::Error, web_api, web_api::content_service::CDNServer};
+
+pub mod depot;
+pub mod depot_chunk;
+pub mod inner;
+pub mod manifest;
+pub(crate) mod paths;
+pub mod throttle;
+
+pub const MANIFEST_VERSION: usize = 5;
+
+/// Default chunk requests in flight.
+pub const DEFAULT_CONCURRENCY: usize = 64;
+
+/// `AURELIA_CDN_CONCURRENCY`, clamped 1..=64.
+pub fn download_concurrency() -> usize {
+    std::env::var("AURELIA_CDN_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(DEFAULT_CONCURRENCY)
+}
+
+/// Read-only source of previously installed files. The caller validates
+/// manifest paths and opens the file under its own filesystem policy.
+pub type Source<'a> = dyn Fn(&str) -> std::io::Result<Option<std::fs::File>> + Send + Sync + 'a;
+
+#[derive(Debug)]
+pub struct CDNClient {
+    inner: Arc<InnerClient>,
+    trusted_files: Arc<HashSet<String>>,
+    only_files: Option<Arc<HashSet<String>>>,
+}
+
+impl CDNClient {
+    pub fn with_servers(connection: Arc<Connection>, servers: Vec<CDNServer>) -> Self {
+        let mut inner = InnerClient::new(connection);
+        inner.set_servers(servers);
+        Self {
+            inner: Arc::new(inner),
+            trusted_files: Arc::default(),
+            only_files: None,
+        }
+    }
+
+    /// Share `limiter` across this client.
+    pub fn with_rate_limiter(self, limiter: Arc<throttle::RateLimiter>) -> Self {
+        if !self.inner.set_limiter(limiter) {
+            tracing::warn!("cdn rate limiter already set");
+        }
+        self
+    }
+
+    /// Take these files (manifest paths) as already in place when their
+    /// size matches, without reading them back.
+    pub fn with_trusted_files(mut self, paths: Arc<HashSet<String>>) -> Self {
+        self.trusted_files = paths;
+        self
+    }
+
+    /// Write only these regular files (manifest paths). Other files are left
+    /// as they are and reported as reused.
+    pub fn with_only_files(mut self, paths: Arc<HashSet<String>>) -> Self {
+        self.only_files = Some(paths);
+        self
+    }
+
+    pub fn with_server(connection: Arc<Connection>, server: CDNServer) -> Self {
+        Self::with_servers(connection, vec![server])
+    }
+
+    pub async fn discover(connection: Arc<Connection>) -> Result<Self, Error> {
+        let mut inner = InnerClient::new(connection);
+        let mut servers =
+            web_api::content_service::get_servers_for_steam_pipe(inner.cell_id()).await?;
+        servers.sort_by(|a, b| a.weighted_load.total_cmp(&b.weighted_load));
+        inner.set_servers(servers);
+        Ok(Self {
+            inner: Arc::new(inner),
+            trusted_files: Arc::default(),
+            only_files: None,
+        })
+    }
+
+    // tbd: should be renamed
+    pub async fn get_depots(&self, app_ids: Vec<u32>) -> Result<Vec<AppDepots>, Error> {
+        let product_info = self.inner.get_product_info(app_ids).await?;
+        let mut apps_depots: Vec<AppDepots> = Vec::new();
+
+        for app in product_info.apps {
+            let mut app_depots = AppDepots::new(app.appid());
+            app_depots.vdf_parse(app.buffer())?;
+            apps_depots.push(app_depots);
+        }
+
+        Ok(apps_depots)
+    }
+
+    pub async fn get_depot_decryption_key(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+    ) -> Result<Option<[u8; 32]>, Error> {
+        let response: CMsgClientGetDepotDecryptionKeyResponse = self
+            .inner
+            .connection
+            .job(CMsgClientGetDepotDecryptionKey {
+                depot_id: Some(depot_id),
+                app_id: Some(app_id),
+                ..Default::default()
+            })
+            .await?;
+        checked_depot_key(depot_id, response)
+    }
+
+    pub async fn get_manifest_request_code(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: u64,
+    ) -> Result<u64, Error> {
+        self.inner
+            .connection
+            .service_method(CContentServerDirectory_GetManifestRequestCode_Request {
+                app_id: Some(app_id),
+                depot_id: Some(depot_id),
+                manifest_id: Some(manifest_id),
+                ..Default::default()
+            })
+            .await?
+            .manifest_request_code
+            .ok_or(Error::Unexpected(
+                "failed to get manifest request code".to_string(),
+            ))
+    }
+
+    pub async fn download_depot(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: u64,
+        depot_key: &[u8],
+        target_dir: impl AsRef<std::path::Path>,
+        manifest_request_code: Option<u64>,
+        verify_mode: bool,
+        abort_signal: Option<Arc<AtomicBool>>,
+        on_progress: Option<manifest::file::ProgressFn>,
+        on_manifest: Option<Arc<dyn Fn(u64) + Send + Sync + 'static>>,
+    ) -> Result<(), Error> {
+        let request_code = if manifest_request_code.is_some() {
+            manifest_request_code
+        } else {
+            self.get_manifest_request_code(app_id, depot_id, manifest_id)
+                .await
+                .ok()
+        };
+
+        let key_arr = depot_key_array(depot_key)?;
+
+        let manifest = self
+            .get_manifest(app_id, depot_id, manifest_id, request_code, Some(key_arr))
+            .await?;
+
+        if let Some(ref cb) = on_manifest {
+            cb(manifest.original_size());
+        }
+
+        self.download_owned_manifest(
+            manifest,
+            key_arr,
+            target_dir,
+            verify_mode,
+            abort_signal,
+            on_progress,
+            None,
+        )
+        .await
+    }
+
+    /// [`download_depot`](Self::download_depot) from a manifest already in
+    /// hand. Its chunks come through this client, whichever client fetched it.
+    pub async fn download_from_manifest(
+        &self,
+        manifest: &DepotManifest,
+        depot_key: [u8; 32],
+        target_dir: impl AsRef<std::path::Path>,
+        verify_mode: bool,
+        abort_signal: Option<Arc<AtomicBool>>,
+        on_progress: Option<manifest::file::ProgressFn>,
+    ) -> Result<(), Error> {
+        self.download_owned_manifest(
+            manifest.clone(),
+            depot_key,
+            target_dir,
+            verify_mode,
+            abort_signal,
+            on_progress,
+            None,
+        )
+        .await
+    }
+
+    /// Reuse matching local data without ever writing into the installation.
+    /// Only files selected by with_only_files count towards progress here.
+    /// The caller already verified and credited all the other files.
+    pub async fn download_reusing(
+        &self,
+        manifest: DepotManifest,
+        depot_key: [u8; 32],
+        target_dir: impl AsRef<std::path::Path>,
+        abort_signal: Option<Arc<AtomicBool>>,
+        on_progress: Option<manifest::file::ProgressFn>,
+        source: &Source<'_>,
+    ) -> Result<(), Error> {
+        self.download_owned_manifest(
+            manifest,
+            depot_key,
+            target_dir,
+            true,
+            abort_signal,
+            on_progress,
+            Some(source),
+        )
+        .await
+    }
+
+    /// Download, consuming the manifest.
+    async fn download_owned_manifest(
+        &self,
+        manifest: DepotManifest,
+        key_arr: [u8; 32],
+        target_dir: impl AsRef<std::path::Path>,
+        verify_mode: bool,
+        abort_signal: Option<Arc<AtomicBool>>,
+        on_progress: Option<manifest::file::ProgressFn>,
+        source: Option<&Source<'_>>,
+    ) -> Result<(), Error> {
+        let mut manifest = manifest.with_client(&self.inner);
+        manifest.decrypt_filenames(key_arr)?;
+        let target_dir = paths::prepare_root(target_dir.as_ref())?;
+        let aborted = || {
+            abort_signal
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Relaxed))
+        };
+
+        // Folders and links first, in order.
+        let mut regular = Vec::new();
+        #[cfg(unix)]
+        let mut links: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for file in manifest.files() {
+            if aborted() {
+                return Ok(());
+            }
+            let relative = paths::relative_entry(&file.full_path())?;
+            let full_path = target_dir.join(&relative);
+
+            if file.flags() & manifest::file::FLAG_DIRECTORY != 0 {
+                paths::ensure_inside(&target_dir, &full_path)?;
+                std::fs::create_dir_all(&full_path).map_err(Error::Io)?;
+                continue;
+            }
+            if let Some(parent) = full_path.parent() {
+                paths::ensure_inside(&target_dir, parent)?;
+                std::fs::create_dir_all(parent).map_err(Error::Io)?;
+            }
+
+            let linktarget = file.linktarget();
+            let is_symlink = file.flags() & manifest::file::FLAG_SYMLINK != 0;
+            if !linktarget.is_empty() || is_symlink {
+                #[cfg(unix)]
+                {
+                    // Symlink entries without a linktarget field carry the
+                    // target path as their chunk content instead.
+                    let raw_target = if !linktarget.is_empty() {
+                        linktarget
+                    } else {
+                        if file.size() > paths::MAX_LINK_TARGET {
+                            return Err(Error::Unexpected(format!(
+                                "symlink entry {} target too long",
+                                file.full_path()
+                            )));
+                        }
+                        let bytes = file.download_to_memory(key_arr).await?;
+                        String::from_utf8(bytes).map_err(|e| Error::Unexpected(e.to_string()))?
+                    };
+                    let target = raw_target
+                        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                        .replace('\\', "/");
+                    if target.is_empty() {
+                        return Err(Error::Unexpected(format!(
+                            "symlink entry {} has no target",
+                            file.full_path()
+                        )));
+                    }
+                    if !paths::link_stays_inside(&relative, &target)
+                        || !paths::link_resolves_inside(&target_dir, &full_path, &target)
+                    {
+                        tracing::warn!(
+                            "Skipping symlink {} -> {target}: leaves install dir",
+                            file.full_path()
+                        );
+                        continue;
+                    }
+                    let points_there = std::fs::read_link(&full_path)
+                        .is_ok_and(|existing| existing == std::path::Path::new(&target));
+                    if !points_there {
+                        let _ = std::fs::remove_file(&full_path);
+                        std::os::unix::fs::symlink(&target, &full_path).map_err(Error::Io)?;
+                    }
+                    links.push((full_path, target));
+                }
+                continue;
+            }
+            regular.push((file, full_path));
+        }
+        // Later links can redirect earlier ones.
+        #[cfg(unix)]
+        for removed in paths::prune_escaping_links(&target_dir, &links) {
+            tracing::warn!("Removed symlink {}: leaves install dir", removed.display());
+        }
+
+        // Files in parallel, one chunk budget.
+        let concurrency = match self.inner.limiter() {
+            Some(limiter) => limiter.streams(download_concurrency()),
+            None => download_concurrency(),
+        };
+        let limit = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let trusted = self.trusted_files.clone();
+        let only = self.only_files.clone();
+        futures::stream::iter(regular.into_iter().map(Ok::<_, Error>))
+            .try_for_each_concurrent(concurrency, |(file, full_path)| {
+                let limit = limit.clone();
+                let abort_signal = abort_signal.clone();
+                let on_progress = on_progress.clone();
+                let root = target_dir.clone();
+                let trusted = trusted.clone();
+                let only = only.clone();
+                async move {
+                    if abort_signal
+                        .as_ref()
+                        .is_some_and(|s| s.load(Ordering::Relaxed))
+                    {
+                        return Ok(());
+                    }
+                    if only
+                        .as_ref()
+                        .is_some_and(|only| !only.contains(&file.full_path()))
+                    {
+                        if source.is_none() {
+                            if let Some(cb) = &on_progress {
+                                cb(file.size(), true);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    paths::unlink_symlink(&full_path)?;
+                    // Links may have moved parents.
+                    if let Some(parent) = full_path.parent() {
+                        paths::ensure_inside(&root, parent)?;
+                    }
+                    let in_place = trusted.contains(&file.full_path())
+                        && std::fs::metadata(&full_path).is_ok_and(|m| m.len() == file.size());
+                    if in_place {
+                        #[cfg(unix)]
+                        file.apply_unix_mode(&full_path).await?;
+                        if let Some(cb) = &on_progress {
+                            cb(file.size(), true);
+                        }
+                        Ok(())
+                    } else if file.size() > 0 {
+                        let prior = match source {
+                            Some(open) => open(&file.full_path()).map_err(Error::Io)?,
+                            None => None,
+                        };
+                        file.download_seeded(
+                            key_arr,
+                            &full_path,
+                            verify_mode,
+                            abort_signal,
+                            Some(limit),
+                            on_progress,
+                            prior,
+                        )
+                        .await
+                    } else {
+                        if !full_path.is_file() {
+                            std::fs::File::create(&full_path).map_err(Error::Io)?;
+                        }
+                        #[cfg(unix)]
+                        file.apply_unix_mode(&full_path).await?;
+                        Ok(())
+                    }
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_manifest(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: u64,
+        request_code: Option<u64>,
+        depot_key: Option<[u8; 32]>,
+    ) -> Result<DepotManifest, Error> {
+        let bytes = self
+            .inner
+            .get_manifest_bytes(depot_id, manifest_id, request_code, MANIFEST_VERSION)
+            .await?;
+
+        let mut manifest = DepotManifest::deserialize(
+            self.inner.clone(),
+            app_id,
+            depot_id,
+            manifest_id,
+            &bytes[..],
+        )?;
+        if manifest.filenames_encrypted() {
+            if let Some(key) = depot_key {
+                manifest.decrypt_filenames(key)?;
+            }
+        }
+
+        Ok(manifest)
+    }
+}
+
+fn checked_depot_key(
+    depot_id: u32,
+    response: CMsgClientGetDepotDecryptionKeyResponse,
+) -> Result<Option<[u8; 32]>, Error> {
+    if depot_id == 0 || response.depot_id != Some(depot_id) {
+        return Err(Error::Unexpected(
+            "depot key response has wrong depot".into(),
+        ));
+    }
+    // The protobuf default for an omitted EResult is Fail. Require explicit OK.
+    match response.eresult {
+        Some(1) => {}
+        Some(_) => return Ok(None),
+        None => return Err(Error::Unexpected("missing depot key result".into())),
+    }
+    let Some(bytes) = response.depot_encryption_key else {
+        return Ok(None);
+    };
+    <[u8; 32]>::try_from(&bytes[..])
+        .map(Some)
+        .map_err(|_| Error::Unexpected("depot key has unexpected size".into()))
+}
+
+/// First 32 bytes, or an error.
+fn depot_key_array(depot_key: &[u8]) -> Result<[u8; 32], Error> {
+    depot_key
+        .get(..32)
+        .and_then(|key| key.try_into().ok())
+        .ok_or_else(|| {
+            Error::Unexpected(format!("depot key is {} bytes, needs 32", depot_key.len()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depot_key_requires_explicit_success_for_the_requested_depot() {
+        let mut reply = CMsgClientGetDepotDecryptionKeyResponse {
+            eresult: Some(1),
+            depot_id: Some(42),
+            depot_encryption_key: Some(vec![7; 32]),
+            ..Default::default()
+        };
+        assert_eq!(checked_depot_key(42, reply.clone()).unwrap(), Some([7; 32]));
+        assert!(checked_depot_key(43, reply.clone()).is_err());
+        reply.depot_id = None;
+        assert!(checked_depot_key(42, reply.clone()).is_err());
+        reply.depot_id = Some(0);
+        assert!(checked_depot_key(0, reply.clone()).is_err());
+        reply.depot_id = Some(42);
+        reply.eresult = None;
+        assert!(checked_depot_key(42, reply.clone()).is_err());
+        reply.eresult = Some(15);
+        assert!(checked_depot_key(42, reply).unwrap().is_none());
+    }
+
+    #[test]
+    fn depot_key_response_never_truncates_key_bytes() {
+        let mut reply = CMsgClientGetDepotDecryptionKeyResponse {
+            eresult: Some(1),
+            depot_id: Some(42),
+            ..Default::default()
+        };
+        assert!(checked_depot_key(42, reply.clone()).unwrap().is_none());
+        for len in [0, 31, 33] {
+            reply.depot_encryption_key = Some(vec![7; len]);
+            assert!(checked_depot_key(42, reply.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn depot_key_array_takes_32_bytes() {
+        let long: Vec<u8> = (0..40).collect();
+        let key = depot_key_array(&long).unwrap();
+        assert_eq!(key[..], long[..32]);
+        assert!(depot_key_array(&[0u8; 31]).is_err());
+        assert!(depot_key_array(&[]).is_err());
+    }
+
+    #[test]
+    fn concurrency_env_is_clamped() {
+        // One test owns the variable.
+        unsafe { std::env::remove_var("AURELIA_CDN_CONCURRENCY") };
+        assert_eq!(download_concurrency(), DEFAULT_CONCURRENCY);
+        for (value, expected) in [("8", 8), ("0", 1), ("500", 64), ("x", DEFAULT_CONCURRENCY)] {
+            unsafe { std::env::set_var("AURELIA_CDN_CONCURRENCY", value) };
+            assert_eq!(download_concurrency(), expected, "{value}");
+        }
+        unsafe { std::env::remove_var("AURELIA_CDN_CONCURRENCY") };
+    }
+}

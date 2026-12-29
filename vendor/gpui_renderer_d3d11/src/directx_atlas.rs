@@ -1,5 +1,6 @@
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -36,6 +37,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 pub(crate) struct DirectXAtlas {
     state: Mutex<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
+    paint_started: AtomicBool,
 }
 
 struct DirectXAtlasTextures {
@@ -71,7 +73,12 @@ impl DirectXAtlas {
         DirectXAtlas {
             state: Mutex::new(state),
             glyphs_invalidated,
+            paint_started: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn take_paint_started(&self) -> bool {
+        self.paint_started.swap(false, Ordering::Relaxed)
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -126,6 +133,11 @@ impl PlatformAtlas for DirectXAtlas {
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
+        // GPUI =0.3.0 calls this on this window's own atlas immediately before
+        // draw_roots on both paths of Window::draw, never on a present-only
+        // tick. Recheck that contract when upgrading GPUI. Keep the glyph
+        // invalidation flag independent of the paint boundary.
+        self.paint_started.store(true, Ordering::Relaxed);
         self.glyphs_invalidated.take()
     }
 }

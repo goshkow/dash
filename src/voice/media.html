@@ -1,0 +1,342 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
+<title>DASH Audio</title>
+<script>
+(() => {
+    'use strict';
+    const host = window.chrome?.webview;
+    if (!host || window !== top || location.href !== 'https://voice.dash.invalid/index.html') return;
+
+    const post = (type, fields) => host.postMessage(JSON.stringify({type, ...fields}));
+    let call;
+
+    function finish(reason) {
+        const c = call;
+        call = undefined;
+        if (c) {
+            clearTimeout(c.lease);
+            watchSpeaker(c);
+            if (c.mic) {
+                c.mic.enabled = false;
+                c.mic.stop();
+            }
+            c.audio.pause();
+            c.audio.srcObject = null;
+            c.pc?.close();
+            c.context?.close().catch(() => {});
+        }
+        if (reason) post('error', {reason});
+    }
+
+    function renew(c) {
+        clearTimeout(c.lease);
+        c.lease = setTimeout(() => {
+            if (call === c) finish('connection');
+        }, 12000);
+    }
+
+    const lost = state => ['disconnected', 'failed', 'closed'].includes(state);
+    const iceReady = state => state === 'connected' || state === 'completed';
+
+    function speaking(c, active) {
+        if (!!c.speaking === active) return;
+        c.speaking = active;
+        try { post('speaking', {active}); } catch {}
+    }
+
+    // Sample only the selected incoming SSRC. The browser can retain older
+    // sources for seconds, including speech from before a deafen or rejoin.
+    function watchSpeaker(c, receiver) {
+        const ssrc = c.ssrc;
+        if (c.meter) {
+            if (c.meter.receiver === receiver && c.meter.ssrc === ssrc) return;
+            clearInterval(c.meter.id);
+            c.meter = undefined;
+            speaking(c, false);
+        }
+        if (!receiver) return;
+        try {
+            if (typeof receiver.getSynchronizationSources !== 'function') return;
+            const since = performance.now();
+            let until = 0;
+            const id = setInterval(() => {
+                if (call !== c || c.meter?.id !== id) return;
+                try {
+                    if (c.audio.paused || c.audio.muted || receiver.track.muted ||
+                        receiver.track.readyState === 'ended' || !iceReady(c.pc.iceConnectionState)) {
+                        until = 0;
+                        return speaking(c, false);
+                    }
+                    const sample = receiver.getSynchronizationSources().find(r => r.source === ssrc);
+                    const now = performance.now();
+                    const at = sample?.timestamp;
+                    const level = sample?.audioLevel;
+                    if (Number.isFinite(at) && at >= since && at <= now && now - at <= 250 &&
+                        Number.isFinite(level) && level >= 0.025 && level <= 1) until = at + 400;
+                    speaking(c, now < until);
+                } catch {
+                    watchSpeaker(c);
+                }
+            }, 125);
+            c.meter = {id, receiver, ssrc};
+        } catch {
+            // Optional WebRTC metrics never gate playback or microphone access.
+        }
+    }
+
+    function syncAudio(c) {
+        if (call !== c) return;
+        const live = !!(c.live && c.connected && c.applied);
+        // A host command can arrive before the queued connection state event.
+        if (live && (lost(c.pc.connectionState) || lost(c.pc.iceConnectionState) ||
+            (!c.deafened && !iceReady(c.pc.iceConnectionState)))) return finish('connection');
+        if (c.mic.readyState === 'ended') return finish('mic');
+        c.mic.enabled = live && !c.deafened && !c.muted;
+        // Keep the receiver for renegotiation. No current or replacement
+        // track can play until the local host explicitly restores listening.
+        c.audio.muted = c.deafened;
+        const track = live && !c.deafened && c.receiver?.track;
+        if (track && c.audio.srcObject?.getAudioTracks()[0] !== track) {
+            const stream = new MediaStream([track]);
+            c.audio.srcObject = stream;
+            c.audio.play().catch(() => {
+                if (call === c && c.audio.srcObject === stream) finish('media');
+            });
+        } else if (!track && c.audio.srcObject) {
+            c.audio.pause();
+            c.audio.srcObject = null;
+        }
+        watchSpeaker(c, track ? c.receiver : undefined);
+    }
+
+    function checkIce(c) {
+        if (c !== call) return;
+        const state = c.pc.iceConnectionState;
+        if (lost(state) || lost(c.pc.connectionState)) return finish('connection');
+        if (c.applied && !c.connected && iceReady(state)) {
+            c.connected = true;
+            post('connected');
+            syncAudio(c);
+        }
+    }
+
+    async function start(c) {
+        const real = !!c.peer;
+        let stream;
+        if (real) {
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true},
+                    video: false
+                });
+            } catch (error) {
+                if (call !== c) return;
+                // Only pass fixed error codes across the bridge, never device names.
+                switch (error?.name) {
+                    case 'NotAllowedError':
+                    case 'SecurityError': return finish('mic_denied');
+                    case 'NotFoundError': return finish('mic_missing');
+                    case 'NotReadableError': return finish('mic_busy');
+                    default: return finish('mic');
+                }
+            }
+        } else {
+            // Offline offer check. Nothing connects to a device, the speakers or an ICE server.
+            c.context = new AudioContext();
+            stream = c.context.createMediaStreamDestination().stream;
+        }
+        const mic = stream.getAudioTracks()[0];
+        if (call !== c || !mic || mic.readyState === 'ended') {
+            stream.getTracks().forEach(track => track.stop());
+            if (call === c) finish('mic_missing');
+            return;
+        }
+        c.mic = mic;
+        c.mic.enabled = false;
+        c.mic.onended = () => { if (call === c) finish('mic'); };
+        const pc = c.pc = new RTCPeerConnection({iceServers: [], iceTransportPolicy: real ? 'all' : 'relay'});
+        pc.oniceconnectionstatechange = pc.onconnectionstatechange = () => checkIce(c);
+        pc.addTrack(c.mic, stream);
+
+        // Steam uses the initial SDP, before the browser appends local network addresses.
+        const offer = await pc.createOffer();
+        if (call !== c) return;
+        const opus = /^a=rtpmap:(\d+) opus\//im.exec(offer.sdp)?.[1];
+        c.localMid = /^a=mid:([^\s]+)$/m.exec(offer.sdp)?.[1];
+        const localAddress = offer.sdp.split('\r\n').some(line => /^(?:[oc]=|a=rtcp:\d+ )/i.test(line) &&
+            !/[= ]IN IP[46] (?:0\.0\.0\.0|127\.0\.0\.1|::1?)$/.test(line));
+        if (!opus || !c.localMid || localAddress || /^a=candidate:|\.local\b/im.test(offer.sdp)) return finish('media');
+        const prefix = 'a=fmtp:' + opus + ' ';
+        const sdp = offer.sdp.split('\r\n').map(line => line.startsWith(prefix)
+            ? prefix + 'minptime=10;useinbandfec=1;usedtx=1' : line).join('\r\n');
+        await pc.setLocalDescription({type: 'offer', sdp});
+        if (call !== c) return;
+        c.offered = true;
+        post('offer', {sdp, browser_version: /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? ''});
+    }
+
+    function publicIPv4(address) {
+        const parts = address?.split('.').map(Number);
+        if (parts?.length !== 4 || parts.join('.') !== address ||
+            !parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
+        const [a, b, d] = parts;
+        return a > 0 && a < 224 && a !== 10 && a !== 127 &&
+            !(a === 100 && b >= 64 && b < 128) && !(a === 169 && b === 254) &&
+            !(a === 172 && b >= 16 && b < 32) &&
+            !(a === 192 && (b === 168 || (b === 0 && (d === 0 || d === 2)) || (b === 88 && d === 99))) &&
+            !(a === 198 && (b === 18 || b === 19 || (b === 51 && d === 100))) &&
+            !(a === 203 && b === 0 && d === 113);
+    }
+
+    // Rust supplies only authenticated Steam CM descriptions. Pin subsequent ICE candidates
+    // to the address/port pairs in the answer, even when the participant changes their SSRC.
+    function steamAudio(c, {sdp, peer_ssrcs = []}, answer) {
+        if (typeof sdp !== 'string' || sdp.length > 96 * 1024 || /[^\x20-\x7e\r\n]/.test(sdp) ||
+            !Array.isArray(peer_ssrcs) || !peer_ssrcs.every(Number.isSafeInteger)) throw Error();
+        const lines = sdp.trimEnd().split(/\r?\n/);
+        if (lines[0] !== 'v=0' || lines.some(line => !/^[a-z]=[^\r]*$/.test(line)) ||
+            lines.filter(line => line.startsWith('m=')).length !== 1) throw Error();
+        const index = lines.findIndex(line => line.startsWith('m=audio '));
+        if (index < 0) throw Error();
+        // Steam's Plan B relay can call the single m-section "audio". Chromium
+        // requires both the answer and every later offer to keep our exact MID.
+        const main = c.localMid;
+        let bundle = -1, hasMid = false;
+        for (const [i, line] of lines.entries()) {
+            if (line.startsWith('a=mid:')) {
+                if (i < index || hasMid || ![main, 'audio'].includes(line.slice(6).trim())) throw Error();
+                hasMid = true;
+                lines[i] = 'a=mid:' + main;
+            } else if (/^a=group:BUNDLE\b/.test(line)) {
+                if (i >= index || bundle >= 0 || ![main, 'audio'].includes(line.slice(14).trim())) throw Error();
+                bundle = i;
+                lines[i] = 'a=group:BUNDLE ' + main;
+            }
+        }
+        if (!hasMid) throw Error();
+        const session = lines.slice(0, index);
+        const media = [];
+        const streams = new Map();
+        for (const line of lines.slice(index)) {
+            if (/^a=\s*candidate/i.test(line)) {
+                const ice = new RTCIceCandidate({candidate: line.slice(2), sdpMLineIndex: 0});
+                if (!publicIPv4(ice.address) || !Number.isInteger(ice.port) || ice.port < 1 || ice.port > 65535 ||
+                    (ice.relatedAddress && !publicIPv4(ice.relatedAddress))) throw Error();
+                const endpoint = ice.address + ':' + ice.port;
+                if (answer) c.servers.add(endpoint);
+                else if (!c.servers.has(endpoint)) throw Error();
+            }
+            if (line.startsWith('a=ssrc:')) {
+                const match = /^a=ssrc:(\d+) (cname|msid):(\S+)/.exec(line);
+                if (match) {
+                    const [, id, key, value] = match;
+                    if (!streams.has(id)) streams.set(id, {});
+                    streams.get(id)[key] = value;
+                }
+            } else if (!/^a=(ssrc-group:|msid:)/.test(line) && !line.includes('rtp-hdrext:sdes:mid')) {
+                media.push(line);
+            }
+        }
+        if (!c.servers.size || session.some(line => /^a=\s*candidate/i.test(line))) throw Error();
+
+        // Steam Plan B echoes the local SSRC. Keep only the selected friend's source.
+        // A 1:1 call needs at most one extra Unified Plan receive slot, reused on rejoin.
+        const source = [];
+        let ssrc;
+        for (const [id, stream] of streams) {
+            const peer = /^Peer-\d+-(\d+)-/.exec(stream.msid)?.[1];
+            if (stream.msid?.startsWith('Self-') ||
+                !(peer ? peer === c.peer : peer_ssrcs.includes(Number(id)))) continue;
+            const name = stream.msid || 'friend-' + id;
+            ssrc = Number(id);
+            source.push('a=msid:' + name + ' voice-' + id,
+                        'a=ssrc:' + id + ' cname:' + (stream.cname || name),
+                        'a=ssrc:' + id + ' msid:' + name + ' voice-' + id);
+            break;
+        }
+        if (source.length && !c.mid) c.mid = answer ? main : main + '-1';
+        const extra = [];
+        if (c.mid && c.mid !== main) {
+            if (bundle < 0) throw Error();
+            session[bundle] = 'a=group:BUNDLE ' + main + ' ' + c.mid;
+            extra.push(...media.filter(line => !/^a=(mid:|sendrecv|recvonly|sendonly|inactive)/.test(line)),
+                       'a=mid:' + c.mid, source.length ? 'a=sendonly' : 'a=inactive', ...source);
+        }
+        const primary = c.mid === main && source.length ? source : ['a=msid:-'];
+        return {sdp: [...session, ...media, ...primary, ...extra, ''].join('\r\n'), ssrc};
+    }
+
+    async function apply(c, message) {
+        const pc = c.pc;
+        c.busy = true;
+        while (message) {
+            const answer = message.type === 'answer';
+            const {sdp, ssrc} = steamAudio(c, message, answer);
+            await pc.setRemoteDescription({type: answer ? 'answer' : 'offer', sdp});
+            if (call !== c) return;
+            if (answer) {
+                c.applied = true;
+                post('applied');
+                checkIce(c);
+            } else {
+                // Steam expects only a version acknowledgement after local negotiation.
+                await pc.setLocalDescription(await pc.createAnswer());
+                if (call !== c) return;
+                post('ack', {version: message.version});
+            }
+            c.ssrc = ssrc;
+            c.receiver = ssrc === undefined ? undefined : pc.getTransceivers().find(t => t.mid === c.mid)?.receiver;
+            syncAudio(c);
+            message = c.pending;
+            c.pending = undefined;
+        }
+        c.busy = false;
+    }
+
+    host.addEventListener('message', event => {
+        try {
+            const msg = JSON.parse(event.data);
+            const c = call;
+            if (msg.type === 'lease') {
+                if (c) renew(c);
+                return post('alive');
+            }
+            if (msg.type === 'stop') {
+                finish();
+                return post('stopped');
+            }
+            if (msg.type === 'start' && !c && typeof msg.microphone === 'boolean') {
+                if (msg.microphone && (typeof msg.peer !== 'string' ||
+                    !/^[1-9]\d{0,9}$/.test(msg.peer) || Number(msg.peer) > 4294967295)) throw Error();
+                const next = call = {peer: msg.microphone ? msg.peer : null, audio: new Audio(),
+                                     muted: true, deafened: false, servers: new Set()};
+                renew(next);
+                return void start(next).catch(() => { if (call === next) finish('media'); });
+            }
+            if (!c?.offered || !c.peer) throw Error();
+            if (msg.type === 'live' && c.applied && c.connected &&
+                typeof msg.muted === 'boolean' && typeof msg.deafened === 'boolean' &&
+                (!msg.deafened || msg.muted)) {
+                c.live = true;
+                c.muted = msg.muted;
+                c.deafened = msg.deafened;
+                syncAudio(c);
+                if (call === c) post('live', {muted: !c.mic.enabled, deafened: c.audio.muted});
+                return;
+            }
+            if (msg.type === 'description' && c.applied && Number.isSafeInteger(msg.version) && msg.version >= 0) {
+                if (c.busy) {
+                    c.pending = msg;
+                    return;
+                }
+            } else if (msg.type !== 'answer' || c.busy || c.applied) throw Error();
+            apply(c, msg).catch(() => { if (call === c) finish('protocol'); });
+        } catch {
+            finish('protocol');
+        }
+    });
+    addEventListener('pagehide', () => finish());
+    post('ready');
+})();
+</script>

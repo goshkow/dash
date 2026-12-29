@@ -5,3 +5,4 @@
 *.log
 *.pdb
 .env
+/screens-v2/

@@ -100,7 +100,8 @@
         </Button>
       </Grid>
       <Grid Grid.Row="1" Margin="22,0">
-        <Grid Name="Choices" Height="98" Margin="0,0,0,14">
+        <Grid Name="Choices" VerticalAlignment="Center" Margin="0,0,0,8">
+          <Grid.RowDefinitions><RowDefinition Height="98"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="16"/><ColumnDefinition/></Grid.ColumnDefinitions>
           <RadioButton Name="Install" IsChecked="True">
             <StackPanel>
@@ -114,8 +115,41 @@
               <TextBlock Text="Сохранить игры и настройки" Foreground="#ACADB3" Margin="0,7,0,0"/>
             </StackPanel>
           </RadioButton>
+          <StackPanel Name="SteamOption" Grid.Row="1" Grid.ColumnSpan="3" Margin="1,22,0,0">
+            <CheckBox Name="PrepareSteam" IsChecked="False" Content="Заранее скачать файлы модуля Steam" Foreground="#F0F0F0" FontSize="14"/>
+            <TextBlock Margin="23,5,0,0" Foreground="#ACADB3" TextWrapping="Wrap"
+                       Text="DASH автоматически проверит установленный Steam. Загрузка файлов модуля не выполняет вход в Steam."/>
+          </StackPanel>
         </Grid>
-        <TextBlock Name="Status" Visibility="Collapsed" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap"/>
+        <StackPanel Name="Result" Visibility="Collapsed" Width="484" VerticalAlignment="Center" Margin="0,0,0,8">
+          <TextBlock Name="Status" FontSize="18" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/>
+          <ProgressBar Name="Progress" Height="6" Margin="26,20,26,0" Minimum="0" Maximum="1" IsIndeterminate="True"
+                       AutomationProperties.Name="Ход установки">
+            <ProgressBar.Template>
+              <ControlTemplate TargetType="ProgressBar">
+                <Grid>
+                  <Border x:Name="PART_Track" CornerRadius="3" Background="#323438"/>
+                  <Border x:Name="PART_Indicator" CornerRadius="3" HorizontalAlignment="Left" Background="#E7E8EB"/>
+                </Grid>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsIndeterminate" Value="True">
+                    <Trigger.EnterActions>
+                      <BeginStoryboard Name="Pulse">
+                        <Storyboard>
+                          <DoubleAnimation Storyboard.TargetName="PART_Indicator" Storyboard.TargetProperty="Opacity"
+                                           From="0.22" To="0.75" Duration="0:0:0.9" AutoReverse="True" RepeatBehavior="Forever"/>
+                        </Storyboard>
+                      </BeginStoryboard>
+                    </Trigger.EnterActions>
+                    <Trigger.ExitActions><StopStoryboard BeginStoryboardName="Pulse"/></Trigger.ExitActions>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </ProgressBar.Template>
+          </ProgressBar>
+          <TextBlock Name="Detail" Margin="0,12,0,0" Visibility="Collapsed" Foreground="#BFC0C5"
+                     FontSize="14" TextAlignment="Center" TextWrapping="Wrap"/>
+        </StackPanel>
       </Grid>
       <Border Grid.Row="2" Background="#18191B" BorderBrush="#242528" BorderThickness="0,1,0,0" Padding="22,0">
         <Grid>

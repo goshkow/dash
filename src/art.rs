@@ -5,6 +5,18 @@ use gpui::{
 use rust_embed::RustEmbed;
 use std::{borrow::Cow, sync::Arc};
 
+mod app_icons;
+mod banners;
+mod custom;
+mod disk;
+mod invites;
+pub(crate) mod local_icons;
+pub(crate) use app_icons::{remember_epic_icon, remember_steam_icon, EPIC_ICON_TYPES};
+use banners::external_art;
+pub(crate) use custom::{evict_custom, register_custom};
+pub(crate) use disk::cached_badge;
+pub(crate) use invites::invite_picture;
+
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 pub struct Files;
@@ -36,14 +48,47 @@ pub enum Kind {
 }
 pub struct Art;
 type LocalFiles = [Option<std::path::PathBuf>; 3];
-type Remote = [String; 3];
+type Remote = [Vec<String>; 3];
 static LINKS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<&'static str, Remote>>,
 > = std::sync::LazyLock::new(Default::default);
-pub fn remote(key: String, urls: Remote) -> &'static str {
+pub fn remote(key: String, urls: [String; 3]) -> &'static str {
+    remote_choices(
+        key,
+        urls.map(|s| if s.is_empty() { Vec::new() } else { vec![s] }),
+    )
+}
+
+pub(crate) fn remote_choices(key: String, urls: Remote) -> &'static str {
     let id = register(key, Default::default());
-    LINKS.write().unwrap().insert(id, urls);
+    // Library and store use distinct identities, but StoreBrowse already sent
+    // the hashed filenames. Share those URLs before trying legacy CDN paths.
+    let target = id
+        .strip_prefix("pick-")
+        .or_else(|| id.strip_prefix("release-"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|app| register(format!("steam-{app}"), Default::default()));
+    let mut links = LINKS.write().unwrap();
+    if let Some(target) = target {
+        let existing = links.entry(target).or_default();
+        for (i, choices) in urls.iter().enumerate() {
+            if !choices.is_empty() {
+                existing[i].clone_from(choices);
+            }
+        }
+    }
+    links.insert(id, urls);
     id
+}
+pub(crate) fn complete_epic(key: &'static str, urls: [&str; 3]) {
+    if let Some(slots) = LINKS.write().unwrap().get_mut(key) {
+        for (slot, url) in slots.iter_mut().zip(urls) {
+            if !url.is_empty() && !slot.iter().any(|old| old == url) {
+                slot.truncate(1);
+                slot.push(url.to_owned());
+            }
+        }
+    }
 }
 static MEDIA: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<&'static str, LocalFiles>>,
@@ -51,11 +96,24 @@ static MEDIA: std::sync::LazyLock<
 pub fn register(key: String, pics: LocalFiles) -> &'static str {
     let mut store = MEDIA.write().unwrap();
     if let Some((id, _)) = store.get_key_value(key.as_str()) {
+        let id = *id;
+        if pics.iter().any(Option::is_some) {
+            if let Some(existing) = store.get_mut(id) {
+                for (slot, file) in existing.iter_mut().zip(pics) {
+                    if file.is_some() {
+                        *slot = file;
+                    }
+                }
+            }
+        }
         return id;
     }
     let id: &'static str = key.leak();
     store.insert(id, pics);
     id
+}
+fn local_files(name: &str) -> Option<LocalFiles> {
+    MEDIA.read().unwrap().get(name).cloned()
 }
 // Hover preloads must never trigger a download.
 pub fn local_banner(key: &str) -> bool {
@@ -84,41 +142,171 @@ pub fn has_logo(key: &str) -> bool {
                 .is_some_and(|p| !p[2].is_empty()))
 }
 type Key = (&'static str, Kind);
+
+// Retain just the keys of cached art. GPUI's get_asset starts a load on a miss,
+// and its non-fetching has_asset is only available to tests.
+#[derive(Default)]
+struct RequestedArt(std::collections::HashSet<Key>);
+impl gpui::Global for RequestedArt {}
+
+fn tray_discardable((_, kind): Key) -> bool {
+    !matches!(kind, Kind::AppIcon(_) | Kind::Face)
+}
+
+fn remove_matching_art(cx: &mut App, remove: impl Fn(Key, &App) -> bool) {
+    if cx.try_global::<RequestedArt>().is_none() {
+        return;
+    }
+    let mut keys = std::mem::take(&mut cx.global_mut::<RequestedArt>().0);
+    keys.retain(|&key| {
+        if !remove(key, cx) {
+            return true;
+        }
+        cx.remove_asset::<Art>(&key);
+        false
+    });
+    if keys.len() < keys.capacity() / 4 {
+        keys.shrink_to_fit();
+    }
+    cx.global_mut::<RequestedArt>().0 = keys;
+}
+
+pub(crate) fn release_tray_art(active: std::collections::HashSet<&'static str>, cx: &mut App) {
+    invites::protect_games(active, cx);
+    remove_matching_art(cx, |key, cx| tray_discardable(key) && !invites::protected(key, cx));
+}
+
 impl Asset for Art {
     type Source = Key;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
     // GPUI calls the loader on its background executor once per key.
     fn load(
         key: Key,
-        _: &mut App,
+        cx: &mut App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        // Custom icons include the store ID. Keep their exact variants for
+        // evict_custom even when they're shared with the overlay or chat.
+        if tray_discardable(key) || custom::is_custom(key.0) {
+            cx.default_global::<RequestedArt>().0.insert(key);
+        }
         async move { decode(key) }
     }
 }
+// Steam stores editorial art in AVIF. Decode on the asset worker with a
+// per-picture budget, independent of optional Windows codec installations.
+fn decode_asset(buf: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    if !matches!(buf.get(4..12), Some(b"ftypavif" | b"ftypavis")) {
+        return image::load_from_memory(buf);
+    }
+    let invalid = || image::ImageError::IoError(std::io::ErrorKind::InvalidData.into());
+    let config = av1oxide::avif::AvifDecodeConfig {
+        n_threads: 1,
+        max_pixels: 12_000_000,
+        allocation_limit: Some(128 * 1024 * 1024),
+        ..Default::default()
+    };
+    let frame = av1oxide::avif::decode_with(buf, &config)
+        .and_then(|frame| frame.to_rgba8())
+        .map_err(|_| invalid())?;
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+        .map(image::DynamicImage::ImageRgba8)
+        .ok_or_else(invalid)
+}
+
+#[test]
+fn rejects_partial_editorial_image() {
+    assert!(decode_asset(b"xxxxftypavif").is_err());
+}
+
+#[test]
+#[ignore = "public Steam developer artwork"]
+fn live_editorial_avif() {
+    let path=crate::library::network::image_cache("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1091500/extras/2e005843527d8e0e58ab07f13576d2cc.avif").unwrap();
+    let bitmap = decode_asset(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!((bitmap.width(), bitmap.height()), (616, 670));
+}
+
+// Keep the banner's decoded-pixel budget but allow tall developer artwork.
+// The previous 1200px vertical cap shrunk text in 610x2134 store panels.
+fn hero_size(w: u32, h: u32) -> (u32, u32) {
+    fit_hero(w, h, 2880., 1200.)
+}
+
+fn fit_hero(w: u32, h: u32, max_width: f64, max_height: f64) -> (u32, u32) {
+    let (w, h) = (w as f64, h as f64);
+    let scale = (max_width * max_height / (w * h))
+        .sqrt()
+        .min(max_width / w)
+        .min(4096. / h)
+        .min(1.);
+    ((w * scale).max(1.) as u32, (h * scale).max(1.) as u32)
+}
+
+// Some legacy Steam URLs return a featureless opaque plate with HTTP 200.
+// Do not reject a real single-colour wordmark with a transparent background.
+fn has_art_detail(image: &image::DynamicImage) -> bool {
+    use image::GenericImageView;
+    let (w, h) = image.dimensions();
+    if w < 2 || h < 2 {
+        return false;
+    }
+    let base = image.get_pixel(w / 2, h / 2);
+    let mut ink = false;
+    let mut clear = false;
+    for y in (0..h).step_by((h / 64).max(1) as usize) {
+        for x in (0..w).step_by((w / 96).max(1) as usize) {
+            let p = image.get_pixel(x, y);
+            if p[3] < 32 {
+                clear = true;
+            } else {
+                ink = true;
+                if p[3].abs_diff(base[3]) > 32 || (0..3).any(|i| p[i].abs_diff(base[i]) > 8) {
+                    return true;
+                }
+            }
+            if ink && clear {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn steam_placeholder_is_not_a_logo() {
+    let grey = image::Rgba([75, 75, 75, 255]);
+    let mut plate = image::RgbaImage::from_pixel(640, 360, grey);
+    plate.put_pixel(0, 0, image::Rgba([75, 75, 75, 245]));
+    assert!(!has_art_detail(&plate.into()));
+    let mut mark = image::RgbaImage::new(100, 50);
+    assert!(!has_art_detail(&mark.clone().into()));
+    for x in 20..80 {
+        mark.put_pixel(x, 23, grey);
+    }
+    assert!(has_art_detail(&mark.into()));
+}
+
+#[test]
+#[ignore = "public Steam versioned logo"]
+fn live_versioned_steam_logo_fallback() {
+    let key = register("steam-2807960".into(), Default::default());
+    let image = external_art(key, Kind::Logo, &Default::default()).unwrap();
+    assert!(has_art_detail(&image));
+    assert!(image.width() > 80);
+}
+
 fn decode((name, kind): Key) -> <Art as Asset>::Output {
     use Kind::*;
     if let AppIcon(id) = kind {
-        // Steam caches the small square as a hash.jpg beside the library artwork folders.
-        static CACHE: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
-            crate::native::steam_folder().join("appcache/librarycache")
-        });
-        if id != 0 {
-            if let Ok(files) = std::fs::read_dir(CACHE.join(id.to_string())) {
-                for file in files.flatten() {
-                    let path = file.path();
-                    if path.extension().and_then(|v| v.to_str()) != Some("jpg") {
-                        continue;
-                    }
-                    if let Ok(icon) = image::open(path) {
-                        if icon.width() == icon.height() && icon.width() >= 16 {
-                            return Ok(render_bitmap(icon.thumbnail(48, 48)));
-                        }
-                    }
-                }
-            }
-        }
-        return decode((name, Face));
+        return app_icons::Icon::source(name, id).decode();
     }
+    #[cfg(any(test, feature = "previews"))]
+    let (name, kind) = match name {
+        "cyberpunk-shot0" => ("cyberpunk", News(0)),
+        "cyberpunk-shot1" => ("cyberpunk", News(1)),
+        "cyberpunk-shot2" => ("cyberpunk", News(2)),
+        _ => (name, kind),
+    };
     let file = match kind {
         Cover => "cover.jpg",
         Logo | MistLogo => "logo.png",
@@ -135,42 +323,16 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
     } else {
         format!("{name}/{file}")
     };
-    let local = MEDIA.read().unwrap().get(name).cloned();
-    let raw = if let Some(files) = local {
-        let slot = match kind {
-            Cover => 0,
-            Logo | MistLogo => 2,
-            _ => 1,
-        };
-        let file = files[slot].clone().filter(|p|p.is_file()).or_else(|| {
-            use crate::library::network::{image_cache,steam_art};
-            let remote = LINKS.read().unwrap().get(name).map(|p|p[slot].clone());
-            if let Some(file)=remote.and_then(|url|image_cache(&url)){return Some(file);}
-            let id = name.strip_prefix("steam-").or_else(||name.strip_prefix("release-")).or_else(||name.strip_prefix("pick-"))?.parse::<u32>().ok()?;
-            if let Some(urls)=crate::library::network::cached_steam_art(id) {
-                if let Some(path)=image_cache(&urls[slot]) {
-                    LINKS.write().unwrap().entry(name).or_insert(urls);
-                    return Some(path);
-                }
-            }
-            let resource = ["library_600x900.jpg","library_hero.jpg","logo.png"][slot];
-            let base = format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/{resource}");
-            image_cache(&base).or_else(|| {
-                let urls = steam_art(id)?;
-                let file = urls[slot].clone();
-                LINKS.write().unwrap().insert(name, urls);
-                image_cache(&file)
-            }).or_else(|| if slot==2 {crate::library::network::hashed_logo(id)}else{None})
-        }).or_else(|| if slot == 1 {files[0].clone()} else {None})
-            .ok_or_else(||ImageCacheError::Asset(path.clone().into()))?;
-        Cow::Owned(std::fs::read(file).map_err(|_| ImageCacheError::Asset(path.clone().into()))?)
+    let custom = custom::is_custom(name);
+    let mut image = if custom {
+        custom::image(name).ok_or_else(|| ImageCacheError::Asset(name.into()))?
+    } else if let Some(files) = local_files(name) {
+        external_art(name, kind, &files)
+            .ok_or_else(|| ImageCacheError::Asset(path.clone().into()))?
     } else {
-        Files::get(&path)
-            .ok_or_else(|| ImageCacheError::Asset(path.into()))?
-            .data
+        let bytes = Files::get(&path).ok_or_else(|| ImageCacheError::Asset(path.into()))?;
+        decode_asset(bytes.data.as_ref()).map_err(|e| ImageCacheError::Image(Arc::new(e)))?
     };
-    let mut image =
-        image::load_from_memory(raw.as_ref()).map_err(|e| ImageCacheError::Image(Arc::new(e)))?;
     let (w, h) = (image.width(), image.height());
     match kind {
         Cover => image = image.thumbnail(360, 540),
@@ -204,7 +366,7 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
                 if p[3] < 24 {
                     continue;
                 }
-                if kind == Logo && p[3] >= 160 {
+                if kind != MistLogo && p[3] >= 160 {
                     count += 1;
                     dark += u64::from(
                         p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19 < 105 * 256,
@@ -218,14 +380,14 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
             if l < r && t < b {
                 let mut logo =
                     image::imageops::crop_imm(&bitmap, l, t, r + 1 - l, b + 1 - t).to_image();
-                if prepare_logo(&mut logo) {
+                if !custom && prepare_logo(&mut logo) {
                     dark = 0;
                 }
                 image = image::DynamicImage::ImageRgba8(logo);
             } else {
                 image = image::DynamicImage::ImageRgba8(bitmap);
             }
-            if kind == Logo {
+            if kind != MistLogo {
                 let ratio = image.width() as f32 / image.height().max(1) as f32;
                 LOGOS
                     .write()
@@ -242,8 +404,13 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
         Ambient => image = reflection(&image),
         Soft => image = image.thumbnail(315, 120).blur(3.2),
         Hero => {
-            if w > 2880 || h > 1200 {
-                image = image.thumbnail(2880, 1200)
+            let (tw, th) = if custom {
+                fit_hero(w, h, 4096., 2160.)
+            } else {
+                hero_size(w, h)
+            };
+            if (tw, th) != (w, h) {
+                image = image.resize_exact(tw, th, image::imageops::FilterType::Triangle);
             }
         }
     }
@@ -269,7 +436,474 @@ fn decode((name, kind): Key) -> <Art as Asset>::Output {
     }
     Ok(render_bitmap(image))
 }
-fn render_bitmap(image: image::DynamicImage) -> Arc<RenderImage> {
+// User-supplied guide covers are not game assets. Avoid leaking one static
+// art registry key per guide. Decode only visible covers and cap both input and output.
+struct CommunityCover<const EDGE: u32>;
+fn guide_path(url: &str) -> Option<&str> {
+    let path = url.strip_prefix("https://images.steamusercontent.com")?;
+    let (id, hash) = path
+        .strip_prefix("/ugc/")?
+        .strip_suffix('/')?
+        .split_once('/')?;
+    (!id.is_empty()
+        && id.len() <= 20
+        && id.bytes().all(|c| c.is_ascii_digit())
+        && hash.len() == 40
+        && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+    .then_some(path)
+}
+impl<const EDGE: u32> Asset for CommunityCover<EDGE> {
+    type Source = String;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+    fn load(
+        key: String,
+        _cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        #[cfg(all(test, feature = "previews"))]
+        let fixture = community_tests::loading_fixture(_cx);
+        async move {
+            let path =
+                guide_path(&key).ok_or_else(|| ImageCacheError::Asset("community-cover".into()))?;
+            #[cfg(all(test, feature = "previews"))]
+            if fixture {
+                return Ok(community_tests::image());
+            }
+            let dir = crate::library::data_path().join("art").join("ugc");
+            community_image::<EDGE>(&dir, path, || {
+                static_bytes("images.steamusercontent.com", path)
+            })
+        }
+    }
+}
+
+const STATIC_LIMIT: usize = 2 * 1024 * 1024;
+
+// Keep the existing key and slot layout for immutable public community covers.
+fn community_image<const EDGE: u32>(
+    dir: &std::path::Path,
+    path: &str,
+    fetch: impl FnOnce() -> Result<Vec<u8>, ImageCacheError>,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    disk::Slots::Covers.get(dir, path, fetch, |data| decode_static::<EDGE>(data, true))
+}
+
+fn static_bytes(host: &str, path: &str) -> Result<Vec<u8>, ImageCacheError> {
+    crate::native::fetch_progress(host, path, false, Some(STATIC_LIMIT + 1), |_| {})
+        .filter(|b| b.len() <= STATIC_LIMIT)
+        .ok_or_else(|| ImageCacheError::Asset("steam-art".into()))
+}
+
+fn static_image<const EDGE: u32>(
+    host: &str,
+    path: &str,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    decode_static::<EDGE>(&static_bytes(host, path)?, false)
+}
+
+fn decode_static<const EDGE: u32>(
+    bytes: &[u8],
+    community_cover: bool,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    let fail = || ImageCacheError::Asset("steam-art".into());
+    if bytes.len() > STATIC_LIMIT {
+        return Err(fail());
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| fail())?;
+    match reader.format() {
+        Some(Jpeg | Png | WebP) => {}
+        // ImageReader::decode reads just the first frame, even for an animated GIF.
+        Some(Gif) if community_cover => {}
+        _ => return Err(fail()),
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2400);
+    limits.max_image_height = Some(2400);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| fail())?;
+    if community_cover && !has_art_detail(&image) {
+        return Err(fail());
+    }
+    Ok(render_bitmap(image.thumbnail(EDGE, EDGE)))
+}
+
+struct EpicBadge;
+impl Asset for EpicBadge {
+    type Source = String;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+    fn load(
+        key: String,
+        _: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        async move {
+            let (host, path) = crate::achievements::epic::badge_source(&key)
+                .ok_or_else(|| ImageCacheError::Asset("epic-badge".into()))?;
+            static_image::<112>(host, path)
+        }
+    }
+}
+pub(crate) fn epic_badge(url: &str, side: f32) -> Option<Img> {
+    crate::achievements::epic::badge_source(url)?;
+    let key = url.to_owned();
+    Some(framed(
+        img(move |w: &mut Window, cx: &mut App| w.use_asset::<EpicBadge>(&key, cx)),
+        side,
+        side,
+        9.,
+    ))
+}
+#[cfg(test)]
+#[test]
+#[ignore = "Live public Epic achievement icon"]
+fn live_epic_badge() {
+    let (host,path)=crate::achievements::epic::badge_source("https://shared-static-prod.epicgames.com/epic-achievements/0741a5496ea5492e8bba61e9087b32f7/77f2b98e2cef40c8a7437518bf420e47/icons/6e4aee07aa1f3ed8d8b05e760262b43f").unwrap();
+    assert!(static_image::<112>(host, path).is_ok());
+}
+
+struct ItemIcon;
+fn load_item_icon(key: &str) -> Result<Arc<RenderImage>, ImageCacheError> {
+    if key.is_empty()
+        || key.len() > 1024
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(ImageCacheError::Asset("economy-key".into()));
+    }
+    static_image::<384>(
+        "community.fastly.steamstatic.com",
+        &format!("/economy/image/{key}/384fx288f"),
+    )
+}
+impl Asset for ItemIcon {
+    type Source = String;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+    fn load(
+        key: String,
+        _: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        async move { load_item_icon(&key) }
+    }
+}
+#[derive(Default)]
+struct ItemIcons(std::collections::VecDeque<String>);
+impl gpui::Global for ItemIcons {}
+fn evict_item(key: &String, w: &mut Window, cx: &mut App) {
+    if let Some(Ok(image)) = w.get_asset::<ItemIcon>(key, cx) {
+        cx.drop_image(image, Some(w));
+    }
+    cx.remove_asset::<ItemIcon>(key);
+}
+pub(crate) fn clear_item_images(w: &mut Window, cx: &mut App) {
+    if cx
+        .try_global::<ItemIcons>()
+        .is_some_and(|r| !r.0.is_empty())
+    {
+        for key in std::mem::take(&mut cx.global_mut::<ItemIcons>().0) {
+            evict_item(&key, w, cx);
+        }
+    }
+}
+pub(crate) fn item_icon(key: String, w: f32, h: f32) -> Img {
+    let image = img(move |win: &mut Window, cx: &mut App| {
+        let lru = &mut cx.default_global::<ItemIcons>().0;
+        lru.retain(|icon| icon != &key);
+        lru.push_front(key.clone());
+        if lru.len() > 2 * crate::inventory::PER_VIEW {
+            if let Some(old) = lru.pop_back() {
+                evict_item(&old, win, cx);
+            }
+        }
+        win.use_asset::<ItemIcon>(&key, cx)
+    });
+    framed(image, w, h, 7.).object_fit(ObjectFit::Contain)
+}
+#[cfg(test)]
+#[test]
+#[ignore = "Live public Steam item image"]
+fn live_inventory_icon() {
+    let key = std::env::var("DASH_TEST_ITEM_ICON").expect("public Steam economy image key");
+    assert!(load_item_icon(&key).is_ok());
+}
+#[test]
+fn inventory_icons_reject_paths_and_urls() {
+    for input in [
+        "",
+        "..",
+        "https://steam.invalid/image",
+        "a/b",
+        "a?c",
+        "a%3Fb",
+    ] {
+        assert!(load_item_icon(input).is_err());
+    }
+}
+// The decoded asset is shared, but every window has its own sprite atlas.
+// A weak handle lets us retire just that window's tile without starting a load.
+struct CommunityEntry {
+    key: String,
+    image: std::sync::Weak<RenderImage>,
+}
+
+#[derive(Default)]
+struct RecentCommunityImages<const EDGE: u32>(std::collections::VecDeque<CommunityEntry>);
+
+impl<const EDGE: u32> RecentCommunityImages<EDGE> {
+    fn touch(&mut self, key: &str, image: Option<&Arc<RenderImage>>) -> Option<CommunityEntry> {
+        let mut entry = self
+            .0
+            .iter()
+            .position(|entry| entry.key == key)
+            .and_then(|pos| self.0.remove(pos))
+            .unwrap_or_else(|| CommunityEntry {
+                key: key.to_owned(),
+                image: Default::default(),
+            });
+        if let Some(image) = image {
+            entry.image = Arc::downgrade(image);
+        }
+        self.0.push_front(entry);
+        let capacity = match EDGE {
+            0..=200 => 64,
+            201..=768 => 14,
+            _ => 6,
+        };
+        if self.0.len() > capacity {
+            self.0.pop_back()
+        } else {
+            None
+        }
+    }
+}
+#[test]
+fn community_cache_bounds_largest_images_and_keeps_recent_entries() {
+    let mut keys = RecentCommunityImages::<1366>::default();
+    for i in 0..6 {
+        assert!(keys.touch(&i.to_string(), None).is_none());
+    }
+    assert!(keys.touch("0", None).is_none());
+    assert!(keys.touch("0", None).is_none());
+    assert_eq!(keys.touch("6", None).unwrap().key, "1");
+    for i in 7..100 {
+        keys.touch(&i.to_string(), None);
+    }
+    assert_eq!(keys.0.len(), 6);
+}
+
+#[derive(Default)]
+struct CommunityWindows<const EDGE: u32>(
+    std::collections::HashMap<gpui::WindowId, RecentCommunityImages<EDGE>>,
+);
+impl<const EDGE: u32> gpui::Global for CommunityWindows<EDGE> {}
+
+fn evict_community<const EDGE: u32>(
+    entry: CommunityEntry,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    if let Some(window) = window {
+        if let Some(image) = entry.image.upgrade() {
+            let _ = window.drop_image(image);
+        }
+    }
+    if !cx
+        .global::<CommunityWindows<EDGE>>()
+        .0
+        .values()
+        .any(|recent| recent.0.iter().any(|other| other.key == entry.key))
+    {
+        cx.remove_asset::<CommunityCover<EDGE>>(&entry.key);
+    }
+}
+
+fn release_community_size<const EDGE: u32>(
+    id: gpui::WindowId,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    if !cx
+        .try_global::<CommunityWindows<EDGE>>()
+        .is_some_and(|cache| cache.0.contains_key(&id))
+    {
+        return;
+    }
+    let cache = cx.global_mut::<CommunityWindows<EDGE>>();
+    if let Some(recent) = cache.0.remove(&id) {
+        for entry in recent.0 {
+            evict_community::<EDGE>(entry, window.as_deref_mut(), cx);
+        }
+    }
+}
+
+pub(crate) fn release_community_window(w: &mut Window, cx: &mut App) {
+    let id = w.window_handle().window_id();
+    release_community_size::<176>(id, Some(w), cx);
+    release_community_size::<660>(id, Some(w), cx);
+    release_community_size::<768>(id, Some(w), cx);
+    release_community_size::<1366>(id, Some(w), cx);
+}
+
+#[cfg(all(test, feature = "previews"))]
+mod community_tests;
+
+fn community_cover<const EDGE: u32>(url: &str, w: f32, h: f32, radius: f32) -> Option<Img> {
+    guide_path(url)?;
+    let key = url.to_owned();
+    Some(framed(
+        img(move |window: &mut Window, cx: &mut App| {
+            if cx.try_global::<CommunityWindows<EDGE>>().is_none() {
+                // One subscription per size for all windows, including lost
+                // focus and native close paths that bypass panel callbacks.
+                cx.on_window_closed(|cx, id| release_community_size::<EDGE>(id, None, cx))
+                    .detach();
+            }
+            let result = window.use_asset::<CommunityCover<EDGE>>(&key, cx);
+            if let Some(old) = cx
+                .default_global::<CommunityWindows<EDGE>>()
+                .0
+                .entry(window.window_handle().window_id())
+                .or_default()
+                .touch(&key, result.as_ref().and_then(|image| image.as_ref().ok()))
+            {
+                evict_community::<EDGE>(old, Some(window), cx);
+            }
+            result
+        }),
+        w,
+        h,
+        radius,
+    ))
+}
+pub fn guide_illustration(url: &str, width: f32, height: f32) -> gpui::Div {
+    use gpui::{div, rgba};
+    let frame = div()
+        .w(px(width))
+        .max_w_full()
+        .h(px(height))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(rgba(0x0000003d))
+        .text_size(px(14.))
+        .text_color(rgba(0xffffffb0));
+    let image = if width <= 500. {
+        community_cover::<768>(url, width, height, 10.)
+    } else {
+        community_cover::<1366>(url, width, height, 10.)
+    };
+    let Some(image) = image else {
+        return frame.child("Иллюстрация недоступна");
+    };
+    let status = |s: &'static str| {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(s)
+            .into_any_element()
+    };
+    frame.child(
+        image
+            .max_w_full()
+            .object_fit(ObjectFit::Contain)
+            .with_loading(move || status("Загружаем иллюстрацию…"))
+            .with_fallback(move || status("Иллюстрация недоступна")),
+    )
+}
+
+pub fn guide_cover(url: &str, side: f32) -> Option<Img> {
+    community_cover::<176>(url, side, side, 10.)
+}
+pub fn workshop_cover(url: &str, w: f32, h: f32, radius: f32) -> Option<Img> {
+    community_cover::<660>(url, w, h, radius)
+}
+#[test]
+fn guide_covers_are_bound_to_static_ugc_paths() {
+    let valid = format!(
+        "https://images.steamusercontent.com/ugc/234/{}/",
+        "f".repeat(40)
+    );
+    assert!(guide_path(&valid).is_some());
+    for bad in [
+        valid.replace("/ugc/", "/x/../ugc/"),
+        valid.replace(".com", ".com.evil.test"),
+        valid.replace("234", "foo"),
+        format!("{valid}?other"),
+        valid.replace("ff", "zz"),
+    ] {
+        assert!(guide_path(&bad).is_none());
+    }
+}
+
+#[test]
+fn community_gif_cover_is_a_bounded_still() {
+    let mut bytes = vec![];
+    let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+    for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+        let mut frame = image::RgbaImage::from_pixel(2, 2, image::Rgba(color));
+        frame.put_pixel(1, 1, image::Rgba([255; 4]));
+        encoder.encode_frame(image::Frame::new(frame)).unwrap();
+    }
+    drop(encoder);
+    assert!(decode_static::<2>(&bytes, false).is_err());
+    assert!(decode_static::<2>(&bytes[..13], true).is_err());
+    let mut oversized = bytes.clone();
+    oversized[6..8].copy_from_slice(&2401u16.to_le_bytes());
+    assert!(decode_static::<2>(&oversized, true).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = "/ugc/10323446235736981845/2B88FEB7A06C294431A731C40D3EA636539BE544/";
+    let still = community_image::<2>(dir.path(), path, || Ok(bytes)).unwrap();
+    assert_eq!(still.frame_count(), 1);
+    assert_eq!(&still.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]); // BGRA
+    let cached = community_image::<2>(dir.path(), path, || panic!("cache miss")).unwrap();
+    assert_eq!(still.as_bytes(0), cached.as_bytes(0));
+}
+
+#[test]
+fn community_cover_cache_reuses_valid_images_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "/ugc/2/0123456789ABCDEF0123456789ABCDEF01234567/";
+    let get = |data| community_image::<16>(dir.path(), path, || Ok(data));
+    assert!(get(vec![0; STATIC_LIMIT + 1]).is_err());
+    assert!(get(vec![1, 2, 3]).is_err());
+    let png = |image: &image::RgbImage| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    };
+    let mut image = image::RgbImage::from_pixel(2, 2, image::Rgb([75; 3]));
+    assert!(get(png(&image)).is_err());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    image.put_pixel(0, 0, image::Rgb([255; 3]));
+    let bytes = png(&image);
+    assert!(get(bytes.clone()).is_ok());
+    assert!(community_image::<32>(dir.path(), path, || panic!("cache miss")).is_ok());
+    let entry = dir
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut wrong = path.as_bytes().to_vec();
+    wrong[5] = b'3';
+    wrong.extend_from_slice(&bytes);
+    std::fs::write(&entry, wrong).unwrap();
+    assert!(get(Vec::new()).is_err());
+    assert!(get(bytes).is_ok());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+pub(crate) fn render_bitmap(image: image::DynamicImage) -> Arc<RenderImage> {
     let mut data = image.into_rgba8();
     for pixel in data.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -392,6 +1026,8 @@ fn plain_dark_letters(image: &image::RgbaImage) -> bool {
         && ink.windows(2).map(|p| p[0] + p[1]).max().unwrap_or(0) * 100 >= dark * 94
 }
 
+// Both layouts share the original logo. Never relight individual pixels of
+// illustrated marks: dark outlines and inner shadows are part of the drawing.
 fn prepare_logo(logo: &mut image::RgbaImage) -> bool {
     if plain_dark_letters(logo) {
         for p in logo.pixels_mut().filter(|p| p[3] != 0) {
@@ -483,6 +1119,9 @@ pub fn framed(image: Img, w: f32, h: f32, radius: f32) -> Img {
 }
 
 pub fn picture(name: &'static str, kind: Kind, w: f32, h: f32, radius: f32) -> Img {
+    if let Kind::AppIcon(id) = kind {
+        return app_icons::image(name, id, w, h, radius);
+    }
     framed(
         img(move |window: &mut Window, cx: &mut App| window.use_asset::<Art>(&(name, kind), cx)),
         w,
@@ -507,6 +1146,9 @@ pub fn evict(name: &'static str, window: &mut Window, cx: &mut App) {
         Kind::MistLogo,
     ] {
         let key = (name, kind);
+        if !cx.default_global::<RequestedArt>().0.remove(&key) {
+            continue;
+        }
         // remove_asset also cancels pending background decodes.
         if matches!(kind, Kind::Hero | Kind::Logo) {
             if let Some(Ok(image)) = window.get_asset::<Art>(&key, cx) {
@@ -544,6 +1186,41 @@ mod tests {
             .zip(mark.pixels())
             .all(|(a, b)| a[3] == b[3] && (a[3] == 0 || b.0[..3] == [255, 255, 255])));
     }
+    #[test]
+    fn shaded_transparent_badge_preserves_dark_outlines() {
+        let mut mark = image::RgbaImage::from_fn(160, 140, |x, y| {
+            let r = (x as i32 - 80).pow(2) + (y as i32 - 70).pow(2);
+            let ink = if r > 3300 {
+                [0, 0, 0, 0]
+            } else if r > 3000 {
+                [167, 112, 64, 255]
+            } else {
+                [(x + 10) as u8, (y / 2) as u8, 18, 240]
+            };
+            image::Rgba(ink)
+        });
+        let original = mark.clone();
+        assert!(!super::prepare_logo(&mut mark));
+        assert_eq!(mark, original);
+    }
+
+    #[test]
+    fn tall_editorial_art_keeps_the_original_text_within_the_same_texture_budget() {
+        assert_eq!(super::hero_size(610, 2134), (610, 2134));
+        assert_eq!(super::hero_size(1920, 1080), (1920, 1080));
+        for (w, h) in [
+            (4096, 2160),
+            (800, 10000),
+            (10000, 300),
+            (2000, 3200),
+            (2880, 1200),
+        ] {
+            let (x, y) = super::hero_size(w, h);
+            assert!(x <= 2880 && y <= 4096 && x * y <= 2880 * 1200);
+            assert!((x as i64 * h as i64 - y as i64 * w as i64).unsigned_abs() <= w.max(h) as u64);
+        }
+    }
+
     #[test]
     fn plates_and_colored_marks_keep_their_ink() {
         for name in ["witcher", "cyberpunk"] {
@@ -695,6 +1372,14 @@ mod tests {
 
 #[cfg(test)]
 #[test]
+#[ignore = "public Steam library art for a wishlist row without catalog assets"]
+fn live_wish_library_image() {
+    let key = register("steam-1091500".to_owned(), Default::default());
+    assert!(decode((key, Kind::Small)).is_ok());
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "Live regional Steam API and artwork"]
 fn live_release_art() {
     let rows = crate::library::network::major_releases("ua");
@@ -720,4 +1405,73 @@ fn live_release_art() {
         }
     }
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Anonymous public product and catalog timing on isolated cache"]
+fn storefront_first_content() {
+    use crate::library::{network, Region};
+    use std::{collections::HashMap, thread, time::Instant};
+    let region = Region::test_market("ua");
+    for pass in 1..=2 {
+        let clock = Instant::now();
+        let (send, recv) = tokio::sync::oneshot::channel();
+        thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| crate::product_data::fetch_page(1426210, region, Some(send)));
+            let preview = recv.blocking_recv().unwrap();
+            assert!(!preview.media.is_empty());
+            let first = clock.elapsed();
+            let full = worker.join().unwrap().unwrap();
+            println!(
+                "Pass {pass}, Steam preview {:?}, gallery and core {:?}, {} media",
+                first,
+                clock.elapsed(),
+                full.media.len()
+            );
+        });
+        let clock = Instant::now();
+        let final_page = std::cell::RefCell::new(None);
+        network::store_stream(region, &[], &HashMap::new(), Default::default(), |page| {
+            println!(
+                "Store {:?} Steam {}, Epic {}, giveaways {} + {}, complete {}",
+                clock.elapsed(),
+                page.listings().count(),
+                page.epic_sales.len(),
+                page.gifts.len(),
+                page.epic.len(),
+                page.complete
+            );
+            if page.complete {
+                *final_page.borrow_mut() = Some(page);
+            }
+        });
+        let page = final_page.into_inner().unwrap();
+        assert!(page.listings().count() > 50 && !page.epic_sales.is_empty());
+        let keys: Vec<_> = page
+            .epic_sales
+            .iter()
+            .take(6)
+            .map(|p| p.offer.cover)
+            .chain(page.listings().filter_map(|o| o.poster).take(6))
+            .collect();
+        let clock = Instant::now();
+        let ready = thread::scope(|scope| {
+            let jobs: Vec<_> = keys
+                .iter()
+                .map(|&name| scope.spawn(move || decode((name, Kind::Hero)).is_ok()))
+                .collect();
+            jobs.into_iter()
+                .map(|job| usize::from(job.join().unwrap()))
+                .sum::<usize>()
+        });
+        println!(
+            "{} of {} store images ready after {:?}",
+            ready,
+            keys.len(),
+            clock.elapsed()
+        );
+        assert_eq!(ready, keys.len());
+    }
 }

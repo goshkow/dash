@@ -1,70 +1,359 @@
 use super::*;
-use library::downloads::{Phase, Transfer};
+pub(super) mod activity;
+mod history;
+mod queue_summary;
+pub(super) use crate::library::downloads::bytes;
+use library::downloads::{percent, rate_label, LocalCheck, Phase, Transfer};
 
-fn bytes(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.2} ГБ", n as f64 / 1e9)
-    } else if n >= 1_000_000 {
-        format!("{:.1} МБ", n as f64 / 1e6)
-    } else {
-        format!("{} КБ", n / 1000)
+/// Local patch work has a different denominator from the compressed download.
+/// Share the same counters between the desktop, controller and overlay views.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalWork {
+    pub applying: bool,
+    manifest: bool,
+    check_label: Option<&'static str>,
+    counts: Option<(u64, u64)>,
+}
+
+impl LocalWork {
+    pub(crate) fn for_transfer(t: &Transfer) -> Option<Self> {
+        let applying = t.applying_changes();
+        let verifying = t.phase == Phase::Verifying && (t.is_patch() || t.local_check.is_some());
+        if !applying && !verifying {
+            return None;
+        }
+        Some(Self {
+            applying,
+            manifest: !applying && t.local_check == Some(LocalCheck::Manifest),
+            counts: t.local_counts(),
+            check_label: t.local_check_label(),
+        })
+    }
+
+    pub(crate) fn fraction(self) -> Option<f32> {
+        self.counts
+            .map(|(done, total)| library::downloads::fraction(done, total))
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        if self.applying {
+            "Применение изменений"
+        } else {
+            self.check_label.unwrap_or("Проверка файлов")
+        }
+    }
+
+    pub(crate) fn compact_label(self) -> &'static str {
+        if self.manifest {
+            "Ждём список Steam"
+        } else {
+            self.label()
+        }
+    }
+
+    fn inline_label(self, width: f32) -> &'static str {
+        if self.manifest && width < 155. {
+            "Ждём Steam"
+        } else if width < 125. {
+            "Проверка"
+        } else if width < 225. {
+            self.compact_label()
+        } else {
+            self.label()
+        }
+    }
+
+    // Fetching the manifest has no file cursor and is not a disk scan.
+    pub(crate) fn disk_note(self) -> Option<&'static str> {
+        (!self.manifest && !self.applying && self.counts.is_none()).then_some("Чтение с диска")
+    }
+
+    pub(crate) fn amount(self, compact: bool) -> Option<String> {
+        let (done, total) = self.counts?;
+        if compact {
+            return Some(format!("{} / {}", bytes(done), bytes(total)));
+        }
+        let action = if self.applying || self.check_label.is_some() {
+            "Обработано"
+        } else {
+            "Проверено"
+        };
+        Some(format!("{action} {} из {}", bytes(done), bytes(total)))
+    }
+
+    pub(crate) fn network(self, t: &Transfer) -> Option<String> {
+        if self.applying {
+            return None;
+        }
+        match t.payload {
+            Some((0, 0)) => Some("Скачивание не требуется".into()),
+            Some((0, size)) => Some(format!("Скачать {}", bytes(size))),
+            Some((n, size)) if n <= size => {
+                Some(format!("По сети {} из {}", bytes(n), bytes(size)))
+            }
+            _ => None,
+        }
     }
 }
+
+// Compact indicators must describe the current stage. If its byte count is
+// unknown, a previous network or installation counter cannot fill the gap.
+pub(super) fn stage_progress(t: &Transfer) -> Option<f32> {
+    LocalWork::for_transfer(t).map_or_else(|| t.progress(), LocalWork::fraction)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn manifest_wait_labels_fit_inline_widths_without_a_disk_note() {
+    let mut t = Transfer::pending(crate::model::Target::Steam(1), "Game".into(), None);
+    t.phase = Phase::Verifying;
+    t.native_update = true;
+    t.local_check = Some(LocalCheck::Manifest);
+    let local = LocalWork::for_transfer(&t).unwrap();
+    assert_eq!(local.inline_label(85.), "Ждём Steam");
+    assert_eq!(local.inline_label(110.), "Ждём Steam");
+    assert_eq!(local.inline_label(180.), "Ждём список Steam");
+    assert_eq!(local.inline_label(300.), "Получаем список файлов");
+    assert_eq!(local.disk_note(), None);
+    assert_eq!(local.network(&t), None);
+    assert_eq!(stage_progress(&t), None);
+
+    t.local_check = None;
+    let scan = LocalWork::for_transfer(&t).unwrap();
+    assert_eq!(scan.inline_label(110.), "Проверка");
+    assert_eq!(scan.disk_note(), Some("Чтение с диска"));
+}
+
+/// Duration of local verification, never an ETA for the whole download.
+/// Render from existing activity samples, without a second UI timer.
+pub(crate) fn check_clock(sample: Option<&crate::install::Sample>, t: &Transfer) -> Option<String> {
+    let (elapsed, idle) = sample?.check_time(t)?;
+    check_time_label(elapsed, idle)
+}
+
+fn check_time_label(elapsed: u64, idle: u64) -> Option<String> {
+    if elapsed < 3 {
+        return None;
+    }
+    let (label, seconds) = if idle >= 30 {
+        ("Без изменений", idle)
+    } else {
+        ("Прошло", elapsed)
+    };
+    let mins = seconds / 60;
+    let secs = seconds % 60;
+    Some(if mins >= 60 {
+        format!("{label} {}:{:02}:{secs:02}", mins / 60, mins % 60)
+    } else {
+        format!("{label} {mins}:{secs:02}")
+    })
+}
+
+pub(crate) fn time_left(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("≈ {} ч {} мин", seconds / 3600, seconds % 3600 / 60)
+    } else if seconds >= 60 {
+        format!("≈ {} мин", seconds / 60)
+    } else {
+        format!("≈ {seconds} с")
+    }
+}
+
+pub(crate) fn steam_schedule(t: &Transfer, now: u64) -> Option<jiff::Timestamp> {
+    if !matches!(t.phase, Phase::Update | Phase::Queued) {
+        return None;
+    }
+    let at = t.scheduled_at.filter(|&at| at > now)?;
+    jiff::Timestamp::from_second(at.try_into().ok()?).ok()
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Section {
+    Active,
+    Next,
+    Scheduled,
+    Paused,
+    Updates,
+}
+
 impl Launcher {
-    pub(super) fn transfer_pending(&self, t: &Transfer) -> bool {
-        self.rt
-            .steam_request
-            .is_some_and(|(id, _)| t.target == Target::Steam(id))
-            && matches!(t.phase, Phase::Update | Phase::Queued | Phase::Paused)
+    pub(crate) fn download_section(&self, t: &Transfer, now: u64) -> Section {
+        use Phase::*;
+        match t.phase {
+            Downloading | Verifying | Staging => Section::Active,
+            Paused => Section::Paused,
+            _ if self.rt.installs.waiting_on_schedule(t)
+                || self.rt.installs.waiting_on_game(t)
+                || steam_schedule(t, now).is_some() =>
+            {
+                Section::Scheduled
+            }
+            Update => Section::Updates,
+            _ => Section::Next,
+        }
+    }
+
+    pub(crate) fn transfer_pending(&self, t: &Transfer) -> bool {
+        self.rt.installs.contains(&t.target)
+            && t.phase == Phase::Verifying
+            && t.total == 0
+            && LocalWork::for_transfer(t).is_none()
+            && t.local_counts().is_none()
     }
     pub(super) fn active_transfer(&self, g: &Game) -> Option<&Transfer> {
-        self.transfer_for(g)
-            .and_then(|i| self.rt.transfers.get(i))
+        self.display_transfer(g)
             .filter(|t| t.phase != Phase::Update || self.transfer_pending(t))
     }
     fn meter(&self, w: f32, value: Option<f32>) -> Div {
-        let p = value.unwrap_or(0.24);
-        let x = if value.is_none() {
-            (w - w * p) * (0.5 - 0.5 * (self.start.elapsed().as_secs_f32() * 3.5).cos())
-        } else {
-            0.
-        };
+        self.meter_color(w, value, activity::NET)
+    }
+    fn meter_color(&self, w: f32, value: Option<f32>, color: u32) -> Div {
+        let p = value.unwrap_or_default().clamp(0., 1.);
         rect(0., 0., w, 5.)
             .bg(rgb(0x41454b))
             .rounded_full()
-            .child(rect(x, 0., w * p, 5.).rounded_full().bg(rgb(0x4caafa)))
+            .when(p > 0., |s| {
+                s.child(rect(0., 0., w * p, 5.).rounded_full().bg(rgb(color)))
+            })
+    }
+    pub(crate) fn queued_reason(&self, t: &Transfer) -> Option<String> {
+        if t.phase != Phase::Queued || !self.rt.installs.contains(&t.target) {
+            return None;
+        }
+        if self.rt.installs.waiting_on_game(t) {
+            return Some("Пауза во время игры".to_owned());
+        }
+        if self.rt.installs.waiting_on_schedule(t) {
+            let (start, _) = self.rt.prefs.schedule.bounds();
+            return Some(format!("Старт в {}", crate::install::Schedule::time(start)));
+        }
+        None
     }
     pub(super) fn inline_progress(&self, t: &Transfer, x: f32, y: f32, w: f32) -> Div {
+        if let Some(local) = LocalWork::for_transfer(t) {
+            let progress = local.fraction();
+            let mut d = rect(x, y, w, 46.);
+            if w < 160. && local.applying {
+                let second = progress.filter(|_| w >= 124.).map_or_else(
+                    || "изменений".to_string(),
+                    |p| format!("изменений · {}", percent(p)),
+                );
+                d = d
+                    .child(label(0., 8., w, "Применение", 13., BOLD, activity::FILES))
+                    .child(label(0., 25., w, second, 13., BOLD, activity::FILES));
+            } else {
+                let detail = match progress {
+                    Some(p) if w < 195. => Some(percent(p)),
+                    Some(p) => local
+                        .amount(w < 290.)
+                        .map(|n| format!("{n} · {}", percent(p))),
+                    None => local
+                        .network(t)
+                        .or_else(|| local.disk_note().map(str::to_owned)),
+                };
+                d = d.child(label(
+                    0.,
+                    if detail.is_some() { 6. } else { 17. },
+                    w,
+                    local.inline_label(w),
+                    13.,
+                    BOLD,
+                    activity::FILES,
+                ));
+                if let Some(text) = detail {
+                    d = d.child(label(0., 25., w, text, 13., MED, WHITE));
+                }
+            }
+            return d.child(self.meter_color(w, progress, activity::FILES).top(px(41.)));
+        }
         let pending = self.transfer_pending(t);
         let status = if pending {
-            "Запрос отправлен"
+            "Подготовка"
         } else {
-            t.phase.label()
+            self.rt.installs.label(t)
         };
-        let value = if pending { None } else { t.progress() };
+        let status = if w >= 171. {
+            format!("{} · {status}", t.target.store().label())
+        } else {
+            status.to_owned()
+        };
+        let value = if pending { None } else { stage_progress(t) };
+        let (done, total) = t.display_counts();
+        let kind = t.count_label(self.rt.installs.contains(&t.target));
         let count = if let Some(v) = value {
-            format!(
-                "{:.1}%  ·  {} / {}",
-                v * 100.,
-                bytes(t.done),
-                bytes(t.total)
-            )
-        } else if t.total > 0 {
-            format!("Объём · {}", bytes(t.total))
+            if w < 173. {
+                format!("{kind} · {}", bytes(total))
+            } else if w < 247. {
+                format!("{kind} · {} · {}", bytes(total), percent(v))
+            } else {
+                format!(
+                    "{kind} · {}  ·  {} / {}",
+                    percent(v),
+                    bytes(done),
+                    bytes(total)
+                )
+            }
+        } else if let Some(reason) = self.queued_reason(t) {
+            reason
+        } else if total > 0 {
+            format!("{kind} · {}", bytes(total))
+        } else if let Some(disk) = t.disk {
+            format!("Диск {disk}")
+        } else if pending {
+            "Ожидаем данные".into()
+        } else if self.rt.installs.contains(&t.target) {
+            "Подготовка файлов".into()
         } else {
-            "Ждём данные клиента".into()
+            "Ожидаем данные".into()
         };
+        let rate = if t.phase == Phase::Verifying {
+            self.rt
+                .installs
+                .activity(t)
+                .map(|a| a.file_rate())
+                .unwrap_or_default()
+        } else {
+            t.speed
+        };
+        let speed = w >= 250. && rate > 0;
+        let bits = t.phase == Phase::Downloading && self.rt.prefs.network_bits;
+        let speed_w = if bits { 112. } else { 98. };
         rect(x, y, w, 46.)
-            .child(label(0., 6., w, status, 13., BOLD, 0x78bfff))
+            .child(label(
+                0.,
+                6.,
+                if speed { w - speed_w - 2. } else { w },
+                status,
+                13.,
+                BOLD,
+                0x78bfff,
+            ))
+            .when(speed, |d| {
+                d.child(
+                    label(
+                        w - speed_w,
+                        6.,
+                        speed_w,
+                        rate_label(rate, bits),
+                        13.,
+                        MED,
+                        WHITE,
+                    )
+                    .text_align(TextAlign::Right),
+                )
+            })
             .child(label(0., 25., w, count, 13., MED, WHITE))
-            .child(self.meter(w, value).top(px(41.)))
+            .when(
+                value.is_some() || !matches!(t.phase, Phase::Paused | Phase::Queued),
+                |row| row.child(self.meter(w, value).top(px(41.))),
+            )
     }
     pub(super) fn download_game(&self, t: &Transfer) -> Option<usize> {
         self.games.iter().position(|g| {
             g.sources.iter().any(|s| t.matches(&s.target)) || t.target == Target::Steam(g.steam)
         })
     }
-    pub(super) fn show_download(&self, t: &Transfer) -> bool {
+    pub(crate) fn show_download(&self, t: &Transfer) -> bool {
         !self.blocked(
             if let Target::Steam(id) = t.target {
                 id
@@ -123,256 +412,276 @@ impl Launcher {
         d
     }
     pub(super) fn downloads(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
-        let mut d = rect(0., 0., w, h)
+        let now = library::now();
+        let tasks: Vec<_> = self
+            .rt
+            .transfers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.show_download(t))
+            .map(|(n, t)| (n, t, self.download_section(t, now)))
+            .collect();
+        let mut summary = queue_summary::Summary::default();
+        let mut d = rect(0., 0., w, h);
+        let mut y = 111.;
+        let mut active = 0;
+        for &(n, t, section) in &tasks {
+            summary.add(t, section, self.rt.installs.contains(&t.target));
+            if section == Section::Active {
+                let (card, height) = self.activity_card(n, y, w, cx);
+                d = d.child(card);
+                y += height + 18.;
+                active += 1;
+            }
+        }
+        if active > 0 {
+            y += 10.;
+        }
+        let details = summary.line(w);
+        let mid = if details.is_some() { 52. } else { 62. };
+        d = d
             .child(btn(
                 "download-back",
                 0.,
-                43.,
+                mid - 19.,
                 42.,
                 39.,
                 "",
-                "left",
+                "back",
                 A::Back,
                 cx,
             ))
-            .child(label(58., 62., w - 58., "Загрузки", 31., BOLD, WHITE));
-        let cw = (w - 16.) * 0.5;
-        for (n, store) in [Store::Steam, Store::Epic].into_iter().enumerate() {
-            let count = self
-                .rt
-                .transfers
-                .iter()
-                .filter(|t| t.target.store() == store && self.show_download(t))
-                .count();
-            let x = n as f32 * (cw + 16.);
-            d = d.child(
-                panel(x, 115., cw, 115., 15.)
-                    .child(glyph(20., 32., store.icon(), 23., WHITE))
-                    .child(label(
-                        55.,
-                        32.,
-                        cw - 76.,
-                        format!("{}    ·    {count}", store.label()),
-                        19.,
-                        BOLD,
-                        WHITE,
-                    ))
-                    .child(btn(
-                        format!("queue-{n}"),
-                        17.,
-                        60.,
-                        cw - 85.,
-                        37.,
-                        if n == 0 {
-                            "Открыть загрузки Steam"
-                        } else {
-                            "Библиотека Epic Games"
-                        },
-                        "external",
-                        A::Ui(Cmd::DownloadClient(store, false)),
-                        cx,
-                    ))
-                    .child(btn(
-                        format!("options-{n}"),
-                        cw - 59.,
-                        60.,
-                        41.,
-                        37.,
-                        "",
-                        "gear",
-                        A::Ui(Cmd::DownloadClient(store, true)),
-                        cx,
-                    )),
-            );
+            .child(label(58., mid, w - 246., "Загрузки", 31., BOLD, WHITE))
+            .when_some(details, |header, line| header.child(line))
+            .child(btn(
+                "queue-settings",
+                w - 172.,
+                mid - 20.,
+                172.,
+                40.,
+                "Настройки",
+                "gear",
+                A::Ui(Cmd::SettingsTab(3)),
+                cx,
+            ));
+        if !self.rt.transfer_msg.is_empty() {
+            let message = &self.rt.transfer_msg;
+            let lines = product_page::lines(message, w, 15., REG, cx).max(1);
+            d = d.child(product_page::paragraph(message, w, 15., 22., lines, SOFT).top(px(y)));
+            y += lines as f32 * 22. + 18.;
         }
-        let info = if self.rt.transfer_msg.is_empty() {
-            "Скорость и прогресс рассчитываются по данным клиентов. Лимиты скорости настраиваются в каждом клиенте."
-        } else {
-            &self.rt.transfer_msg
-        };
-        d = d.child(label(0., 261., w, info.to_string(), 14., REG, SOFT));
-        let mut y = 306.;
         if self.rt.updater.state != crate::update::State::Off {
             d = d.child(self.app_update_panel(y, w, cx));
-            y += 88.;
+            y += 90.;
         }
-        for updates in [false, true] {
-            let mut heading = false;
-            for (n, t) in self.rt.transfers.iter().enumerate() {
-                if !self.show_download(t) || (t.phase == Phase::Update) != updates {
+        let mut policy_shown = false;
+        let empty_next = active > 0 && !tasks.iter().any(|(_, _, s)| *s != Section::Active);
+        for (group, title) in [
+            (Section::Next, "Далее"),
+            (Section::Scheduled, "Запланировано"),
+            (Section::Paused, "На паузе"),
+            (Section::Updates, "Доступные обновления"),
+        ] {
+            let count = tasks
+                .iter()
+                .filter(|(_, _, section)| *section == group)
+                .count();
+            if count == 0 && !(group == Section::Next && empty_next) {
+                continue;
+            }
+            let heading = format!("{title}  ·  {count}");
+            d = d.child(label(0., y + 15., w, heading, 22., BOLD, WHITE));
+            if !policy_shown && w > 594. {
+                policy_shown = true;
+                let policy = if self.rt.prefs.disable_update_scan {
+                    "Проверка отключена"
+                } else {
+                    self.rt.prefs.game_updates.label()
+                };
+                d = d.child(
+                    label(
+                        w - 264.,
+                        y + 15.,
+                        264.,
+                        format!("Обновления игр  ·  {policy}"),
+                        14.,
+                        MED,
+                        SOFT,
+                    )
+                    .text_right(),
+                );
+            }
+            y += 46.;
+            if count == 0 {
+                d = d.child(label(
+                    0.,
+                    y + 7.,
+                    w,
+                    "В очереди нет загрузок",
+                    15.,
+                    REG,
+                    MUTED,
+                ));
+                y += 28.;
+            }
+            for &(n, t, section) in &tasks {
+                if section != group {
                     continue;
                 }
-                if !heading {
-                    heading = true;
-                    d = d.child(label(
-                        0.,
-                        y,
-                        w,
-                        if updates {
-                            "Доступные обновления"
-                        } else {
-                            "Очередь"
-                        },
-                        22.,
-                        BOLD,
-                        WHITE,
-                    ));
-                    y += 34.;
-                }
+                let updates = t.phase == Phase::Update;
                 let i = self.download_game(t);
                 let pic = if w < 870. { 107. } else { 192. };
                 let title = i.map_or_else(|| t.title.clone(), |i| self.games[i].title.clone());
                 let mut row = panel(0., y, w, 126., 15.);
                 if let Some(i) = i {
-                    row = row.child(click(
+                    row = row.child(anchored_click(
                         format!("task-{i}-{n}"),
                         rect(10., 10., pic, 106.)
                             .rounded(px(11.))
                             .bg(rgb(HOVER))
-                            .child(picture(self.games[i].key, Small, pic, 106., 11.)),
+                            .child(picture(
+                                self.games[i].library_art(Small),
+                                Small,
+                                pic,
+                                106.,
+                                11.,
+                            )),
                         A::Go(P::Game(i)),
                         cx,
+                        Some([0., 0., pic, 106.]),
                     ));
                 } else {
                     row = row.child(glyph(
-                        10. + pic * 0.5,
-                        62.,
+                        10. + pic * 0.5 - 17.,
+                        63.,
                         t.target.store().icon(),
                         34.,
                         SOFT,
                     ));
                 }
                 let x = pic + 31.;
-                let inner = w - x - if updates { 205. } else { 180. };
-                row = row
-                    .child(label(x, 30., inner, title, 18., BOLD, WHITE))
-                    .child(glyph(x, 61., t.target.store().icon(), 16., MUTED));
-                let mut note = t.phase.label().to_string();
+                let managed = self.rt.installs.contains(&t.target);
+                let controllable = self.rt.installs.can_control(t) || updates;
+                let external = !controllable && !managed;
+                let inner = w - x - if controllable || external { 180. } else { 22. };
+                let local = LocalWork::for_transfer(t);
+                let progress = stage_progress(t);
+                let (done, total) = local.map_or_else(
+                    || t.display_counts(),
+                    |work| work.counts.unwrap_or_default(),
+                );
+                let kind = t.count_label(managed);
+                let busy = matches!(
+                    t.phase,
+                    Phase::Downloading | Phase::Staging | Phase::Waiting | Phase::Verifying
+                );
+                let (title_y, status_y) = if progress.is_some() {
+                    (24., 51.)
+                } else if busy {
+                    (32., 63.)
+                } else {
+                    (45., 80.)
+                };
+                let color = match t.phase {
+                    Phase::Paused | Phase::Queued => MUTED,
+                    Phase::Verifying | Phase::Staging => activity::FILES,
+                    _ => activity::NET,
+                };
+                let mut status = if self.transfer_pending(t) {
+                    "Подготовка".to_owned()
+                } else {
+                    self.rt.installs.label(t).to_owned()
+                };
                 if let Some(disk) = t.disk {
-                    note.push_str(&format!("  ·  Диск {disk}"));
+                    status.push_str(&format!("  ·  Диск {disk}"));
                 }
-                if let Some(value) = t.progress() {
-                    if updates && t.done == 0 {
-                        note.push_str(&format!("    ·    {}", bytes(t.total)));
-                    } else {
-                        note.push_str(&format!(
-                            "    ·    {:.1}%    ·    {} / {}",
-                            value * 100.,
-                            bytes(t.done),
-                            bytes(t.total)
-                        ));
-                    }
-                    if t.speed > 0 {
-                        let eta = t
-                            .eta()
-                            .map(|seconds| {
-                                if seconds >= 3600 {
-                                    format!(
-                                        "  ·  ≈ {} ч {} мин",
-                                        seconds / 3600,
-                                        seconds % 3600 / 60
+                if let Some(reason) = self.queued_reason(t) {
+                    status.push_str(&format!("  ·  {reason}"));
+                } else if let Some(stamp) = steam_schedule(t, now) {
+                    let when = stamp
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%d.%m в %H:%M")
+                        .to_string();
+                    status = format!("Steam  ·  {when}");
+                }
+                let mut title_w = inner;
+                if let Some(value) = progress {
+                    title_w -= 84.;
+                    row = row
+                        .child(
+                            label(x + title_w, title_y, 84., percent(value), 16., BOLD, color)
+                                .text_right(),
+                        )
+                        .child(
+                            rect(x, 74., inner, 6.)
+                                .rounded_full()
+                                .bg(rgb(0x424242))
+                                .when(value > 0., |bar| {
+                                    bar.child(
+                                        rect(0., 0., inner * value, 6.)
+                                            .rounded_full()
+                                            .bg(rgb(color)),
                                     )
-                                } else if seconds > 59 {
-                                    format!("  ·  ≈ {} мин", seconds / 60)
-                                } else {
-                                    format!("  ·  ≈ {seconds} с")
-                                }
-                            })
-                            .unwrap_or_default();
-                        row = row.child(label(
+                                }),
+                        )
+                        .child(label(
                             x,
-                            108.,
+                            101.,
                             inner,
-                            format!("{}/с{eta}", bytes(t.speed)),
-                            13.,
-                            MED,
-                            MUTED,
-                        ));
-                    }
-                    row = row.child(
-                        rect(x, 84., inner, 6.)
-                            .rounded_full()
-                            .bg(rgb(0x424242))
-                            .when(value > 0., |bar| {
-                                bar.child(
-                                    rect(0., 0., inner * value, 6.)
-                                        .rounded_full()
-                                        .bg(rgb(GREEN)),
-                                )
+                            local.and_then(|work| work.amount(false)).unwrap_or_else(|| {
+                                format!("{kind} · {} / {}", bytes(done), bytes(total))
                             }),
-                    );
-                }
-                if t.progress().is_none()
-                    && matches!(
-                        t.phase,
-                        Phase::Downloading | Phase::Staging | Phase::Waiting | Phase::Verifying
-                    )
-                {
-                    if t.total > 0 {
-                        note.push_str(&format!("  ·  {}", bytes(t.total)));
-                    }
-                    row = row.child(self.meter(inner, None).left(px(x)).top(px(84.)));
-                }
-                if let Some((done, total)) = t.staged.filter(|(done, total)| {
-                    *done > 0 && *total > 0 && t.phase == Phase::Downloading
-                }) {
-                    let value = (done as f32 / total as f32).clamp(0., 1.);
-                    let x2 = x + inner * 0.47;
-                    row = row.child(
-                        label(
-                            x2,
-                            108.,
-                            inner * 0.53,
-                            format!("Файлы · {:.1}%", value * 100.),
-                            12.,
+                            14.,
                             MED,
                             SOFT,
-                        )
-                        .text_align(TextAlign::Right),
-                    );
+                        ));
+                } else {
+                    if total > 0 {
+                        title_w -= 148.;
+                        row = row.child(
+                            label(
+                                x + title_w,
+                                title_y,
+                                148.,
+                                format!("{kind} · {}", bytes(total)),
+                                15.,
+                                MED,
+                                SOFT,
+                            )
+                            .text_right(),
+                        );
+                    }
+                    if busy {
+                        row = row.child(self.meter(inner, None).left(px(x)).top(px(92.)));
+                    }
                 }
-                row = row.child(label(x + 23., 61., inner - 23., note, 14., MED, SOFT));
-                if self.transfer_pending(t) {
-                    d = d.child(row.child(label(
-                        w - 178.,
-                        61.,
-                        158.,
-                        "Запрос отправлен",
-                        14.,
-                        MED,
-                        0x78bfff,
-                    )));
-                    y += 142.;
-                    continue;
-                }
-                if matches!(t.phase, Phase::Waiting | Phase::Staging | Phase::Verifying)
-                    || matches!(t.target, Target::Steam(_)) && t.phase == Phase::Downloading
-                {
+                let status_w = inner - 23.;
+                row = row
+                    .child(label(x, title_y, title_w, title, 18., BOLD, WHITE))
+                    .child(glyph(x, status_y, t.target.store().icon(), 16., MUTED))
+                    .child(label(x + 23., status_y, status_w, status, 14., MED, SOFT));
+                if !controllable {
+                    if external {
+                        row = row.child(
+                            label(
+                                w - 164.,
+                                63.,
+                                144.,
+                                format!("В {}", t.target.store().label()),
+                                14.,
+                                MED,
+                                MUTED,
+                            )
+                            .text_right(),
+                        );
+                    }
                     d = d.child(row);
                     y += 142.;
                     continue;
                 }
-                let (name, symbol) = t.command();
-                let command = Cmd::Transfer(n);
-                let update = if let Target::Steam(id) = t.target {
-                    (updates && id > 0).then_some(id)
-                } else {
-                    None
-                };
-                if let Some(id) = update {
-                    row = row.child(btn(
-                        format!("patch-play-{id}"),
-                        w - 188.,
-                        68.,
-                        168.,
-                        38.,
-                        "Обновить и играть",
-                        "play",
-                        A::Ui(Cmd::UpdateAndPlay(id)),
-                        cx,
-                    ));
-                }
-                if t.cancellable() {
+                let (name, symbol) = self.rt.installs.command(t);
+                let command = Cmd::Transfer(self.rt.transfer_key(n));
+                if managed {
                     row = row.child(btn(
                         format!("cancel-task-{n}"),
                         w - 158.,
@@ -381,24 +690,16 @@ impl Launcher {
                         38.,
                         "Отменить",
                         "x",
-                        A::Ui(Cmd::AskCancel(n)),
+                        A::Ui(Cmd::AskCancel(self.rt.transfer_key(n))),
                         cx,
                     ));
                 }
                 d = d.child(row.child(btn(
                     format!("transfer{n}"),
-                    if update.is_some() { w - 188. } else { w - 158. },
-                    if t.cancellable() || update.is_some() {
-                        20.
-                    } else {
-                        41.
-                    },
-                    if update.is_some() { 168. } else { 138. },
-                    if t.cancellable() || update.is_some() {
-                        38.
-                    } else {
-                        44.
-                    },
+                    w - 158.,
+                    if managed { 20. } else { 41. },
+                    138.,
+                    if managed { 38. } else { 44. },
                     name,
                     symbol,
                     A::Ui(command),
@@ -406,11 +707,14 @@ impl Launcher {
                 )));
                 y += 142.;
             }
-            if heading {
-                y += 24.;
-            }
+            y += 17.;
         }
-        if self.download_count() == 0 {
+        let finished = self.finished_downloads(now);
+        if !finished.is_empty() {
+            let (section, height) = self.download_history_view(w, &finished, cx);
+            d = d.child(section.top(px(y)));
+            y += height;
+        } else if tasks.is_empty() {
             d = d
                 .child(
                     label(
@@ -446,127 +750,14 @@ impl Launcher {
             .enumerate()
             .filter(|(_, g)| self.public_game(g))
             .collect();
-        let mut d = rect(0., 0., w, h)
-            .child(btn(
-                "profile-back",
-                0.,
-                43.,
-                42.,
-                39.,
-                "",
-                "left",
-                A::Back,
-                cx,
-            ))
-            .child(label(58., 61., w - 263., "Профиль DASH", 30., BOLD, WHITE))
-            .child(btn(
-                "accounts",
-                w - 186.,
-                43.,
-                186.,
-                40.,
-                "Подключения",
-                "gear",
-                A::Show(D::Profile),
-                cx,
-            ));
-        let top = games.iter().max_by_key(|(_, g)| g.time).map(|p| p.1);
-        let mut card = rect(0., 113., w, 202.)
-            .bg(rgb(PANEL))
-            .rounded(px(18.))
-            .overflow_hidden();
-        if let Some(g) = top.filter(|g| g.key != "custom") {
-            card = card
-                .child(picture(g.key, Small, w, 202., 18.).opacity(0.44))
-                .child(fade(w, 202., 90., 0x141414fa, 0x15151522, 0.9).rounded(px(18.)));
+        let (mut d, mut y) = self.profile_header(w, h, &games, cx);
+        if self.page != P::Showcase
+            || self.editor_open()
+            || self.wardrobe_open()
+            || self.rt.decorations.friend.is_some()
+        {
+            return (d, y);
         }
-        let mut avatar = rect(25., 26., 62., 62.)
-            .rounded_full()
-            .bg(rgb(HOVER))
-            .flex()
-            .items_center()
-            .justify_center();
-        avatar = if let Some(file) = &self.rt.avatar {
-            avatar.child(art::framed(img(file.clone()), 62., 62., 31.))
-        } else {
-            avatar.child(img("dash.svg").size(px(32.)))
-        };
-        card = card
-            .child(avatar)
-            .child(label(106., 56., w - 180., self.name(), 27., BOLD, WHITE));
-        let unlocked = games
-            .iter()
-            .filter_map(|(_, g)| g.trophies)
-            .map(|t| t.0)
-            .sum::<u32>();
-        let complete = games
-            .iter()
-            .filter(|(_, g)| g.trophies.is_some_and(|(n, m)| n == m && m > 0))
-            .count();
-        let columns = [
-            ("Игры", games.len().to_string()),
-            (
-                "Время в играх",
-                duration(games.iter().map(|(_, g)| g.time).sum()),
-            ),
-            ("Достижения", unlocked.to_string()),
-            ("На 100%", complete.to_string()),
-        ];
-        let col = (w - 50.) / 4.;
-        for (n, (title, value)) in columns.into_iter().enumerate() {
-            let x = 25. + col * n as f32;
-            card = card
-                .child(label(x, 122., col, title, 14., MED, SOFT))
-                .child(label(
-                    x,
-                    159.,
-                    col,
-                    value,
-                    if col < 190. { 18. } else { 23. },
-                    BOLD,
-                    WHITE,
-                ));
-        }
-        d = d.child(rounded_edges(card, w, 202., 18.));
-        let cw = (w - 16.) / 2.;
-        for (n, store) in [Store::Steam, Store::Epic].into_iter().enumerate() {
-            let count = games
-                .iter()
-                .filter(|(_, g)| g.available(Some(store), false))
-                .count();
-            let target = match store {
-                Store::Steam if self.rt.user != 0 => A::Ui(Cmd::OwnProfile),
-                Store::Epic if count > 0 => A::Ui(Cmd::External(Route::Games)),
-                _ => A::Show(D::Profile),
-            };
-            let row = rect((cw + 16.) * n as f32, 333., cw, 77.)
-                .rounded(px(12.))
-                .bg(rgb(PANEL))
-                .child(glyph(20., 38., store.icon(), 25., WHITE))
-                .child(label(61., 26., cw - 110., store.label(), 17., BOLD, WHITE))
-                .child(label(
-                    61.,
-                    52.,
-                    cw - 110.,
-                    format!(
-                        "{}   ·   {}",
-                        model::count(count),
-                        if n == 0 && self.rt.user != 0 {
-                            "Профиль Steam"
-                        } else if n == 1 && count > 0 {
-                            "Библиотека Epic"
-                        } else {
-                            "Подключения"
-                        }
-                    ),
-                    14.,
-                    REG,
-                    MUTED,
-                ))
-                .child(glyph(cw - 38., 38., "external", 17., SOFT));
-            d = d.child(click(format!("account-{n}"), row, target, cx).hover(|s| s.bg(rgb(HOVER))));
-        }
-        let mut y = 459.;
         let mut rare: Vec<_> = games
             .iter()
             .flat_map(|&(i, g)| {
@@ -577,7 +768,7 @@ impl Launcher {
             .collect();
         rare.sort_by(|a, b| a.2.total_cmp(&b.2));
         if !rare.is_empty() {
-            d=d.child(label(0.,y,w,"Редкие достижения Steam",22.,BOLD,WHITE)).child(label(0.,y+30.,w,"Среди полученных достижений в кэше Steam. Процент показывает долю игроков, открывших достижение.",14.,REG,MUTED));
+            d=d.child(label(0.,y,w,"Редкие достижения Steam",22.,BOLD,WHITE)).child(label(0.,y+30.,w,"Среди полученных достижений в играх из библиотеки. Процент показывает долю игроков, открывших достижение.",14.,REG,MUTED));
             y += 64.;
             let cols = if w > 1050. { 3 } else { 2 };
             let width = (w + 14.) / cols as f32 - 14.;

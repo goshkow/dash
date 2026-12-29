@@ -1,3 +1,6 @@
+mod artwork;
+mod components;
+mod launch;
 use super::pages::money;
 use super::*;
 
@@ -5,8 +8,11 @@ const W: f32 = 498.;
 const INNER: f32 = W - 56.;
 
 fn primary(y: f32, title: &str, a: A, cx: &mut Cx) -> Button {
+    primary_keyed("accept", y, title, a, cx)
+}
+fn primary_keyed(id: impl Into<SharedString>, y: f32, title: &str, a: A, cx: &mut Cx) -> Button {
     click(
-        "accept",
+        id,
         rect(28., y, INNER, 46.)
             .rounded(px(12.))
             .bg(rgb(WHITE))
@@ -96,7 +102,11 @@ impl Launcher {
                 rect(28., 178., INNER, 125.)
                     .rounded(px(12.))
                     .bg(rgb(0x303030))
-                    .child(rect(12., 10., 70., 105.).child(poster(g, 70., 105., 7.)))
+                    .child(rect(12., 10., 70., 105.).child(if g.owned {
+                        library_poster(g, 70., 105., 7.)
+                    } else {
+                        poster(g, 70., 105., 7.)
+                    }))
                     .child(label(
                         100.,
                         29.,
@@ -250,28 +260,214 @@ impl Launcher {
             .child(primary(362., button, A::Add, cx).when(placeholder, |e| e.opacity(0.45)))
     }
 
-    pub fn popup_view(&self, w: f32, h: f32, cx: &mut Cx) -> Div {
-        let (title, height) = match self.popup {
-            D::Choose(_, install) => (
-                if install {
-                    "Откуда установить?"
+    fn claim_content(&self, mut d: Div, ticket: u64, cx: &mut Cx) -> Div {
+        use crate::free_license::{Action, Stage};
+        let s = &self.rt.claim;
+        let command = |a| A::Ui(Cmd::FreeLicense(a));
+        d = d
+            .child(label(28., 88., INNER, s.title.clone(), 19., BOLD, WHITE))
+            .child(glyph(28., 116., "steam", 17., SOFT))
+            .child(label(
+                53.,
+                116.,
+                INNER - 25.,
+                s.price_caption(),
+                14.,
+                MED,
+                SOFT,
+            ));
+        let mut row = rect(28., 146., INNER, 72.)
+            .rounded(px(13.))
+            .bg(rgb(0x323232));
+        if let Some(owner) = s.owner() {
+            if let Some(card) = self
+                .rt
+                .account_cards()
+                .into_iter()
+                .find(|c| c.store == Store::Steam && c.slot == owner.slot)
+            {
+                row =
+                    row.child(rect(13., 13., 46., 46.).child(super::players::portrait(&card, 46.)));
+            } else {
+                row = row.child(glyph(24., 36., "steam", 24., WHITE));
+            }
+            let select = s.seats.len() > 1 && s.stage == Stage::Ready;
+            let name_w = INNER - if select { 173. } else { 90. };
+            row = row
+                .child(label(
+                    73.,
+                    25.,
+                    name_w,
+                    owner.name.clone(),
+                    16.,
+                    BOLD,
+                    WHITE,
+                ))
+                .child(label(
+                    73.,
+                    48.,
+                    name_w,
+                    format!("Steam ID  ·  {}", owner.steam),
+                    13.,
+                    REG,
+                    SOFT,
+                ));
+            if select {
+                row = row
+                    .child(round(
+                        "claim-prev",
+                        INNER - 91.,
+                        19.,
+                        34.,
+                        "left",
+                        command(Action::Next(ticket, false)),
+                        cx,
+                    ))
+                    .child(round(
+                        "claim-next",
+                        INNER - 47.,
+                        19.,
+                        34.,
+                        "right",
+                        command(Action::Next(ticket, true)),
+                        cx,
+                    ));
+            }
+        } else {
+            row = row.child(glyph(20., 36., "steam", 24., WHITE)).child(label(
+                58.,
+                36.,
+                INNER - 70.,
+                if s.stage == Stage::AlreadyOwned {
+                    "В библиотеке Steam"
                 } else {
-                    "Открыть версию игры"
+                    "Нужен аккаунт Steam"
                 },
-                267.,
-            ),
+                16.,
+                MED,
+                WHITE,
+            ));
+        }
+        let (text, action) = match s.stage {
+            Stage::Ready => ("Добавить в библиотеку", command(Action::Confirm(ticket))),
+            Stage::NeedsLogin => ("Выбрать аккаунт", A::Show(D::Players)),
+            Stage::Checking => ("Отменить", A::Dismiss),
+            Stage::Complete | Stage::AlreadyOwned => ("Готово", A::Dismiss),
+            _ => ("Закрыть", A::Dismiss),
+        };
+        let website = matches!(
+            s.stage,
+            Stage::Ready | Stage::NeedsLogin | Stage::Awaiting | Stage::Problem(_)
+        );
+        d = d
+            .child(row)
+            .child(
+                rect(28., 234., INNER, 42.).child(super::product_page::paragraph(
+                    s.stage.status(),
+                    INNER,
+                    15.,
+                    21.,
+                    2,
+                    SOFT,
+                )),
+            )
+            .child(primary_keyed(
+                format!("claim-accept-{ticket}"),
+                if website { 280. } else { 315. },
+                text,
+                action,
+                cx,
+            ));
+        if website {
+            d = d.child(
+                click(
+                    format!("claim-site-{ticket}"),
+                    rect(28., 333., INNER, 38.)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(font("Открыть страницу в Steam", 14., MED, SOFT)),
+                    command(Action::Website(ticket)),
+                    cx,
+                )
+                .hover(|el| el.bg(rgba(0xffffff0b)).rounded(px(10.))),
+            );
+        }
+        d
+    }
 
+    pub(crate) fn source_choice_scope(
+        &self,
+        i: usize,
+        n: usize,
+    ) -> Option<crate::install::play::Scope> {
+        let game = self.games.get(i)?;
+        if matches!(game.sources.get(n)?.target, Target::File(_)) && !Self::independent_file(game, n) {
+            return None;
+        }
+        self.play_scope(i, n)
+    }
+
+    fn source_choices(&self, i: usize) -> Vec<(Store, crate::install::play::Scope)> {
+        let mut choices = Vec::new();
+        let Some(game) = self.games.get(i) else {
+            return choices;
+        };
+        for store in [Store::Steam, Store::Epic] {
+            if let Some(scope) = game
+                .sources
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.target.store() == store)
+                .find_map(|(n, _)| self.source_choice_scope(i, n))
+            {
+                choices.push((store, scope));
+            }
+        }
+        for (n, source) in game.sources.iter().enumerate() {
+            if !matches!(source.target, Target::File(_)) {
+                continue;
+            }
+            if let Some(scope) = self.source_choice_scope(i, n) {
+                choices.push((Store::Local, scope));
+            }
+        }
+        choices
+    }
+
+    pub fn popup_view(&self, w: f32, h: f32, cx: &mut Cx) -> Div {
+        let mut management = Vec::new();
+        let mut folders = Vec::new();
+        let mut versions = Vec::new();
+        let (title, height) = match self.popup {
+            D::Choose(i, _) => {
+                versions = self.source_choices(i);
+                let rows = versions.len() as f32 * 58.;
+                ("Выберите источник", 166. + rows.min((h - 230.).max(58.)))
+            }
+
+            D::SteamMini => return self.community_profile_popup(w, h, cx),
+            D::Artwork => return self.artwork_popup(w, h, cx),
+            D::Cart => return self.cart_popup(w, h, cx),
             D::Settings => ("Настройки", 467.),
+            D::Players | D::SignOut(_) | D::Owners(_) | D::Balances => {
+                return self.player_picker(w, h, cx)
+            }
             D::Account => return self.account_menu(w, h, cx),
             D::Context(i) => return self.context_menu(i, w, h, cx),
             D::Filters => ("Фильтры библиотеки", 409.),
             D::Hidden => ("Скрытые игры", (h - 64.).min(520.)),
             D::Remove(_) => ("Удаление игры", 264.),
-            D::Profile if !self.demo => ("Мой профиль", 446.),
             D::Profile => ("Мой профиль", 411.),
             D::Add => ("Добавить игру", if self.demo { 436. } else { 492. }),
+            D::Social(view) => return self.social_popup(view, w, h, cx),
             D::Friend(i) => {
-                let person = &self.rt.contacts[i];
+                let Some(person) = self.rt.contacts.get(i) else {
+                    return div();
+                };
+                if person.store == Store::Epic {
+                    return self.epic_friend_popup(i, w, h, cx);
+                }
                 let profile = self
                     .rt
                     .profiles
@@ -287,9 +483,28 @@ impl Launcher {
                     }
                     None => 0.,
                 };
-                ("Профиль друга", 325. + extra)
+                let actions = if self.current_friend(person.store, person.id).is_some() {
+                    56.
+                } else {
+                    0.
+                };
+                ("Профиль друга", 325. + extra + actions)
             }
-            D::Manage(_) => ("Управление игрой", 371.),
+            D::Manage(i) => {
+                if self.games.get(i).is_none() {
+                    return div();
+                }
+                management = self.manage_rows(i);
+                let rows = (management.len() as f32 * 52.).min((h - 162.).max(52.));
+                ("Управление игрой", 130. + rows)
+            }
+            D::GameFolders(i) => {
+                folders = self.game_folders(i);
+                (
+                    "Открыть папку",
+                    130. + folders.len().clamp(1, 5) as f32 * 65.,
+                )
+            }
             D::Move(i) => (
                 if self.games[i].installed() {
                     "Перенести игру"
@@ -300,23 +515,52 @@ impl Launcher {
             ),
             D::Delete(_) => ("Удалить с диска?", 278.),
             D::Play(_) => ("Запуск игры", 319.),
+            D::LaunchOptions(_) => ("Параметры запуска", 456.),
 
             D::Albums(i) => return self.albums(i, w, h, cx),
             D::FolderContents(n) => return self.folder_contents(n, w, h, cx),
             D::NewShelf => return self.create_shelf(w, h, cx),
             D::Trophy(i, n) => return self.trophy_view(i, n, w, h, cx),
+            D::Connect(_) => ("Подключите аккаунт", 228.),
             D::Notice => ("Сообщение", 228.),
+            D::SteamSetup => ("Модуль Steam", 228.),
+            D::UpdatePolicy => ("Автообновление игр", 388.),
+            D::Languages(scope) => {
+                let base = if scope.game.is_some() { 242. } else { 189. };
+                let rows = (((h - 64.).min(594.) - base) / 48.).floor().max(3.);
+                ("Язык файлов Steam", base + rows * 48.)
+            }
+            D::FreeLicense(_) => ("Получить в Steam", 389.),
+            D::Components(i) => (
+                if self.install_plan(i).is_some_and(|plan| plan.change) {
+                    "Компоненты игры"
+                } else {
+                    "Состав установки"
+                },
+                self.components_height(i, h),
+            ),
             D::Prices(_) => ("Выберите магазин", 341.),
-            D::SteamConfirm(..) => ("Передать команду Steam?", 258.),
             D::CancelDownload => ("Отменить загрузку?", 268.),
             D::InstallDisk(i) => (
-                "Куда установить игру?",
+                if self.games[i].installed() {
+                    "Куда перенести игру?"
+                } else {
+                    "Куда установить игру?"
+                },
                 198. + (self.destinations(i).len() as f32 * 76.).min((h - 270.).max(76.)),
             ),
-            D::Sources(i) => (
-                "Свойства игры",
-                292. + (self.games[i].sources.len() as f32 * 52.).min((h - 360.).clamp(52., 312.)),
-            ),
+            D::Sources(i) => {
+                let base = if self.language_scope(i).is_some() {
+                    344.
+                } else {
+                    292.
+                };
+                (
+                    "Свойства игры",
+                    base + (self.games[i].sources.len() as f32 * 52.)
+                        .min((h - base - 68.).clamp(52., 312.)),
+                )
+            }
             D::None => return div(),
         };
         let scrim = click(
@@ -326,57 +570,192 @@ impl Launcher {
             cx,
         )
         .cursor_default();
+        let artwork_game = self.artwork_properties_game();
+        let artwork_width = 134.;
+        let artwork_x = W - 60. - 8. - artwork_width;
+        let title_width = if artwork_game.is_some() {
+            artwork_x - 28. - 8.
+        } else if matches!(self.popup, D::Friend(_)) {
+            INNER - 128.
+        } else {
+            INNER - 40.
+        };
         let mut d = panel((w - W) / 2., (h - height) / 2., W, height, 21.)
             .occlude()
             .bg(rgb(0x242424))
             .border_color(rgb(0x414141))
-            .child(label(28., 39., INNER - 40., title, 24., BOLD, WHITE))
+            .child(label(28., 39., title_width, title, 24., BOLD, WHITE))
             .child(round("cancel", W - 60., 20., 34., "x", A::Dismiss, cx));
+        if let Some(i) = artwork_game {
+            let pill = rect(artwork_x, 20., artwork_width, 34.)
+                .rounded_full()
+                .bg(rgba(0xffffff1c))
+                .border_1()
+                .border_color(rgba(0xffffff23))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(7.))
+                .child(icon("camera", 16., WHITE))
+                .child(font("Оформление", 14., MED, WHITE));
+            d = d.child(
+                click(
+                    format!("game-artwork-{i}"),
+                    pill,
+                    A::Artwork(crate::artwork::Edit::Open(i)),
+                    cx,
+                )
+                .hover(|el| el.bg(rgba(0xffffff38))),
+            );
+        }
         d = match self.popup {
-            D::SteamConfirm(id, request) => {
-                let title = self
-                    .rt
-                    .transfers
-                    .iter()
-                    .find(|t| t.target == Target::Steam(id))
-                    .map(|t| t.title.clone())
-                    .or_else(|| {
-                        self.games
-                            .iter()
-                            .find(|g| g.steam == id)
-                            .map(|g| g.title.clone())
-                    })
-                    .unwrap_or_else(|| format!("Steam #{id}"));
-                let action = match request {
-                    SteamRequest::Update => "Обновить",
-                    SteamRequest::Play => "Обновить и играть",
-                    SteamRequest::Install(_) => "Установить",
-                };
-                d.child(line(85., format!("{action} · {title}")))
-                    .child(line(119., "Steam может показать своё окно."))
-                    .child(line(144., "Выбор можно изменить в настройках DASH."))
-                    .child(btn(
-                        "steam-once",
+            D::LaunchOptions(scope) => self.play_panel(d, scope, cx),
+            D::Languages(scope) => {
+                use crate::install::language::LANGUAGES;
+                let prefs = &self.rt.prefs;
+                let app = scope.game.map(|(_, id)| id);
+                let use_default = app.is_some_and(|id| !prefs.steam_files_custom(id));
+                let (code, name) = self.scope_language(scope);
+                let context = scope
+                    .game
+                    .and_then(|(i, _)| self.games.get(i))
+                    .map_or("Вся библиотека", |g| g.title.as_str());
+                d = d
+                    .child(label(
                         28.,
-                        183.,
-                        INNER * 0.43,
-                        46.,
-                        "Один раз",
-                        "",
-                        A::Ui(Cmd::ConfirmSteam(false)),
-                        cx,
+                        79.,
+                        INNER - 120.,
+                        format!("{context}  ·  {name}"),
+                        15.,
+                        REG,
+                        SOFT,
                     ))
-                    .child(btn(
-                        "steam-remember",
-                        28. + INNER * 0.46,
-                        183.,
-                        INNER * 0.54,
-                        46.,
-                        "Разрешить всегда",
-                        "check",
-                        A::Ui(Cmd::ConfirmSteam(true)),
-                        cx,
+                    .child(
+                        label(
+                            28. + INNER - 116.,
+                            79.,
+                            95.,
+                            format!("Языков · {}", LANGUAGES.len()),
+                            14.,
+                            MED,
+                            MUTED,
+                        )
+                        .text_align(TextAlign::Right),
+                    )
+                    .child(glyph(28. + INNER - 17., 79., "down", 15., MUTED));
+                let list_top = if app.is_some() {
+                    let mut row = rect(28., 104., INNER, 43.)
+                        .rounded(px(11.))
+                        .bg(rgb(if use_default { 0x414141 } else { 0x303030 }))
+                        .child(label(
+                            14.,
+                            21.,
+                            INNER - 62.,
+                            self.scope_language_label(scope),
+                            15.,
+                            MED,
+                            WHITE,
+                        ));
+                    if use_default {
+                        row = row.child(glyph(INNER - 34., 21., "check", 17., WHITE));
+                    }
+                    d = d.child(
+                        click(
+                            "default-game-language",
+                            row,
+                            A::Ui(Cmd::InstallLanguage(scope, None)),
+                            cx,
+                        )
+                        .hover(|e| e.bg(rgb(0x484848))),
+                    );
+                    157.
+                } else {
+                    104.
+                };
+                let mut list = div()
+                    .id("steam-file-languages")
+                    .absolute()
+                    .top(px(list_top))
+                    .left(px(28.))
+                    .w(px(INNER))
+                    .h(px(height - list_top - 85.))
+                    .overflow_y_scroll();
+                let cell = (INNER - 10.) / 2.;
+                for pair in LANGUAGES.chunks(2) {
+                    let mut line = div().relative().w(px(INNER)).h(px(48.));
+                    for (n, &(id, title)) in pair.iter().enumerate() {
+                        let chosen = code == id && !use_default;
+                        let mut row = rect(n as f32 * (cell + 10.), 0., cell, 41.)
+                            .rounded(px(10.))
+                            .bg(rgb(if chosen { 0xececec } else { 0x303030 }))
+                            .child(label(
+                                14.,
+                                20.,
+                                cell - if chosen { 46. } else { 22. },
+                                title,
+                                15.,
+                                MED,
+                                if chosen { BG } else { WHITE },
+                            ));
+                        if chosen {
+                            row = row.child(glyph(cell - 29., 21., "check", 16., BG));
+                        }
+                        line = line.child(
+                            click(
+                                format!("steam-file-{id}"),
+                                row,
+                                A::Ui(Cmd::InstallLanguage(scope, Some(id))),
+                                cx,
+                            )
+                            .hover(move |e| e.bg(rgb(if chosen { WHITE } else { 0x444444 }))),
+                        );
+                    }
+                    list = list.child(line);
+                }
+                d.child(list)
+                    .child(line(
+                        height - 54.,
+                        "Применится при установке, обновлении или проверке.",
                     ))
+                    .child(line(
+                        height - 31.,
+                        "Если перевода нет, DASH поищет английские файлы.",
+                    ))
+            }
+            D::UpdatePolicy => {
+                use crate::install::UpdatePolicy::*;
+                for (n, (mode, desc)) in [
+                    (Manual, "Только после нажатия «Обновить»"),
+                    (Favorites, "Только игры, отмеченные сердцем"),
+                    (All, "Все подходящие игры Steam и Epic Games"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let chosen = self.rt.prefs.game_updates == mode;
+                    let mut row = rect(28., 78. + n as f32 * 76., INNER, 68.)
+                        .rounded(px(12.))
+                        .bg(rgb(if chosen { 0x393939 } else { 0x2d2d2d }))
+                        .child(label(16., 21., INNER - 62., mode.label(), 16., BOLD, WHITE))
+                        .child(label(16., 46., INNER - 42., desc, 14., REG, SOFT));
+                    if chosen {
+                        row = row.child(glyph(INNER - 37., 34., "check", 19., WHITE));
+                    }
+                    d = d.child(
+                        click(
+                            format!("update-mode-{n}"),
+                            row,
+                            A::Ui(Cmd::UpdatePolicy(mode)),
+                            cx,
+                        )
+                        .hover(|e| e.bg(rgb(0x424242))),
+                    );
+                }
+                d.child(line(
+                    326.,
+                    "DASH учитывает расписание и обновляет только игры",
+                ))
+                .child(line(350., "с проверенными файлами и известным владельцем."))
             }
             D::CancelDownload => {
                 let title = self
@@ -386,7 +765,7 @@ impl Launcher {
                     .map(|(_, title)| title.clone())
                     .unwrap_or_default();
                 d.child(line(86., title))
-                    .child(line(121., "Клиент может запросить подтверждение."))
+                    .child(line(121., "Скачанные файлы сохранятся для продолжения."))
                     .child(btn(
                         "keep-download",
                         28.,
@@ -410,9 +789,10 @@ impl Launcher {
                         cx,
                     ))
             }
+            D::Components(i) => self.components_panel(d, i, height, cx),
             D::InstallDisk(i) => {
                 let mut list = div()
-                    .id("steam-folders")
+                    .id("dash-folders")
                     .absolute()
                     .top(px(110.))
                     .left(px(28.))
@@ -451,7 +831,7 @@ impl Launcher {
                                 163.,
                                 22.,
                                 INNER - 208.,
-                                format!("Свободно {:.1} ГБ", *free as f64 / 1073741824.),
+                                format!("Свободно {}", crate::library::downloads::bytes(*free)),
                                 14.,
                                 MED,
                                 SOFT,
@@ -461,7 +841,7 @@ impl Launcher {
                         .child(glyph(INNER - 30., 34., "right", 16., SOFT));
                     list = list.child(
                         click(
-                            format!("steam-drive-{disk}"),
+                            format!("dash-drive-{disk}"),
                             row,
                             A::Ui(Cmd::InstallDisk(i, disk)),
                             cx,
@@ -471,44 +851,94 @@ impl Launcher {
                 }
                 d.child(line(82., self.games[i].title.clone()))
                     .child(list)
-                    .child(line(
-                        height - 59.,
-                        if self.games[i].store == Store::Steam {
-                            "Папки библиотек Steam"
-                        } else {
-                            "Диски с играми · Epic Games"
-                        },
-                    ))
+                    .child(line(height - 59., "Папки DASH"))
                     .child(line(
                         height - 34.,
-                        "Проверьте диск и подтвердите установку в клиенте.",
+                        if self.games[i].installed() {
+                            "Сохранения и моды останутся в прежней папке."
+                        } else {
+                            "Выберите диск для установки игры."
+                        },
                     ))
             }
+            D::Choose(..) if versions.is_empty() => {
+                d.child(line(85., "Библиотека изменилась. Выберите игру заново."))
+            }
             D::Choose(i, install) => {
+                use super::home::GameAccess;
                 let game = &self.games[i];
                 d = d.child(line(85., game.title.clone()));
-                for (j, store) in [Store::Steam, Store::Epic].into_iter().enumerate() {
-                    if let Some(n) = game.sources.iter().position(|s| s.target.store() == store) {
-                        d = d.child(btn(
-                            format!("choose-{j}"),
-                            28.,
-                            119. + j as f32 * 58.,
-                            INNER,
-                            48.,
-                            store.label(),
-                            store.icon(),
-                            A::Ui(Cmd::SelectSource(i, n, install)),
-                            cx,
-                        ));
-                    }
+                let mut list = div()
+                    .id("choose-sources")
+                    .absolute()
+                    .left(px(28.))
+                    .top(px(119.))
+                    .w(px(INNER))
+                    .h(px(height - 166.))
+                    .overflow_y_scroll();
+                for (j, (store, scope)) in versions.into_iter().enumerate() {
+                    let source = &game.sources[scope.source];
+                    let detail = match self.installed_source_access(source) {
+                        GameAccess::Missing(_) | GameAccess::Retry => "Нет подтверждённой лицензии",
+                        GameAccess::SignIn(_) => "Нужен вход",
+                        GameAccess::Checking => "Проверка лицензии",
+                        _ if self.needs_repair(source) => "Нужна проверка",
+                        _ if source.dir.as_os_str().is_empty() && install => "Установить",
+                        _ if source.dir.as_os_str().is_empty() => "Не установлена",
+                        _ if install => "Играть",
+                        _ => "Установлена",
+                    };
+                    let action = A::Ui(Cmd::SelectSource(i, scope.source, install));
+                    let button = rect(0., 0., INNER, 48.)
+                        .rounded(px(10.))
+                        .bg(rgb(0x313131))
+                        .child(glyph(16., 24., store.icon(), 19., WHITE));
+                    let (button, right) = if let Target::File(path) = &source.target {
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        let title = format!("Локальная · {file}");
+                        let dir = source.dir.display().to_string();
+                        (
+                            button
+                                .child(label(45., 14., INNER - 172., title, 14., MED, WHITE))
+                                .child(label(45., 33., INNER - 172., dir, 12., REG, SOFT)),
+                            INNER - 115.,
+                        )
+                    } else {
+                        (
+                            button.child(label(45., 24., 124., store.label(), 15., MED, WHITE)),
+                            169.,
+                        )
+                    };
+                    let button = button.child(
+                        label(right, 24., INNER - right - 16., detail, 14., REG, SOFT)
+                            .text_align(TextAlign::Right),
+                    );
+                    let button = bound_click(
+                        format!("choose-{j}"),
+                        button,
+                        action,
+                        cx,
+                        None,
+                        move |app| {
+                            app.source_choices(i)
+                                .contains(&(store, scope))
+                                .then_some(action)
+                        },
+                    )
+                    .hover(|el| el.bg(rgb(0x414141)));
+                    list = list.child(div().relative().w(px(INNER)).h(px(58.)).child(button));
                 }
-                d
+                d.child(list).child(line(
+                    height - 27.,
+                    "Источник можно сменить в свойствах игры.",
+                ))
             }
+            D::FreeLicense(ticket) => self.claim_content(d, ticket, cx),
             D::Prices(i) => {
                 let g = &self.games[i];
                 let (steam_id, epic) = self.stores(i);
                 let prices = self.product_prices(i);
-                let (best, _) = self.rt.rates.compare(&prices);
+                let (best, _) = self.rt.rates.compare(&prices, self.region);
                 let best = best.map(|j| prices[j].0);
                 let value = prices
                     .iter()
@@ -535,7 +965,7 @@ impl Launcher {
                         click(
                             "check-steam",
                             offer(122., Store::Steam, value),
-                            A::Ui(Cmd::Link(steam_id, Link::Store)),
+                            A::Ui(self.steam_offer_cmd(i, steam_id)),
                             cx,
                         )
                         .hover(|s| s.opacity(0.86)),
@@ -550,26 +980,17 @@ impl Launcher {
                         },
                     ));
                 }
-                let free = self
-                    .rt
-                    .shop
-                    .as_ref()
-                    .filter(|s| s.region == self.region)
-                    .and_then(|s| {
-                        s.epic
-                            .iter()
-                            .position(|o| o.ends > library::now() && g.matches_name(&o.title))
-                    });
+                let free = self.epic_giveaway(i);
                 d.child(
-                    click(
-                        "check-epic",
+                    self.shop_click(
+                        format!("check-epic-{i}"),
                         offer(
                             198.,
                             Store::Epic,
                             if free.is_some() {
                                 "Бесплатно".into()
                             } else {
-                                self.epic_price(&g.title)
+                                self.game_epic_price(i)
                                     .unwrap_or(if epic {
                                         "Уточнить цену"
                                     } else {
@@ -587,6 +1008,28 @@ impl Launcher {
                 )
                 .child(line(296., "Итоговую цену и регион определяет магазин."))
             }
+            D::Connect(store) => d
+                .child(
+                    rect(28., 80., INNER, 64.)
+                        .text_size(px(16.))
+                        .child(self.connect_message(store)),
+                )
+                .child(primary(
+                    155.,
+                    &format!("Подключить {}", store.label()),
+                    A::Ui(Cmd::AddAccount(store)),
+                    cx,
+                )),
+            D::SteamSetup => d
+                .child(
+                    rect(28., 80., INNER, 64.)
+                        .text_size(px(16.))
+                        .child(display_text(self.rt.steam_setup_label.clone())),
+                )
+                .when_some(self.rt.steam_setup_fraction, |d, ratio| {
+                    d.child(navigation_meter(28., 134., INNER, ratio))
+                })
+                .child(primary(155., "Продолжить в фоне", A::Dismiss, cx)),
             D::Notice => d
                 .child(
                     rect(28., 80., INNER, 64.)
@@ -598,19 +1041,25 @@ impl Launcher {
                 let g = &self.games[i];
                 d = d
                     .child(line(83., g.title.clone()))
-                    .child(line(111., "Выберите источник для запуска"));
+                    .child(line(111., "Источник и параметры запуска"));
                 let mut sources = div()
                     .id("launch-sources")
                     .absolute()
                     .top(px(137.))
                     .left(px(28.))
                     .w(px(INNER))
-                    .h(px(height - 292.))
+                    .h(px(height
+                        - if self.language_scope(i).is_some() {
+                            344.
+                        } else {
+                            292.
+                        }))
                     .overflow_y_scroll();
                 for (n, source) in g.sources.iter().enumerate() {
                     let name = match &source.target {
                         Target::Steam(_) => "Steam".into(),
                         Target::Epic(_) => "Epic Games".into(),
+                        Target::Xbox(_) => "Xbox".into(),
                         Target::File(file) => file
                             .file_name()
                             .unwrap_or_default()
@@ -622,154 +1071,147 @@ impl Launcher {
                     } else {
                         source.dir.display().to_string()
                     };
+                    #[cfg(feature = "previews")]
+                    let detail = if n == 0 && self.snapshot.as_deref() == Some("game-properties") {
+                        r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077".to_owned()
+                    } else {
+                        detail
+                    };
+                    let scope = self.play_scope(i, n);
+                    let parts = self.can_change_components(i, n);
+                    let right = if scope.is_some() { INNER - 136. } else { INNER };
+                    let width = if parts { right - 126. } else { right };
+                    let source_button = click(
+                        format!("src{n}"),
+                        rect(0., 0., width, 47.)
+                            .rounded(px(10.))
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(if n == 0 { 0x555555 } else { 0x303030 }))
+                            .child(glyph(
+                                14.,
+                                23.,
+                                if n == 0 { "check" } else { "play" },
+                                17.,
+                                WHITE,
+                            ))
+                            .child(label(44., 14., width - 56., name, 14., MED, WHITE))
+                            .child(label(44., 33., width - 56., detail, 12., REG, SOFT)),
+                        A::Ui(Cmd::Primary(i, n)),
+                        cx,
+                    )
+                    .hover(|s| s.bg(rgb(HOVER)));
                     sources = sources.child(
-                        click(
-                            format!("src{n}"),
-                            div()
-                                .relative()
-                                .w(px(INNER))
-                                .h(px(47.))
-                                .mb(px(5.))
-                                .rounded(px(9.))
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(0x303030))
-                                .child(glyph(
-                                    14.,
-                                    23.,
-                                    if n == 0 { "check" } else { "play" },
-                                    17.,
-                                    WHITE,
+                        div()
+                            .relative()
+                            .w(px(INNER))
+                            .h(px(52.))
+                            .child(source_button)
+                            .when(parts, |d| {
+                                d.child(btn(
+                                    format!("source-components{n}"),
+                                    width + 6.,
+                                    0.,
+                                    120.,
+                                    47.,
+                                    "Компоненты",
+                                    "",
+                                    A::Ui(Cmd::ManageComponents(i, n)),
+                                    cx,
                                 ))
-                                .child(label(48., 23., 121., name, 15., MED, WHITE))
-                                .child(label(174., 23., INNER - 189., detail, 13., REG, SOFT)),
-                            A::Ui(Cmd::Primary(i, n)),
+                            })
+                            .when_some(scope, |d, scope| {
+                                d.child(btn(
+                                    format!("play-settings{n}"),
+                                    right + 6.,
+                                    0.,
+                                    130.,
+                                    47.,
+                                    "Параметры",
+                                    "gear",
+                                    A::Launch(scope, crate::install::play::Edit::Open),
+                                    cx,
+                                ))
+                            }),
+                    );
+                }
+                d = d.child(sources);
+                if let Some(scope) = self.language_scope(i) {
+                    let value = self.scope_language(scope).1;
+                    d = d.child(
+                        click(
+                            "game-file-language",
+                            rect(28., height - 198., INNER, 45.)
+                                .rounded(px(10.))
+                                .bg(rgb(0x303030))
+                                .child(label(14., 22., 195., "Язык файлов Steam", 15., MED, WHITE))
+                                .child(
+                                    label(201., 22., INNER - 243., value, 15., REG, SOFT)
+                                        .text_align(TextAlign::Right),
+                                )
+                                .child(glyph(INNER - 29., 22., "right", 16., SOFT)),
+                            A::Show(D::Languages(scope)),
                             cx,
                         )
                         .hover(|e| e.bg(rgb(HOVER))),
                     );
                 }
-                d = d.child(sources);
-                if g.store == Store::Local {
-                    d.child(line(height - 115., "Файлы игры останутся на компьютере."))
-                        .child(primary(
-                            height - 79.,
-                            "Убрать ярлык из библиотеки",
-                            A::Ui(Cmd::Forget(i)),
-                            cx,
-                        ))
+                let local = g.store == Store::Local;
+                let (title, icon, action) = if local {
+                    d = d.child(line(height - 115., "Файлы игры останутся на компьютере."));
+                    ("Убрать ярлык", "bin", A::Ui(Cmd::Forget(i)))
                 } else {
-                    d.child(line(
-                        height - 115.,
-                        "Для переноса или удаления откройте клиент игры.",
-                    ))
-                    .child(primary(
+                    if self.needs_update_check(i) && self.update_setting(i).is_some() {
+                        d = d
+                            .child(line(
+                                height - 125.,
+                                "Для автообновления выберите «Проверить файлы»",
+                            ))
+                            .child(line(height - 103., "в меню игры."));
+                    } else if let Some((token, key)) = self.update_setting(i) {
+                        d = d.child(toggle(
+                            "auto-update-game",
+                            height - 145.,
+                            "Обновлять автоматически",
+                            !self.rt.prefs.manual_updates.contains(&key),
+                            A::Ui(Cmd::AutoGame(i, token)),
+                            cx,
+                        ));
+                    } else {
+                        d = d.child(line(
+                            height - 115.,
+                            "Для запуска используется выбранная копия игры.",
+                        ));
+                    }
+                    ("Хранилище", "disk", A::Go(P::Storage))
+                };
+                if let Some(folder) = self.folder_shortcut(i) {
+                    let width = (INNER - 10.) / 2.;
+                    d.child(btn(
+                        "game-folder",
+                        28.,
                         height - 79.,
-                        if g.store == Store::Steam {
-                            "Хранилище Steam"
-                        } else {
-                            "Библиотека Epic Games"
-                        },
-                        A::Ui(Cmd::External(Route::Storage(i))),
+                        width,
+                        46.,
+                        "Открыть папку",
+                        "folder",
+                        folder,
                         cx,
                     ))
+                    .child(btn(
+                        "game-disk",
+                        38. + width,
+                        height - 79.,
+                        width,
+                        46.,
+                        title,
+                        icon,
+                        action,
+                        cx,
+                    ))
+                } else {
+                    d.child(primary(height - 79., title, action, cx))
                 }
-            }
-            D::Profile if !self.demo => {
-                d = d.child(line(80., self.name()));
-                for (n, store) in [Store::Steam, Store::Epic].into_iter().enumerate() {
-                    let count = self
-                        .games
-                        .iter()
-                        .filter(|g| self.visible(g) && g.available(Some(store), false))
-                        .count();
-                    let installed = self
-                        .games
-                        .iter()
-                        .filter(|g| self.visible(g) && g.available(Some(store), true))
-                        .count();
-                    let live = if store == Store::Steam {
-                        self.rt.live
-                    } else {
-                        self.rt.epic_live
-                    };
-                    let description = if self.rt.loading {
-                        "Сканирование…".into()
-                    } else if count > 0 {
-                        format!("{} · установлено {installed}", model::count(count))
-                    } else {
-                        "Игры не найдены".into()
-                    };
-                    let row = rect(28., 107. + n as f32 * 82., INNER, 73.)
-                        .rounded(px(12.))
-                        .bg(rgb(0x303030))
-                        .child(glyph(16., 36., store.icon(), 28., WHITE))
-                        .child(label(57., 24., 180., store.label(), 17., MED, WHITE))
-                        .child(label(57., 49., 215., description, 13.5, REG, SOFT))
-                        .child(
-                            label(
-                                245.,
-                                24.,
-                                180.,
-                                self.rt.social_status(store),
-                                13.,
-                                MED,
-                                if live { GREEN } else { MUTED },
-                            )
-                            .text_align(TextAlign::Right),
-                        );
-                    d = d.child(row);
-                }
-                let connect = self.rt.epic_enabled && !self.rt.epic_live;
-                d.child(btn(
-                    "steam-friends",
-                    28.,
-                    279.,
-                    213.,
-                    40.,
-                    "Друзья Steam",
-                    "people",
-                    A::Ui(Cmd::External(Route::Friends)),
-                    cx,
-                ))
-                .child(btn(
-                    "epic-games",
-                    251.,
-                    279.,
-                    219.,
-                    40.,
-                    if self.rt.epic_busy {
-                        "Подключаемся…"
-                    } else if connect {
-                        "Войти через Epic"
-                    } else {
-                        "Библиотека Epic"
-                    },
-                    "epic",
-                    A::Ui(if connect {
-                        Cmd::ConnectEpic
-                    } else {
-                        Cmd::External(Route::Games)
-                    }),
-                    cx,
-                ))
-                .child(btn(
-                    "key",
-                    28.,
-                    327.,
-                    INNER,
-                    38.,
-                    "Ключ Steam Web API",
-                    "steam",
-                    A::Ui(Cmd::External(Route::Key)),
-                    cx,
-                ))
-                .child(primary(
-                    378.,
-                    "Обновить библиотеку  ·  F5",
-                    A::Ui(Cmd::Sync),
-                    cx,
-                ))
             }
             D::Settings => d
                 .child(line(80., "Оформление и прокрутка"))
@@ -803,7 +1245,7 @@ impl Launcher {
                             .1
                     ),
                     "home",
-                    A::Ui(Cmd::StartPage),
+                    A::Ui(Cmd::StartPage(true)),
                     cx,
                 ))
                 .child(btn(
@@ -928,16 +1370,13 @@ impl Launcher {
             }
             D::Remove(i) => {
                 let g = &self.games[i];
-                let (help, button) = match g.store {
-                    Store::Local => ("Файлы игры останутся на компьютере.", "Убрать ярлык"),
-                    Store::Epic => (
-                        "В Epic откройте меню игры и выберите «Удалить».",
-                        "Открыть библиотеку Epic",
-                    ),
-                    Store::Steam => (
-                        "Подтвердите удаление игры в клиенте Steam.",
-                        "Продолжить в Steam",
-                    ),
+                let (help, button) = if g.store == Store::Local {
+                    ("Файлы игры останутся на компьютере.", "Убрать ярлык")
+                } else {
+                    (
+                        "DASH сохранит изменённые файлы и сохранения.",
+                        "Удалить файлы игры",
+                    )
                 };
                 d.child(line(91., g.title.clone()))
                     .child(line(136., help))
@@ -987,13 +1426,61 @@ impl Launcher {
             D::Add => self.add_popup(d, cx),
             D::Friend(i) => {
                 let f = &self.rt.contacts[i];
+                let alias = (f.store == Store::Steam)
+                    .then(|| self.steam_alias(f.id))
+                    .flatten();
+                let service = match alias.as_deref() {
+                    Some(value) if !value.is_empty() => format!("Steam  ·  {value}"),
+                    _ => f.store.label().to_string(),
+                };
                 d = d
-                    .child(rect(28., 74., 62., 62.).child(self.avatar(i, 62., true)))
-                    .child(label(110., 91., 260., f.name.clone(), 21., BOLD, WHITE))
+                    .children(self.friend_profile_controls(i, W - 104., 19., cx))
+                    .child(
+                        rect(28., 74., 62., 62.).child(
+                            self.steam_portrait(f.linked_steam.unwrap_or(f.id), 62.)
+                                .unwrap_or_else(|| self.avatar(i, 62., true)),
+                        ),
+                    )
+                    .child(label(110., 91., 226., f.name.clone(), 21., BOLD, WHITE))
                     .child(glyph(110., 122., f.store.icon(), 17., SOFT))
-                    .child(label(136., 122., 240., f.store.label(), 15., REG, SOFT));
+                    .child(label(136., 122., 199., service, 15., REG, SOFT));
                 let (status, color) = self.contact_status(i);
-                d = d.child(label(28., 175., INNER, status, 16., MED, color));
+                let width = if alias.is_some() { INNER - 132. } else { INNER };
+                d = d.child(label(28., 175., width, status, 16., MED, color));
+                if let (Some(_), Some(owner)) = (alias, self.rt.steam.id) {
+                    d = d.child(btn(
+                        "friend-steam-alias",
+                        W - 150.,
+                        137.,
+                        122.,
+                        36.,
+                        "Псевдоним",
+                        "",
+                        A::Ui(Cmd::Social(crate::social_actions::Action::SteamAlias(
+                            owner,
+                            f.id,
+                            self.rt.steam.generation,
+                        ))),
+                        cx,
+                    ));
+                }
+                if f.store != Store::Local {
+                    let id = if self.demo && f.id == 0 {
+                        i as u64 + 1
+                    } else {
+                        f.id
+                    };
+                    d = d.child(chip(
+                        "friend-message",
+                        W - 150.,
+                        84.,
+                        122.,
+                        "Написать",
+                        true,
+                        A::Ui(Cmd::Message(f.store, id)),
+                        cx,
+                    ));
+                }
                 let steam = f.store == Store::Steam || f.linked_steam.is_some();
                 let key = f.linked_steam.unwrap_or(f.id);
                 if let Some(info) = self.rt.profiles.get(&key) {
@@ -1015,7 +1502,7 @@ impl Launcher {
                                     60.,
                                     "",
                                     "",
-                                    A::Ui(Cmd::External(Route::Steam(*id))),
+                                    A::Ui(Cmd::Product(Product::Steam(*id))),
                                     cx,
                                 )
                                 .child(
@@ -1029,6 +1516,38 @@ impl Launcher {
                     } else {
                         d = d.child(self.loading_rows(28., 232., INNER, 1));
                     }
+                }
+                if self.current_friend(f.store, f.id).is_some() {
+                    use crate::social_actions::Action;
+                    let lobby = f.store == Store::Steam;
+                    if lobby {
+                        d = d.child(btn(
+                            "friend-lobby",
+                            28.,
+                            height - 132.,
+                            212.,
+                            45.,
+                            "Пригласить в лобби",
+                            "game",
+                            A::Ui(Cmd::Social(Action::Lobby(f.id))),
+                            cx,
+                        ));
+                    }
+                    d = d.child(btn(
+                        "friend-remove",
+                        if lobby { 251. } else { 28. },
+                        height - 132.,
+                        if lobby { 219. } else { INNER },
+                        45.,
+                        "Удалить из друзей",
+                        "",
+                        A::Ui(Cmd::Social(Action::Review(
+                            f.store,
+                            f.id,
+                            dash_cm::FriendAction::Remove,
+                        ))),
+                        cx,
+                    ));
                 }
                 if let Some(id) = self.contact_game(i) {
                     let g = &self.games[id];
@@ -1058,7 +1577,7 @@ impl Launcher {
                             45.,
                             "Профиль Steam",
                             "steam",
-                            A::Ui(Cmd::External(Route::Community(i))),
+                            A::Ui(Cmd::ProfileAction(9)),
                             cx,
                         ))
                     } else {
@@ -1075,54 +1594,89 @@ impl Launcher {
                     d.child(primary(
                         height - 76.,
                         "Открыть профиль Steam",
-                        A::Ui(Cmd::External(Route::Community(i))),
+                        A::Ui(Cmd::ProfileAction(9)),
                         cx,
                     ))
                 }
             }
             D::Manage(i) => {
-                let g = &self.games[i];
-                d = d.child(line(83., g.title.clone()));
-                for (n, (text, ic, a)) in [
-                    ("Страница игры", "info", A::Go(P::Game(i))),
-                    (
-                        if g.favorite {
-                            "Убрать из избранного"
-                        } else {
-                            "В избранное"
-                        },
-                        "heart",
-                        A::Favorite(i),
-                    ),
-                    (
-                        if g.installed() {
-                            "Перенести игру"
-                        } else {
-                            "Установить игру"
-                        },
-                        "disk",
-                        A::Show(D::Move(i)),
-                    ),
-                    ("Удалить с диска", "bin", A::Show(D::Delete(i))),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if n != 3 || g.installed() {
-                        d = d.child(btn(
-                            format!("item{n}"),
-                            28.,
-                            112. + n as f32 * 60.,
-                            INNER,
-                            50.,
-                            text,
-                            ic,
-                            a,
-                            cx,
-                        ));
-                    }
+                d = d.child(line(81., self.games[i].title.clone()));
+                let mut list = div()
+                    .id(format!("manage-game-actions-{i}"))
+                    .absolute()
+                    .top(px(105.))
+                    .left(px(28.))
+                    .w(px(INNER))
+                    .h(px(height - 130.))
+                    .overflow_y_scroll();
+                for (n, (text, ic, action)) in management.into_iter().enumerate() {
+                    let col = if ic == "bin" { 0xffaaaa } else { WHITE };
+                    let hint = match action {
+                        A::Ui(Cmd::Game(_, GameAction::Properties(Some(_)))) => "Параметры запуска",
+                        A::Ui(Cmd::Game(_, GameAction::Details)) if self.games[i].owned => {
+                            "Библиотека"
+                        }
+                        A::Show(D::GameFolders(_)) => "Выбрать копию",
+                        _ => "",
+                    };
+                    let row = rect(0., 0., INNER, 46.)
+                        .rounded(px(11.))
+                        .bg(rgb(0x303030))
+                        .child(glyph(14., 23., ic, 18., col))
+                        .child(label(45., 23., 214., text, 15., MED, col))
+                        .child(
+                            label(259., 23., INNER - 274., hint, 13., REG, MUTED)
+                                .text_align(TextAlign::Right),
+                        );
+                    list = list.child(
+                        div().relative().w(px(INNER)).h(px(52.)).flex_none().child(
+                            click(format!("item{n}"), row, action, cx).hover(|s| s.bg(rgb(HOVER))),
+                        ),
+                    );
                 }
-                d
+                d.child(list)
+            }
+            D::GameFolders(i) => {
+                if folders.is_empty() {
+                    d.child(line(100., "Папки этой игры больше недоступны."))
+                } else {
+                    let g = &self.games[i];
+                    d = d.child(line(81., g.title.clone()));
+                    let mut list = div()
+                        .id("game-folders")
+                        .absolute()
+                        .top(px(105.))
+                        .left(px(28.))
+                        .w(px(INNER))
+                        .h(px(height - 130.))
+                        .overflow_y_scroll();
+                    for (n, action) in folders {
+                        let source = &g.sources[n];
+                        let store = source.target.store();
+                        let row = rect(0., 0., INNER, 59.)
+                            .rounded(px(11.))
+                            .bg(rgb(0x303030))
+                            .child(glyph(14., 29., store.icon(), 20., WHITE))
+                            .child(label(47., 19., INNER - 92., store.label(), 15., MED, WHITE))
+                            .child(label(
+                                47.,
+                                40.,
+                                INNER - 92.,
+                                source.dir.display().to_string(),
+                                13.,
+                                REG,
+                                SOFT,
+                            ))
+                            .child(glyph(INNER - 31., 29., "folder", 17., SOFT));
+                        list = list.child(
+                            div().relative().w(px(INNER)).h(px(65.)).flex_none().child(
+                                click(format!("folder-{n}"), row, action, cx)
+                                    .hover(|s| s.bg(rgb(HOVER))),
+                            ),
+                        );
+                    }
+                    d.child(list)
+                }
             }
             D::Move(i) => {
                 let g = &self.games[i];
@@ -1183,7 +1737,7 @@ impl Launcher {
                 )),
             D::Play(i) => {
                 let g = &self.games[i];
-                d.child(rect(28., 81., 80., 120.).child(poster(g, 80., 120., 9.)))
+                d.child(rect(28., 81., 80., 120.).child(library_poster(g, 80., 120., 9.)))
                     .child(label(128., 104., 336., g.title.clone(), 18., BOLD, WHITE))
                     .child(label(128., 138., 336., g.store.label(), 14., REG, SOFT))
                     .child(label(
@@ -1200,5 +1754,168 @@ impl Launcher {
             _ => d,
         };
         rect(0., 0., w, h).child(scrim).child(d)
+    }
+}
+
+#[cfg(test)]
+mod source_choice_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use gpui::{AppContext, TestAppContext};
+
+    fn local(file: &str) -> Launch {
+        let path = std::path::PathBuf::from(file);
+        Launch {
+            dir: path.parent().unwrap().to_owned(),
+            target: Target::File(path),
+            bytes: 0,
+        }
+    }
+
+    #[gpui::test]
+    fn local_source_choice_asks_once_for_two_files_or_a_file_and_store(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.games[0].owned = true;
+            let uid = a.games[0].uid.clone();
+            let first = local(r"D:\Games\Standalone\Play.exe");
+            for other in [
+                local(r"E:\Second\Play.exe"),
+                Launch {
+                    target: Target::Steam(42),
+                    dir: r"D:\Games\Store".into(),
+                    bytes: 0,
+                },
+                Launch {
+                    target: Target::Epic("ns:item:game".into()),
+                    dir: Default::default(),
+                    bytes: 0,
+                },
+            ] {
+                a.games[0].sources = vec![first.clone(), other];
+                for _ in 0..2 {
+                    a.rt.prefs.preferred.remove(&uid);
+                    assert!(a.needs_choice(0));
+                    assert_eq!(a.source_choices(0).len(), 2);
+                    let target = a.games[0].sources[0].target.clone();
+                    a.rt.prefs.preferred.insert(uid.clone(), target);
+                    assert!(!a.needs_choice(0));
+                    a.games[0].sources.swap(0, 1);
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn local_source_choice_ignores_aliases_and_rechecks_saved_file(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            let uid = a.games[0].uid.clone();
+            a.rt.prefs.preferred.remove(&uid);
+            a.games[0].owned = true;
+            let file = local(r"D:\Игры\Копия\Play.exe");
+            a.games[0].sources = vec![
+                file.clone(),
+                local(r"d:/игры/копия/PLAY.EXE"),
+                local(r"D:\Игры\Копия\Start.cmd"),
+                local(r"D:\Игры\Копия\..\Test.exe"),
+                Launch { dir: r"D:\Wrong".into(), ..local(r"D:\Other\Game.exe") },
+                Launch {
+                    target: Target::Xbox("fixture".into()),
+                    dir: Default::default(),
+                    bytes: 0,
+                },
+            ];
+            assert!(!a.needs_choice(0));
+            assert_eq!(a.source_choices(0).len(), 1);
+            a.games[0].sources.push(Launch {
+                target: Target::Steam(42),
+                dir: r"d:\игры".into(),
+                bytes: 0,
+            });
+            a.rt.prefs.preferred.insert(uid.clone(), file.target);
+            assert!(a.needs_choice(0));
+            let rows = a.source_choices(0);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, Store::Steam);
+            a.games[0].sources.swap(0, 6);
+            a.rt.prefs.preferred.remove(&uid);
+            assert!(!a.needs_choice(0));
+        });
+    }
+
+    #[gpui::test]
+    fn local_source_choice_keeps_independent_copies_and_rejects_stale_rows(
+        cx: &mut TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.games[0].owned = true;
+            a.games[0].sources = vec![
+                Launch {
+                    target: Target::Steam(42),
+                    dir: r"D:\Games\Store".into(),
+                    bytes: 0,
+                },
+                Launch {
+                    target: Target::Epic("ns:item:game".into()),
+                    dir: r"D:\Epic\Game".into(),
+                    bytes: 0,
+                },
+                local(r"D:\Games\Standalone\Play.exe"),
+                local(r"d:\games\standalone\PLAY.EXE"),
+                local(r"E:\Other\Play.exe"),
+                local(r"d:\GAMES\store\bin\Play.exe"),
+                local(r"D:\Epic\Game\Play.exe"),
+                local(r"D:\Games\Standalone\Play.cmd"),
+            ];
+            let rows = a.source_choices(0);
+            assert_eq!(
+                rows.iter().map(|(_, scope)| scope.source).collect::<Vec<_>>(),
+                [0, 1, 2, 4]
+            );
+            let selected = rows[2];
+            assert_eq!(selected.0, Store::Local);
+            a.games[0].sources.swap(2, 4);
+            assert!(!a.source_choices(0).contains(&selected));
+            a.games[0].sources.swap(2, 4);
+            a.games[0].sources[0].dir = r"D:\Games\Standalone".into();
+            assert!(!a.source_choices(0).contains(&selected));
+        });
+    }
+
+    #[gpui::test]
+    fn local_source_choice_never_replaces_a_missing_preference_on_play_or_page_open(
+        cx: &mut TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = true;
+            a.goto(P::Games);
+            let uid = a.games[0].uid.clone();
+            let file = local(r"D:\Fixture\Standalone\Play.exe");
+            let steam = Launch {
+                target: Target::Steam(42),
+                dir: Default::default(),
+                bytes: 0,
+            };
+            a.games[0].owned = true;
+            a.games[0].sources = vec![file.clone()];
+            assert!(!a.needs_choice(0));
+            a.rt.prefs.preferred.insert(uid.clone(), steam.target.clone());
+            assert!(a.choose_game_page(A::Go(P::Game(0))));
+            assert!(a.popup == D::Choose(0, false));
+            a.command(Cmd::SelectSource(0, 0, false), cx);
+            assert!(a.page == P::Game(0));
+            assert_eq!(a.rt.prefs.preferred[&uid], file.target);
+            assert!(!a.needs_choice(0));
+
+            a.games[0].sources = vec![steam];
+            assert!(a.needs_choice(0));
+            a.execute(0, cx);
+            assert!(a.popup == D::Choose(0, true));
+            assert_eq!(a.rt.prefs.preferred[&uid], file.target);
+            assert!(a.rt.starting.is_empty() && a.rt.transfers.is_empty());
+        });
     }
 }

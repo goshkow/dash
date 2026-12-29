@@ -12,56 +12,152 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
+    env:
+      # Use the locked aws-lc-sys objects if the x64 runner has no NASM.
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      commit: ${{ steps.package.outputs.commit }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
-      - name: Windows SDK
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Configure Windows x64 build tools
         shell: pwsh
         run: |
-          $fxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
-          if (!$fxc) { throw 'Windows SDK missing' }
+          $fxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe' |
+            Where-Object { Test-Path (Join-Path $_.DirectoryName 'rc.exe') } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK with fxc.exe and rc.exe missing' }
           $fxc.DirectoryName >> $env:GITHUB_PATH
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
-          rustup update stable --no-self-update
-          rustup default stable
+          Get-Command cmake.exe -ErrorAction Stop
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default stable-x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --locked --features previews -- --test-threads 2
-      - run: cargo build --release --locked
-      - name: Package and verify
+      - name: Test voice media with simulated devices and transport
+        run: node --test scripts/test-voice-media.cjs
+      - name: Test the locked workspace
+        run: cargo test --workspace --release --locked --features previews -- --test-threads 2
+      - name: Build the production launcher without previews
+        run: cargo build --release --locked --package dash --bin dash --no-default-features
+      - name: Verify the launcher and embedded installer payload
+        id: package
+        timeout-minutes: 5
         shell: pwsh
         run: |
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cannot read workspace metadata' }
+          $version = ($metadata.packages | Where-Object name -eq 'dash').version
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a stable DASH version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw 'Tag and Cargo version differ'
+          }
+          $binary = Get-Item -LiteralPath 'target/release/dash.exe'
+          $info = $binary.VersionInfo
+          if ($info.ProductName -cne 'DASH' -or $info.OriginalFilename -cne 'DASH.exe' -or
+              $info.FileVersion -cne $version -or $info.ProductVersion -cne $version -or
+              $info.IsDebug -or $info.IsPreRelease) { throw 'Unexpected launcher version or build type' }
+          # A preview build has the console subsystem. The release must be an x64 GUI image.
+          $pe = [IO.BinaryReader]::new($binary.OpenRead())
+          try {
+            $pe.BaseStream.Position = 0x3c
+            $header = $pe.ReadUInt32()
+            $pe.BaseStream.Position = $header
+            if ($pe.ReadUInt32() -ne 0x4550 -or $pe.ReadUInt16() -ne 0x8664) { throw 'Expected x64 PE' }
+            $pe.BaseStream.Position = $header + 0x5c
+            if ($pe.ReadUInt16() -ne 2) { throw 'Expected Windows GUI subsystem' }
+          } finally { $pe.Dispose() }
           ./installer/build.ps1
-          Copy-Item target/release/dash.exe dist/DASH.exe
-          $p = Start-Process ./dist/DASH-Setup-x64.exe -ArgumentList '--extract','check.exe' -Wait -PassThru
-          if ($p.ExitCode -or (Get-FileHash check.exe).Hash -ne (Get-FileHash dist/DASH.exe).Hash) { throw 'Invalid installer' }
-          Get-FileHash dist/DASH-Setup-x64.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          $setup = Get-Item -LiteralPath 'dist/DASH-Setup-x64.exe'
+          if ($setup.Length -le 0 -or $setup.Length -gt 192MB) { throw 'Installer exceeds the updater limit' }
+          foreach ($file in @($setup, (Get-Item -LiteralPath 'dist/Remove.exe'))) {
+            $assembly = [Reflection.AssemblyName]::GetAssemblyName($file.FullName)
+            if ($assembly.Version.ToString() -cne "$version.0") { throw "Wrong version in $file" }
+          }
+          $check = "DASH-extract-$([guid]::NewGuid()).exe"
+          $p = Start-Process -FilePath $setup.FullName -WorkingDirectory $env:RUNNER_TEMP -WindowStyle Hidden -ArgumentList '--extract',$check -Wait -PassThru
+          $extracted = Join-Path $env:RUNNER_TEMP $check
+          if ($p.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $extracted).Hash -cne (Get-FileHash -LiteralPath $binary.FullName).Hash) {
+            throw 'Extracted launcher does not match the production build'
+          }
+          Copy-Item -LiteralPath $binary.FullName -Destination dist/DASH.exe
+          $hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($setup.Name)" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - name: Check installer progress parsing under .NET Framework
+        shell: powershell
+        run: ./scripts/test-setup-progress.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: DASH-Windows
+          if-no-files-found: error
           path: |
             dist/DASH.exe
             dist/DASH-Setup-x64.exe
             dist/SHA256SUMS.txt
   publish:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    concurrency: release-${{ github.ref }}
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: DASH-Windows
-      - name: Publish verified installer
-        run: |
-          notes="Windows x64. Два варианта навигации, новости библиотеки, плавное открытие игр из списка, сравнение цен и прогресс загрузки на странице игры. После покупки или раздачи статус игры обновляется на открытой странице. В хранилище видны три самые большие игры. В «Загрузках» и настройках появились статус обновления DASH, причина ожидания и кнопка перезапуска. Если уже установлена первая сборка 1.0.0, закройте DASH и запустите этот установщик вручную. Библиотека и настройки сохраняются."
-          if [[ "$GITHUB_REF_NAME" != "v1.0.0" ]]; then
-            gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --generate-notes
-          elif gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
-            gh release upload "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes "$notes"
-          else
-            gh release create "$GITHUB_REF_NAME" DASH-Setup-x64.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "DASH $GITHUB_REF_NAME" --notes "$notes"
-          fi
+      - name: Verify the tag, uploaded digest and stable release before publication
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          repo="repos/$GITHUB_REPOSITORY"
+          asset=DASH-Setup-x64.exe
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$tag" == "v$VERSION" ]]
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$SHA256" "$asset" | sha256sum --strict --check -
+          size=$(stat -c %s "$asset")
+          (( size > 0 && size <= 192 * 1024 * 1024 ))
+
+          verify_tag() {
+            local ref
+            ref=$(gh api "$repo/git/ref/tags/$tag" --jq '.object')
+            if [[ $(jq -r '.type' <<< "$ref") == tag ]]; then
+              ref=$(gh api "$repo/git/tags/$(jq -r '.sha' <<< "$ref")" --jq '.object')
+            fi
+            jq -e --arg sha "$COMMIT" '.type == "commit" and .sha == $sha' <<< "$ref" >/dev/null
+          }
+          verify_tag
+          tags=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$tag" <<< "$tags"; then
+            echo "::error::This tag already has a release or draft. No files were replaced."
+            exit 1
+          fi
+
+          # Only mutate the draft created by this run. Failures leave it unpublished.
+          id=$(gh api "$repo/releases" --method POST -f tag_name="$tag" -f name="DASH $tag" \
+            -F draft=true -F prerelease=false -F generate_release_notes=true --jq '.id')
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api --method POST "https://uploads.github.com/$repo/releases/$id/assets?name=$asset" \
+            -H 'Content-Type: application/octet-stream' --input "$asset" --silent
+          gh api "$repo/releases/$id" | jq -e --arg tag "$tag" --arg name "$asset" \
+            --arg digest "sha256:$SHA256" --argjson size "$size" '
+              .tag_name == $tag and .draft == true and .prerelease == false and
+              (.assets | length == 1) and (.assets[0] |
+                .name == $name and .state == "uploaded" and .digest == $digest and .size == $size)
+            ' >/dev/null
+          verify_tag
+          gh api "$repo/releases/$id" --method PATCH -F draft=false --jq '.html_url'

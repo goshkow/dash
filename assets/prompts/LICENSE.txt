@@ -1,0 +1,9 @@
+Xbox Series and PlayStation Series vectors from Kenney's Input Prompts 1.5A
+https://kenney.nl/assets/input-prompts
+https://kenney-assets.itch.io/input-prompts
+
+Kenney released the originals under CC0 1.0 Universal.
+https://creativecommons.org/publicdomain/zero/1.0/
+
+DASH crops the SVG viewports, dims inactive D-pad directions, tints the
+glyphs at render time and adds a slash to the unsupported controller.

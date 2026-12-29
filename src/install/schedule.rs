@@ -1,0 +1,398 @@
+use super::{Job, Operation, Phase, Queue, Transfer};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
+
+// Minutes since local midnight. Re-evaluating the wall clock on each tracker
+// tick handles sleep, timezone changes and daylight savings without a timer.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Schedule {
+    pub enabled: bool,
+    pub start: u16,
+    pub end: u16,
+}
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: 60,
+            end: 7 * 60,
+        }
+    }
+}
+const DAY: u16 = 24 * 60;
+impl Schedule {
+    pub fn bounds(self) -> (u16, u16) {
+        if self.start >= DAY || self.end >= DAY || self.start == self.end {
+            let d = Self::default();
+            (d.start, d.end)
+        } else {
+            (self.start, self.end)
+        }
+    }
+    pub fn adjust(&mut self, end: bool, forward: bool) {
+        (self.start, self.end) = self.bounds();
+        let (value, other) = if end {
+            (&mut self.end, self.start)
+        } else {
+            (&mut self.start, self.end)
+        };
+        let delta = if forward { 30 } else { DAY - 30 };
+        *value = (*value + delta) % DAY;
+        if *value == other {
+            *value = (*value + delta) % DAY;
+        }
+    }
+    fn permits(self, minute: u16) -> bool {
+        let (start, end) = self.bounds();
+        !self.enabled
+            || if start < end {
+                (start..end).contains(&minute)
+            } else {
+                minute >= start || minute < end
+            }
+    }
+    pub(super) fn outside(self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let now = jiff::Zoned::now();
+        !self.permits(now.hour() as u16 * 60 + now.minute() as u16)
+    }
+    pub fn time(minute: u16) -> String {
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Hold {
+    pub playing: bool,
+    pub outside: bool,
+}
+impl Hold {
+    pub(super) fn blocks(self, j: &Job) -> bool {
+        self.playing || (self.outside && !j.run_now && j.operation == Operation::Install)
+    }
+}
+impl Queue {
+    pub(super) fn set_hold(&mut self, hold: Hold) {
+        if self.hold.outside && !hold.outside {
+            for j in &mut self.jobs {
+                j.run_now = false;
+            }
+        }
+        self.hold = hold;
+        // Never interrupt a publish or convert an intentional pause into a resume.
+        if self.running && hold.blocks(&self.jobs[0]) && self.request_stop() == Some(true) {
+            self.jobs[0].resume = true;
+        }
+    }
+    pub(super) fn next_job(&self) -> Option<usize> {
+        self.next_job_if(|_| true)
+    }
+
+    pub(super) fn next_job_if(&self, eligible: impl Fn(&Job) -> bool) -> Option<usize> {
+        if self.running {
+            return None;
+        }
+        self.jobs.iter().position(|j| {
+            !j.cancel && j.row.phase == Phase::Queued && !self.hold.blocks(j) && eligible(j)
+        })
+    }
+    fn held_job(&self, t: &Transfer) -> bool {
+        t.phase == Phase::Queued
+            && self
+                .jobs
+                .iter()
+                .any(|j| j.row.matches(&t.target) && self.hold.blocks(j))
+    }
+    fn awaiting_review(&self, t: &Transfer) -> bool {
+        t.phase == Phase::Paused
+            && self.jobs.iter().any(|j| {
+                j.row.matches(&t.target)
+                    && j.receipt
+                        .as_ref()
+                        .is_some_and(super::resume::Receipt::needs_review)
+            })
+    }
+    pub fn label(&self, t: &Transfer) -> &'static str {
+        if t.applying_changes() {
+            "Применение изменений"
+        } else if let Some(label) = t.local_check_label() {
+            label
+        } else if t.phase == Phase::Waiting && t.requested.is_none() && !self.contains(&t.target) {
+            "Подготовка"
+        } else if self.awaiting_review(t) {
+            "Условия Steam"
+        } else if self.held_job(t) {
+            if self.hold.playing {
+                "После игры"
+            } else {
+                "По расписанию"
+            }
+        } else if t.phase == Phase::Verifying && self.running {
+            match self
+                .jobs
+                .first()
+                .filter(|j| j.row.matches(&t.target))
+                .map(|j| &j.operation)
+            {
+                Some(super::Operation::Move(_)) => "Перенос файлов",
+                Some(super::Operation::Remove) => "Удаление файлов",
+                _ => t.phase.label(),
+            }
+        } else {
+            t.phase.label()
+        }
+    }
+    pub fn can_control(&self, t: &Transfer) -> bool {
+        match t.phase {
+            Phase::Paused | Phase::Queued => self
+                .jobs
+                .iter()
+                .any(|j| !j.cancel && j.row.phase == t.phase && j.row.matches(&t.target)),
+            Phase::Downloading | Phase::Verifying => {
+                self.running
+                    && !self.publishing()
+                    && self.jobs.first().is_some_and(|job| {
+                        job.operation == Operation::Install
+                            && job.row.matches(&t.target)
+                            && !job.stop.load(Ordering::Acquire)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    pub fn command(&self, t: &Transfer) -> (&'static str, &'static str) {
+        if matches!(t.phase, Phase::Verifying | Phase::Downloading) && self.can_control(t) {
+            ("Пауза", "pause")
+        } else if self.awaiting_review(t) {
+            ("Проверить", "info")
+        } else if self.held_job(t) {
+            if self.hold.playing {
+                ("Настройки", "gear")
+            } else {
+                ("Сейчас", "play")
+            }
+        } else if t.phase == Phase::Queued {
+            ("В начало", "up")
+        } else {
+            t.phase.command()
+        }
+    }
+    pub fn waiting_on_schedule(&self, t: &Transfer) -> bool {
+        self.held_job(t) && !self.hold.playing && self.hold.outside
+    }
+    pub fn waiting_on_game(&self, t: &Transfer) -> bool {
+        self.held_job(t) && self.hold.playing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{library::Prefs, model::Target};
+    use std::{path::PathBuf, sync::Arc};
+    fn job(id: u32, phase: Phase) -> Job {
+        let mut row = Transfer::pending(Target::Steam(id), format!("Game {id}"), Some('D'));
+        row.phase = phase;
+        Job {
+            owner: 7,
+            receipt: None,
+            row,
+            dir: PathBuf::new(),
+            stop: Arc::default(),
+            cancel: false,
+            operation: Operation::Install,
+            resume: false,
+            run_now: false,
+            background: None,
+        }
+    }
+    #[test]
+    fn install_can_be_paused_during_lookup_and_verification_but_not_publication() {
+        let mut q = Queue {
+            running: true,
+            jobs: vec![job(1, Phase::Verifying)],
+            ..Default::default()
+        };
+        let mut row = q.jobs[0].row.clone();
+        assert_eq!(q.command(&row).0, "Пауза");
+        row.total = 30_000;
+        assert!(q.can_control(&row));
+        q.jobs[0].operation = Operation::Remove;
+        assert!(!q.can_control(&row));
+        q.jobs[0].operation = Operation::Install;
+        q.jobs[0].row.phase = Phase::Staging;
+        assert!(!q.can_control(&row));
+        row.phase = Phase::Staging;
+        assert!(!q.can_control(&row));
+    }
+    #[test]
+    fn exit_checkpoint_and_publication_have_a_single_winner() {
+        use super::super::{tests::progress, STOP};
+        use std::sync::Barrier;
+
+        for order in 0..3 {
+            let meter = progress();
+            let mut active = job(1, Phase::Verifying);
+            active.stop = meter.stop.clone();
+            let mut queue = Queue {
+                running: true,
+                jobs: vec![active],
+                active_progress: Some(meter.clone()),
+                ..Default::default()
+            };
+            let ready = Barrier::new(2);
+            let result = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    if order == 0 {
+                        let outcome = meter.begin_publication();
+                        ready.wait();
+                        outcome
+                    } else {
+                        ready.wait();
+                        meter.begin_publication()
+                    }
+                });
+                if order == 1 {
+                    queue.stop_for_exit();
+                }
+                ready.wait();
+                queue.stop_for_exit();
+                worker.join().unwrap()
+            });
+            let stopped = meter.stop.load(Ordering::Acquire);
+            let publishing = meter.staging.load(Ordering::Acquire);
+            assert_ne!(stopped, publishing);
+            assert_eq!(result, if stopped { Err(STOP) } else { Ok(()) });
+            if order != 2 {
+                assert_eq!(stopped, order == 1);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn publication_blocks_stale_pause_cancel_and_preemption(cx: &mut gpui::TestAppContext) {
+        use super::super::{tests::progress, Launcher};
+        use gpui::AppContext;
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        for target in [
+            Target::Steam(1),
+            Target::Epic("studio:base:artifact".into()),
+        ] {
+            app.update(cx, |a, cx| {
+                let meter = progress();
+                let mut active = job(1, Phase::Verifying);
+                active.row.target = target.clone();
+                active.stop = meter.stop.clone();
+                let row = active.row.clone();
+                a.rt.installs = Queue {
+                    running: true,
+                    jobs: vec![active, job(2, Phase::Queued)],
+                    active_progress: Some(meter.clone()),
+                    ..Default::default()
+                };
+                assert!(a.rt.installs.can_control(&row));
+                meter.staging.store(true, Ordering::Release);
+                assert!(!a.rt.installs.can_control(&row));
+                a.rt.installs.stop_for_exit();
+                a.manage_install(&target, false, cx);
+                a.manage_install(&target, true, cx);
+                a.manage_install(&Target::Steam(2), false, cx);
+                a.rt.installs.set_hold(Hold {
+                    outside: true,
+                    playing: false,
+                });
+                let active = &a.rt.installs.jobs[0];
+                assert!(!active.cancel && !active.resume);
+                assert!(!meter.stop.load(Ordering::Acquire));
+                assert_eq!(a.rt.installs.jobs[1].row.target, Target::Steam(2));
+            });
+        }
+    }
+
+    #[test]
+    fn schedule_is_opt_in_and_observes_local_overnight_boundaries() {
+        let prefs: Prefs = serde_json::from_str(r#"{"download_mbps":10}"#).unwrap();
+        assert_eq!(prefs.download_mbps, 10);
+        let mut s = prefs.schedule;
+        assert!(s.permits(10 * 60));
+        s.enabled = true;
+        assert!(!s.permits(59) && s.permits(60) && s.permits(419) && !s.permits(420));
+        s.start = 23 * 60 + 30;
+        assert!(s.permits(0) && s.permits(1439) && s.permits(1420));
+        assert!(s.permits(23 * 60 + 30) && !s.permits(23 * 60 + 29));
+        s.adjust(false, true);
+        assert_eq!(s.start, 0);
+        s.adjust(false, false);
+        assert_eq!(s.start, 1410);
+        s.end = 0;
+        s.adjust(true, false);
+        assert_eq!(s.end, 1380);
+        s.start = u16::MAX;
+        assert_eq!(s.bounds(), (60, 420));
+    }
+    #[test]
+    fn schedule_defers_installs_only_and_manual_pause_survives() {
+        let mut q = Queue {
+            jobs: vec![
+                job(1, Phase::Paused),
+                job(2, Phase::Queued),
+                job(3, Phase::Queued),
+            ],
+            ..Default::default()
+        };
+        q.jobs[2].operation = Operation::Move("F:\\Games".into());
+        q.set_hold(Hold {
+            outside: true,
+            playing: false,
+        });
+        assert_eq!(q.next_job(), Some(2));
+        assert!(q.waiting_on_schedule(&q.jobs[1].row));
+        assert!(!q.waiting_on_schedule(&q.jobs[0].row));
+        q.jobs[1].run_now = true;
+        assert_eq!(q.next_job(), Some(1));
+        q.set_hold(Hold {
+            outside: true,
+            playing: true,
+        });
+        assert_eq!(q.next_job(), None);
+        assert!(q.waiting_on_game(&q.jobs[1].row));
+        q.set_hold(Hold::default());
+        assert_eq!(q.next_job(), Some(1));
+        assert!(!q.jobs[1].run_now);
+        q.set_hold(Hold {
+            outside: true,
+            playing: false,
+        });
+        assert_eq!(q.next_job(), Some(2));
+    }
+    #[test]
+    fn closing_window_only_resumes_jobs_it_stopped() {
+        let hold = Hold {
+            outside: true,
+            playing: false,
+        };
+        for (phase, manual, should_resume) in [
+            (Phase::Staging, false, false),
+            (Phase::Downloading, true, false),
+            (Phase::Verifying, false, true),
+            (Phase::Downloading, false, true),
+        ] {
+            let mut q = Queue {
+                running: true,
+                jobs: vec![job(1, phase)],
+                ..Default::default()
+            };
+            q.jobs[0].stop.store(manual, Ordering::Release);
+            q.set_hold(hold);
+            assert_eq!(q.jobs[0].resume, should_resume);
+            assert_eq!(
+                q.jobs[0].stop.load(Ordering::Acquire),
+                manual || should_resume
+            );
+        }
+    }
+}

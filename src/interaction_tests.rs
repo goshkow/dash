@@ -6,6 +6,37 @@ fn decodes(path: &str) -> bool {
         && std::fs::read(path).is_ok_and(|bytes| image::load_from_memory(&bytes).is_ok())
 }
 
+#[gpui::test]
+fn friends_party_preview_has_four_local_games_and_six_players(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, _| {
+        a.rt = crate::runtime::Runtime::preview();
+        a.preview_friend_party();
+        a.goto(P::Friends);
+        a.preview_friends_playing();
+        let contacts = &a.rt.contacts;
+        assert_eq!(contacts.iter().filter(|f| f.playing()).count(), 6);
+        assert_eq!(
+            contacts.iter().filter(|f| f.availability.online()).count(),
+            8
+        );
+        assert_eq!(contacts.len(), 10);
+        assert!(contacts.iter().all(|f| f.id == 0 && f.photo_url.is_empty()));
+        for (key, count) in [("cs2", 3), ("cyberpunk", 1), ("deadlock", 1), ("witcher", 1)] {
+            let i = a.index(key);
+            let players = (0..contacts.len())
+                .filter(|&n| a.contact_game(n) == Some(i))
+                .count();
+            assert_eq!(players, count, "{key}");
+            for file in ["hero.jpg", "cover.jpg", "logo.png"] {
+                let path = format!("{key}/{file}");
+                let asset = crate::art::Files::get(&path).unwrap();
+                assert!(image::load_from_memory(&asset.data).is_ok(), "{path}");
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "explicit check of Steam photos missing from the local cache"]
 fn background_missing_photos() {
@@ -132,16 +163,35 @@ fn background_sources() {
     );
     let start = Instant::now();
     let output = std::cell::RefCell::new(None);
-    super::library::network::store_stream(report.region, &[], &Default::default(), |p| {
-        println!(
-            "Store {} after {} ms: {} Steam offers, {} Epic prices",
-            if p.complete { "ready" } else { "preview" },
-            start.elapsed().as_millis(),
-            p.listings().count(),
-            p.epic_prices.len()
-        );
-        *output.borrow_mut() = Some(p);
-    });
+    let late_sale = super::library::network::store_stream(
+        report.region,
+        &[],
+        &Default::default(),
+        Default::default(),
+        |p| {
+            println!(
+                "Store {} after {} ms: {} Steam offers, {} Epic prices, {} Epic cards, incomplete={}",
+                if p.complete { "ready" } else { "preview" },
+                start.elapsed().as_millis(),
+                p.listings().count(),
+                p.epic_prices.len(),
+                p.epic_sales.len(),
+                p.epic_incomplete
+            );
+            if p.epic_incomplete && p.epic_prices.is_empty() {
+                assert!(p.epic_original.is_empty());
+                assert!(p
+                    .epic_sales
+                    .iter()
+                    .all(|row| row.offer.sale == 0 && row.offer.cost == "Уточнить цену"));
+            }
+            assert!(!output
+                .borrow()
+                .as_ref()
+                .is_some_and(|p: &super::library::network::Storefront| p.complete));
+            *output.borrow_mut() = Some(p);
+        },
+    );
     let page = output.into_inner().unwrap();
     assert!(page.complete);
     if report.region.steam() == "ua" {
@@ -166,7 +216,7 @@ fn background_sources() {
     println!(
         "Steam regional deals {}, seasonal = {}, Epic discounts {}, events {}",
         page.sale.len(),
-        page.seasonal,
+        page.seasonal || late_sale,
         page.epic_sales.len(),
         page.events.len()
     );
@@ -215,20 +265,18 @@ fn background_sources() {
 }
 #[test]
 fn platform_links_do_not_execute_commands() {
-    use super::{library::launch_url, Target};
-    assert_eq!(
-        launch_url(&Target::Steam(730), true).as_deref(),
-        Some("steam://run/730")
-    );
-    assert_eq!(
-        launch_url(&Target::Steam(730), false).as_deref(),
-        Some("steam://install/730")
-    );
-    assert_eq!(
-        launch_url(&Target::Epic("fn:game:app".into()), true).as_deref(),
-        Some("com.epicgames.launcher://apps/fn%3Agame%3Aapp?action=launch&silent=true")
-    );
-    assert_eq!(launch_url(&Target::File("my game.exe".into()), true), None);
+    use super::native::web_link;
+    for url in [
+        "steam://run/730",
+        "steam://install/730",
+        "com.epicgames.launcher://apps/fn",
+        "file:///game.exe",
+        "https://u@host/path",
+        "https://store.steampowered.com/\n",
+    ] {
+        assert!(!web_link(url))
+    }
+    assert!(web_link("https://store.steampowered.com/app/730"));
 }
 
 #[test]
@@ -414,7 +462,7 @@ fn desktop_sizes_and_controls(cx: &mut TestAppContext) {
             (1, P::Games),
             (2, P::Shop),
             (3, P::Friends),
-            (4, P::Storage),
+            (4, P::Showcase),
             (0, P::Home),
         ] {
             ui.simulate_click(
@@ -437,6 +485,19 @@ fn desktop_sizes_and_controls(cx: &mut TestAppContext) {
             assert_eq!(app.read_with(ui, |a, _| a.scroll), 0.);
         }
         ui.simulate_click(pos(72., h - 44.), Modifiers::default());
+        assert!(app.read_with(ui, |a, _| a.popup == D::Account));
+        // Bottom-anchored account menu. Steam adds an eighth row.
+        let menu_rows = app.read_with(ui, |a, _| {
+            if a.region.includes(Store::Steam) {
+                8.
+            } else {
+                7.
+            }
+        });
+        ui.simulate_click(
+            pos(72., h - 84. - (12. + menu_rows * 38.) + 25.),
+            Modifiers::default(),
+        );
         assert!(app.read_with(ui, |a, _| a.page == P::Showcase));
         let pad = app.read_with(ui, |a, _| a.studio.pad);
         ui.simulate_click(pos(width - pad - 104., 61.), Modifiers::default());
@@ -508,6 +569,11 @@ fn multiple_sources_and_cached_presence(cx: &mut TestAppContext) {
         a.rt.contacts.push(friend);
         assert_eq!(a.contact_game(0), Some(id));
         assert_eq!(a.players(&a.games[id]).collect::<Vec<_>>(), vec![0]);
+        // The friend's own public presence remains visible, but it no longer
+        // links to the current player's private library entry.
+        a.rt.prefs.private.insert(a.games[id].uid.clone());
+        assert_eq!(a.contact_game(0), None);
+        assert_eq!(a.contact_title(0), "Two-Islands");
     });
 }
 
@@ -678,13 +744,24 @@ fn empty_library_profile_and_real_store_filters(cx: &mut TestAppContext) {
     ui.simulate_click(pos(366., top + 0.65 * height + 24.), Modifiers::default());
     assert!(app.read_with(ui, |a, _| a.page == P::Games && a.results().is_empty()));
     ui.simulate_click(pos(355., 338.), Modifiers::default());
-    assert!(app.read_with(ui, |a, _| a.popup == D::Profile
+    assert!(app.read_with(ui, |a, _| a.popup == D::Players
         && !a.rt.live
         && !a.rt.epic_live));
     ui.simulate_keystrokes("escape");
     app.update(ui, |a, cx| {
         a.act(A::Go(P::Shop), cx);
     });
+    ui.run_until_parked();
+    // An empty completed response now has a single retry action. Exercise
+    // filter scroll retention with actual multi-provider rows in that view.
+    assert!(app.read_with(ui, |a, _| a.page == P::Shop && a.scroll == 0.));
+    app.update(ui, |a, cx| {
+        a.preview_storefront();
+        let data = a.rt.shop.as_ref().unwrap();
+        assert!(!data.epic_sales.is_empty() && data.listings().next().is_some());
+        cx.notify();
+    });
+    ui.run_until_parked();
     ui.simulate_keystrokes("pagedown");
     let offset = app.read_with(ui, |a, _| a.scroll);
     assert!(offset > 0.);
@@ -763,6 +840,8 @@ fn detects_a_process_already_running_in_the_install_folder() {
     let path = std::env::current_exe().unwrap();
     let dir = path.parent().unwrap();
     assert!(native::active(dir));
+    let mixed = dir.to_string_lossy().replace('\\', "/");
+    assert!(native::active(std::path::Path::new(&format!("{mixed}/"))));
     assert!(!native::active(&dir.join("unrelated-game")));
 }
 
@@ -787,12 +866,37 @@ fn external_epic_session_selects_the_game_without_a_dash_launch(cx: &mut TestApp
         assert!(crate::native::active(
             &a.games[i].sources.last().unwrap().dir
         ));
-        a.rt.external_epic.insert(a.games[i].uid.clone());
+        let source = a.games[i].sources.iter().find(|s| matches!(&s.target, crate::Target::Epic(id) if id == "test")).unwrap();
+        a.rt.external_games.insert(crate::native::activity_index::Source::new(&a.games[i].uid, source));
         assert_eq!(a.current(), i);
         assert_eq!(a.hero_status(&a.games[i]), "ВЫ СЕЙЧАС В ИГРЕ");
         assert!(a.rt.playing.is_empty());
-        a.rt.external_epic.clear();
+        a.rt.external_games.clear();
         assert!(!a.is_playing(&a.games[i]));
+    });
+}
+
+#[gpui::test]
+fn play_on_home_does_not_open_a_library_page(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(ui, |a, cx| {
+        let i = a.index("deadlock");
+        a.page = P::Home;
+        a.games[i].drive = 'D';
+        let depth = a.history.len();
+        a.demo = true;
+        a.act(A::Run(i), cx);
+        assert!(a.page == P::Home && a.popup == D::Play(i));
+        a.demo = false;
+        a.popup = D::None;
+        a.games[i].sources = vec![crate::model::Launch {
+            target: crate::model::Target::Steam(1422450),
+            dir: Default::default(),
+            bytes: 0,
+        }];
+        a.act(A::Run(i), cx);
+        assert!(a.page == P::Home);
+        assert_eq!(a.history.len(), depth);
     });
 }
 
@@ -1138,9 +1242,11 @@ fn hidden_sync_startup_and_cancel(cx: &mut TestAppContext) {
                 && !a.rt.playing.contains(&key)
                 && !a.rt.pending.contains_key(&key)
         );
+        // After the client accepted the command there is no cancellation ticket.
         a.rt.playing.insert(key.clone());
+        a.rt.starting.insert(key.clone());
         a.act(A::Ui(Cmd::Game(2, Cancel)), cx);
-        assert!(a.rt.playing.contains(&key));
+        assert!(a.rt.playing.contains(&key) && a.rt.starting.contains(&key));
     });
 }
 
@@ -1220,7 +1326,10 @@ fn game_links_and_installation_keep_dash_open(cx: &mut TestAppContext) {
         );
         a.command(Cmd::Link(381210, Link::Store), cx);
         assert!(a.page == P::Game(i));
-        assert_eq!(a.rt.opened, vec!["steam://store/381210"]);
+        assert_eq!(
+            a.rt.opened,
+            vec!["https://store.steampowered.com/app/381210"]
+        );
         library::attach(
             &mut a.games[i],
             Launch {
@@ -1229,22 +1338,9 @@ fn game_links_and_installation_keep_dash_open(cx: &mut TestAppContext) {
                 bytes: 0,
             },
         );
-        for letter in ['C', 'D'] {
-            a.rt.steam_drives.insert(
-                letter,
-                (format!("{letter}:\\SteamLibrary").into(), 300 << 30),
-            );
-        }
         a.execute_selected(i, cx);
-        assert!(a.popup == D::InstallDisk(i));
-        assert_eq!(a.rt.opened.len(), 1);
-        a.command(Cmd::InstallDisk(i, 'F'), cx);
-        assert_eq!(a.rt.opened.len(), 1);
-        a.rt.prefs.steam_commands = true;
-        let before = a.page;
-        a.command(Cmd::InstallDisk(i, 'D'), cx);
-        assert_eq!(a.rt.opened.last().unwrap(), "steam://install/381210");
-        assert!(a.page == before && a.popup == D::None);
+        assert!(a.page == P::Game(i) && a.popup == D::Connect(Store::Steam));
+        assert!(a.rt.transfers.is_empty() && a.rt.opened.len() == 1);
     });
 }
 #[test]
@@ -1299,12 +1395,21 @@ fn cancel_does_not_retarget_the_next_game(cx: &mut TestAppContext) {
             Transfer::pending(Target::Epic("42".into()), "One".into(), Some('C')),
             Transfer::pending(Target::Epic("73".into()), "Two".into(), Some('D')),
         ];
-        a.command(Cmd::AskCancel(0), cx);
-        assert!(a.popup == D::CancelDownload);
+        let key = a.rt.transfer_key(0);
+        a.rt.transfers[0].done += 1024;
+        assert_eq!(a.rt.transfer_index(key), Some(0));
+        a.command(Cmd::AskCancel(key), cx);
+        assert!(a.popup != D::CancelDownload);
+        a.rt.cancel_download = Some((crate::runtime::CancelKey::test(key), "One".into()));
         a.rt.transfers.remove(0);
+        assert!(a.rt.transfer_index(key).is_none());
+        let next = a.rt.transfer_key(0);
+        a.rt.profile_key += 1;
+        assert!(a.rt.transfer_index(next).is_none());
         a.command(Cmd::ConfirmCancel, cx);
-        assert!(a.popup == D::None && !a.rt.transfer_busy && a.rt.transfers.len() == 1);
-        assert!(a.rt.transfer_msg.contains("изменилась"));
+        assert!(a.popup == D::None && a.rt.transfers.len() == 1);
+        assert_eq!(a.rt.transfers[0].target, Target::Epic("73".into()));
+        assert!(a.rt.opened.is_empty());
     });
 }
 
@@ -1430,6 +1535,7 @@ fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
                 offer(10000001, "Example B", false),
             ],
             epic_sales: vec![EpicSale {
+                epic_items: vec![],
                 offer: offer(0, "Example A", true),
                 slug: "example-a".into(),
                 steam: Some(10000000),
@@ -1437,6 +1543,7 @@ fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
                 score: 0,
             }],
             epic: vec![FreeGame {
+                epic_items: vec![],
                 steam: 0,
                 ends: u64::MAX,
                 title: "Example C".into(),
@@ -1450,6 +1557,7 @@ fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
             steam: Some((10000000, "12 EUR".into())),
             epic: true,
             image: String::new(),
+            ..Default::default()
         });
         let owned = a.results().len();
         let mut first = None;
@@ -1492,10 +1600,7 @@ fn every_product_path_stays_in_dash_until_buy(cx: &mut TestAppContext) {
         a.act(a.product(id), cx);
         assert!(a.popup == D::Prices(id) && a.rt.opened.is_empty());
         a.act(A::Ui(Cmd::External(Route::Epic(id))), cx);
-        assert_eq!(
-            a.rt.opened,
-            ["com.epicgames.launcher://store/product/example-a"]
-        );
+        assert_eq!(a.rt.opened, ["https://store.epicgames.com/ru/p/example-a"]);
         a.rt.session = 1;
         a.apply_report(library::Report {
             games: library::catalog(),
@@ -1607,7 +1712,14 @@ fn upper_navigation_and_account_menu(cx: &mut TestAppContext) {
         ui.simulate_click(point(px(width - 196.), px(21.)), Modifiers::default());
         ui.run_until_parked();
         assert!(app.read_with(ui, |a, _| a.popup == D::Account));
-        ui.simulate_click(point(px(width - 244.), px(196.)), Modifiers::default());
+        ui.simulate_click(point(px(width - 244.), px(197.)), Modifiers::default());
+        ui.run_until_parked();
+        assert!(app.read_with(ui, |a, _| a.page == P::Inventory && a.popup == D::None));
+        ui.simulate_keystrokes("escape");
+        assert!(app.read_with(ui, |a, _| a.page == P::Games));
+        ui.simulate_click(point(px(width - 196.), px(21.)), Modifiers::default());
+        ui.run_until_parked();
+        ui.simulate_click(point(px(width - 244.), px(349.)), Modifiers::default());
         ui.run_until_parked();
         assert!(app.read_with(ui, |a, _| a.page == P::Settings && a.popup == D::None));
     }
@@ -1618,7 +1730,6 @@ fn steam_passive_mode_never_dispatches_transfer_actions(cx: &mut TestAppContext)
     use super::{
         library::downloads::{Phase, Transfer},
         model::Target,
-        studio::Cmd,
     };
     let (app, ui) = cx.add_window_view(|_, cx| {
         let mut a = Launcher::new(cx.focus_handle(), Instant::now());
@@ -1627,7 +1738,6 @@ fn steam_passive_mode_never_dispatches_transfer_actions(cx: &mut TestAppContext)
         a
     });
     app.update(ui, |a, cx| {
-        assert!(!a.rt.prefs.steam_commands);
         for id in [252490, 1422450, 4704690] {
             a.rt.transfers = vec![Transfer::pending(
                 Target::Steam(id),
@@ -1645,8 +1755,8 @@ fn steam_passive_mode_never_dispatches_transfer_actions(cx: &mut TestAppContext)
             ] {
                 a.rt.transfers[0].phase = phase;
                 a.control_transfer(0, cx);
-                a.command(Cmd::UpdateAndPlay(id), cx);
-                assert!(a.rt.opened.is_empty() && !a.rt.transfer_busy);
+
+                assert!(a.rt.opened.is_empty());
             }
         }
     });
@@ -1704,14 +1814,30 @@ fn update_from_game_keeps_page_and_scroll(cx: &mut TestAppContext) {
         let i = a.index("deadlock");
         a.goto(P::Game(i));
         a.scroll = 197.;
-        a.rt.prefs.steam_commands = true;
+        let folder = tempfile::tempdir().unwrap();
+        a.games[i].sources = vec![super::Launch {
+            target: Target::Steam(1422450),
+            dir: folder.path().to_owned(),
+            bytes: 1000,
+        }];
+        let _commands = a.rt.steam.test_update_catalog(1422450, 1);
+        a.rt.profile_key = a.rt.selected_profile_key();
+        a.rt.accounts.invalidate_owners();
+        a.rt.prefs.pause_while_playing = true;
+        a.rt.playing.insert("other".into());
         let mut t = Transfer::pending(Target::Steam(1422450), "Deadlock".into(), Some('C'));
         t.requested = None;
         t.phase = Phase::Update;
         a.rt.transfers = vec![t];
         a.control_transfer(0, cx);
         assert!(a.page == P::Game(i) && a.scroll == 197.);
-        assert!(a.rt.steam_request.is_some_and(|(id, _)| id == 1422450));
+        assert!(a.rt.installs.contains(&Target::Steam(1422450)) && a.rt.opened.is_empty());
+        assert_eq!(
+            a.rt.installs.attempt(&Target::Steam(1422450)).unwrap().0,
+            a.rt.steam.generation
+        );
+        assert_eq!(a.rt.transfers.len(), 1);
+        assert!(a.rt.transfers[0].phase == Phase::Queued);
     });
 }
 
@@ -1811,6 +1937,30 @@ fn transfer_rate_tracks_only_the_visible_active_game(cx: &mut TestAppContext) {
                 assert_eq!(a.poll_seconds(), if fast { 1 } else { 4 }, "{phase:?}");
             }
         }
+        let secondary = Target::Epic("second-account".into());
+        a.games[i].sources = vec![
+            super::model::Launch {
+                target: a.rt.transfers[0].target.clone(),
+                dir: Default::default(),
+                bytes: 0,
+            },
+            super::model::Launch {
+                target: secondary.clone(),
+                dir: Default::default(),
+                bytes: 0,
+            },
+        ];
+        a.rt.transfers[0].phase = Phase::Update;
+        let mut row = Transfer::pending(secondary, "Secondary".into(), None);
+        row.phase = Phase::Downloading;
+        a.rt.transfers.push(row);
+        a.page = P::Game(i);
+        assert_eq!(a.poll_seconds(), 1);
+        assert_eq!(a.transfer_for(&a.games[i]), Some(0));
+        assert_eq!(
+            a.display_transfer(&a.games[i]).unwrap().phase,
+            Phase::Downloading
+        );
         a.rt.transfers.clear();
         a.page = P::Downloads;
         assert_eq!(a.poll_seconds(), 4);
@@ -1836,6 +1986,7 @@ fn refresh_claim_on_open_product(cx: &mut TestAppContext) {
             let title = "Sea of Stars: Sunset Edition";
             let mut shop = library::network::Storefront::default();
             shop.epic.push(library::network::FreeGame {
+                epic_items: vec![],
                 steam,
                 title: title.into(),
                 url: "https://store.epicgames.com/ru/p/sea-of-stars".into(),
@@ -1847,10 +1998,7 @@ fn refresh_claim_on_open_product(cx: &mut TestAppContext) {
             let P::Game(old) = a.page else { panic!() };
             assert!(!a.games[old].owned);
             assert_eq!(a.license_intervals().0, 5);
-            a.open_link(
-                "com.epicgames.launcher://store/product/sea-of-stars".into(),
-                cx,
-            );
+            a.open_link("https://store.epicgames.com/ru/p/sea-of-stars".into(), cx);
             assert_eq!(a.license_intervals().0, 3);
             a.scroll = 102.;
             a.target = 102.;
@@ -1923,4 +2071,235 @@ fn local_epic_claim(cx: &mut TestAppContext) {
         };
         assert!(a.games[j].matches_name(&title) && a.games[j].available(Some(Store::Epic), false));
     });
+}
+
+#[gpui::test]
+fn owned_game_store_round_trip_preserves_library_details(cx: &mut TestAppContext) {
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, cx| {
+        a.motion = false;
+        a.goto(P::Games);
+        a.open_game(0, [48., 156., 186., 280.]);
+        assert!(a.games[0].owned && !a.on_store_product(0));
+        a.scroll = 227.;
+        a.act(A::Ui(super::Cmd::ProductDetails(0)), cx);
+        assert!(a.on_store_product(0));
+        for width in [920., 1280., 1920., 2560., 3840.] {
+            assert_eq!(
+                a.route_padding(a.page, width),
+                a.route_padding(P::Shop, width)
+            );
+            assert!(width - 2. * a.route_padding(a.page, width) <= 1680.);
+        }
+        a.act(A::Back, cx);
+        assert!(a.page == P::Game(0) && !a.on_store_product(0));
+        assert_eq!(
+            a.route_padding(a.page, 2560.),
+            super::view::page_padding(2560.)
+        );
+        assert_eq!(a.scroll, 227.);
+        a.act(A::Back, cx);
+        assert!(a.page == P::Games);
+    });
+}
+
+#[gpui::test]
+fn cloud_after_losing_saved_owner_requires_an_explicit_choice(cx: &mut TestAppContext) {
+    use crate::{cloud::Action, model::Target};
+    let (app, ui) = cx.add_window_view(|_, cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.motion = false;
+        a.rt.prefs.top_nav = true;
+        a
+    });
+    for width in [920., 1366.] {
+        ui.simulate_resize(gpui::size(px(width), px(720.)));
+        let (game, remaining) = app.update(ui, |a, cx| {
+            let i = a.index("cyberpunk");
+            a.sample_players(i, true, cx);
+            let id = a.games[i].steam;
+            let source = Target::Steam(id);
+            let other = a.rt.accounts.steam[0].generation;
+            let main = a.rt.steam.generation;
+            a.rt.accounts.remember = true;
+            assert!(a.rt.select_owner(&source, other));
+            a.rt.accounts.steam.clear();
+            a.rt.accounts.invalidate_owners();
+            a.goto(P::Game(i));
+            assert!(a.rt.preferred_owner(&source).is_none());
+            a.cloud_action(Action::Open(i), cx);
+            assert!(a.page == P::Cloud(i));
+            assert!(a.cloud_player(i).is_none());
+            assert_eq!(a.cloud_options(i).len(), 1);
+            a.cloud_action(Action::Select(id, other), cx);
+            assert!(a.cloud_player(i).is_none());
+            (i, main)
+        });
+        ui.run_until_parked();
+        let top = app.read_with(ui, |a, _| a.studio.inset[1]);
+        ui.simulate_click(point(px(width / 2.), px(top + 334.)), Modifiers::default());
+        app.update(ui, |a, cx| {
+            assert_eq!(a.cloud_player(game).map(|p| p.0), Some(remaining));
+            assert!(a
+                .rt
+                .preferred_owner(&Target::Steam(a.games[game].steam))
+                .is_none());
+            a.act(A::Back, cx);
+            assert!(a.page == P::Game(game));
+        });
+        ui.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn profile_hub_and_storage_click_paths(cx: &mut TestAppContext) {
+    let (app, ui) = cx.add_window_view(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        let mut a = Launcher::new(handle, Instant::now());
+        a.rt = super::runtime::Runtime::preview();
+        a.motion = false;
+        a.snapshot = None;
+        a.rt.prefs.top_nav = true;
+        a.profile_preview();
+        a.preview_epic_awards(cx);
+        a
+    });
+    let pos = |x: f32, y: f32| point(px(x), px(y));
+    let buttons = Modifiers::default();
+    let w = 1440.;
+    let nav = super::view::TOP_NAV;
+    ui.simulate_resize(gpui::size(px(w), px(900.)));
+    ui.run_until_parked();
+    ui.simulate_click(pos(720., 27.), buttons);
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::Showcase),
+        "fifth nav slot"
+    );
+    let pad = app.read_with(ui, |a, _| a.studio.pad);
+    ui.simulate_click(pos(w * 0.25, nav + 438.), buttons);
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::SteamProfile
+            && a.rt.decorations.friend.is_none()
+            && a.rt.opened.is_empty()),
+        "Steam opened internally"
+    );
+    // The full Back button moves the avatar and its action row down in compact mode.
+    for (width, row_y) in [(w, 186.), (920., 220.)] {
+        ui.simulate_resize(gpui::size(px(width), px(750.)));
+        ui.run_until_parked();
+        let right = (width + width.min(976.)) * 0.5;
+        ui.simulate_click(pos(right - 66., nav + row_y), buttons);
+        assert!(
+            app.read_with(ui, |a, _| a.popup == D::SteamMini && a.rt.opened.is_empty()),
+            "native mini {width}"
+        );
+        ui.simulate_keystrokes("escape");
+        assert!(app.read_with(ui, |a, _| a.popup == D::None
+            && a.page == P::SteamProfile
+            && a.rt.opened.is_empty()));
+        ui.simulate_click(pos(right - 182., nav + row_y), buttons);
+        assert!(
+            app.read_with(ui, |a, _| a.editor_open() && a.rt.opened.is_empty()),
+            "native editor {width}"
+        );
+        ui.simulate_keystrokes("escape");
+        assert!(app.read_with(ui, |a, _| a.page == P::SteamProfile && !a.editor_open()));
+    }
+    ui.simulate_resize(gpui::size(px(w), px(900.)));
+    ui.run_until_parked();
+    ui.simulate_click(pos(pad + 55., nav + 26.), buttons);
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::Showcase),
+        "back to DASH"
+    );
+    ui.simulate_click(pos(w * 0.75, nav + 438.), buttons);
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::EpicProfile
+            && a.rt.opened.is_empty()),
+        "Epic opened internally"
+    );
+    ui.simulate_keystrokes("escape");
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::Showcase),
+        "back from Epic"
+    );
+    app.update(ui, |a, cx| {
+        a.studio.settings_tab = 7;
+        a.act(A::Go(P::Settings), cx);
+    });
+    ui.simulate_click(pos(w - pad - 91., nav + 61.), buttons);
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::Storage),
+        "storage from settings"
+    );
+    ui.simulate_click(pos(pad + 21., nav + 61.), buttons);
+    assert!(
+        app.read_with(ui, |a, _| a.page == P::Settings
+            && a.studio.settings_tab == 7),
+        "storage restores settings"
+    );
+    app.update(ui, |a, cx| {
+        a.rt.egs.library = None;
+        a.act(A::Go(P::EpicProfile), cx);
+        assert!(a.page == P::Settings && a.popup == D::Players);
+        assert!(
+            super::LANDING[4].0 == P::Storage
+                && super::LANDING[5].0 == P::Stats
+                && super::LANDING[6].0 == P::Showcase
+        );
+    });
+}
+
+#[cfg(feature = "previews")]
+#[gpui::test]
+fn download_card_keeps_controls_on_the_current_job(cx: &mut TestAppContext) {
+    for w in [920., 1440.] {
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            let mut a = Launcher::new(handle, Instant::now());
+            a.rt = super::runtime::Runtime::preview();
+            a.motion = false;
+            a.snapshot = None;
+            a.rt.prefs.top_nav = true;
+            a.preview_downloads(false);
+            a.goto(P::Downloads);
+            a
+        });
+        ui.simulate_resize(gpui::size(px(w), px(900.)));
+        ui.run_until_parked();
+        let pad = app.read_with(ui, |a, _| a.studio.pad);
+        let y = super::view::TOP_NAV + 111. + 288. - 42.;
+        let end = w - pad - if w < 1000. { 18. } else { 25. };
+        let pos = |x: f32, y: f32| point(px(x), px(y));
+        ui.simulate_click(
+            pos(pad + 74., super::view::TOP_NAV + 180.),
+            Modifiers::default(),
+        );
+        assert!(
+            app.read_with(ui, |a, _| a.page == P::Game(a.index("cyberpunk"))),
+            "banner at {w}"
+        );
+        ui.simulate_keystrokes("escape");
+        assert!(app.read_with(ui, |a, _| a.page == P::Downloads));
+        ui.simulate_click(
+            pos(end - if w < 1000. { 131. } else { 178. }, y),
+            Modifiers::default(),
+        );
+        assert!(
+            app.read_with(ui, |a, _| a.popup == D::CancelDownload),
+            "cancel at {w}"
+        );
+        ui.simulate_keystrokes("escape");
+        assert!(app.read_with(ui, |a, _| a.rt.installs.can_control(&a.rt.transfers[0])));
+        ui.simulate_click(pos(end - 48., y), Modifiers::default());
+        assert!(
+            app.read_with(ui, |a, _| !a.rt.installs.can_control(&a.rt.transfers[0])
+                && a.rt.transfers.len() == 3
+                && a.page == P::Downloads
+                && a.rt.opened.is_empty()),
+            "pause at {w}"
+        );
+    }
 }

@@ -1,5 +1,46 @@
 use embed_manifest::{embed_manifest, manifest::HeapType, new_manifest};
 
+// Regular PowerShell sessions don't normally have the Windows SDK on PATH.
+fn resource_compiler() -> std::path::PathBuf {
+    use std::{env, path::PathBuf};
+    for key in ["PATH", "WindowsSdkDir", "ProgramFiles(x86)"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    if let Some(path) = env::var_os("PATH").and_then(|path| {
+        env::split_paths(&path)
+            .map(|p| p.join("rc.exe"))
+            .find(|p| p.is_file())
+    }) {
+        return path;
+    }
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => "x86",
+    };
+    let sdk = env::var_os("WindowsSdkDir").map(PathBuf::from).or_else(|| {
+        env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Windows Kits/10"))
+    });
+    let missing = "Install the Windows SDK or put rc.exe on PATH to embed DASH version and icon";
+    sdk.and_then(|p| std::fs::read_dir(p.join("bin")).ok())
+        .expect(missing)
+        .flatten()
+        .filter_map(|dir| {
+            let version = dir
+                .file_name()
+                .to_str()?
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let rc = dir.path().join(arch).join("rc.exe");
+            rc.is_file().then_some((version, rc))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, rc)| rc)
+        .expect(missing)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=DASH.ico");
@@ -56,17 +97,16 @@ END
         }
     } else {
         std::fs::write(out.join("app.rc"), rc).unwrap();
-        if std::process::Command::new("rc.exe")
+        let compiled = std::process::Command::new(resource_compiler())
             .current_dir(&out)
             .args(["/nologo", "app.rc"])
             .status()
-            .is_ok_and(|s| s.success())
-        {
-            println!(
-                "cargo:rustc-link-arg-bins={}",
-                out.join("app.res").display()
-            );
-        }
+            .expect("Could not run Windows resource compiler");
+        assert!(compiled.success(), "Failed to compile DASH resources");
+        println!(
+            "cargo:rustc-link-arg-bins={}",
+            out.join("app.res").display()
+        );
     }
     embed_manifest(manifest).expect("Windows application manifest");
 }

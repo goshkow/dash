@@ -1,4 +1,11 @@
 //! Windows interfaces used by the launcher. No command lines or shell interpolation for URIs.
+pub(crate) mod activity_index;
+mod game_activity;
+mod retry;
+pub(crate) use game_activity::GameActivity;
+pub(crate) mod steam_audio;
+pub(crate) mod steam_client;
+pub(crate) mod steam_runtime;
 use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
@@ -42,39 +49,48 @@ pub fn number(folder: &str, field: &str) -> u32 {
         .map(|w| w[0] as u32 + (u32::from(w[1]) << 16))
         .unwrap_or_default()
 }
+#[cfg(test)]
 pub fn steam_game() -> u32 {
+    steam_activity().0
+}
+pub fn steam_activity() -> (u32, u32) {
     let id = number(r"Software\Valve\Steam", "RunningAppID");
     if id != 0
         && id != u32::MAX
         && number(&format!(r"Software\Valve\Steam\Apps\{id}"), "Running") != 0
-        && number(r"Software\Valve\Steam\ActiveProcess", "ActiveUser") != 0
     {
-        id
-    } else {
-        0
+        let user = number(r"Software\Valve\Steam\ActiveProcess", "ActiveUser");
+        if user != 0 && user != u32::MAX {
+            return (id, user);
+        }
     }
+    (0, 0)
 }
 pub fn windows_country() -> Option<String> {
     registry(r"Control Panel\International\Geo", "Name", false).map(|w| string(&w))
 }
-pub fn steam_folder() -> PathBuf {
+pub(crate) fn registered_steam_folder() -> Option<PathBuf> {
     registry(r"Software\Valve\Steam", "SteamPath", false)
         .map(|s| PathBuf::from(string(&s)))
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
-        })
+        .filter(|root| root.is_absolute())
+}
+pub fn steam_folder() -> PathBuf {
+    registered_steam_folder().unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
+    })
 }
 pub fn capacity(letter: char) -> Option<(u64, u64)> {
-    let (mut total, mut free) = (0, 0);
+    let (mut total, mut available) = (0, 0);
+    // Both figures must describe the caller's quota, not all users' free space.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide(format!("{letter}:\\")).as_ptr(),
-            null_mut(),
+            &mut available,
             &mut total,
-            &mut free,
+            null_mut(),
         )
     };
-    (ok != 0 && total > 0).then_some((total, free))
+    (ok != 0 && total > 0).then_some((total, available))
 }
 pub fn log(event: &str) {
     use std::io::Write;
@@ -98,146 +114,38 @@ pub fn log(event: &str) {
         );
     }
 }
+pub fn web_link(target: &str) -> bool {
+    !target.contains(['\0', '"', '\r', '\n'])
+        && target.starts_with("https://")
+        && url::Url::parse(target).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
 pub fn open(target: &str) -> bool {
-    open_uri(target, 1)
-}
-// Restore DASH only when the Steam library takes focus immediately after a
-// user request. Never interfere with confirmation dialogs or a user switch.
-fn launch_install(exe: &Path, args: &str) -> bool {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-        },
-        UI::{
-            Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
-            WindowsAndMessaging::*,
-        },
-    };
-    unsafe {
-        let before = GetForegroundWindow();
-        let mut pid = 0;
-        GetWindowThreadProcessId(before, &mut pid);
-        let mut input = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        let watch = pid == std::process::id() && GetLastInputInfo(&mut input) != 0;
-        let stamp = input.dwTime;
-        let sent = ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            wide(exe).as_ptr(),
-            wide(args).as_ptr(),
-            null(),
-            SW_HIDE,
-        ) as isize
-            > 32;
-        if !sent || !watch {
-            return sent;
-        }
-        let root = exe.parent().unwrap_or(exe).to_string_lossy().to_lowercase();
-        for _ in 0..75 {
-            std::thread::sleep(std::time::Duration::from_millis(32));
-            if GetLastInputInfo(&mut input) == 0 || input.dwTime != stamp {
-                break;
-            }
-            let win = GetForegroundWindow();
-            if win == before || win.is_null() {
-                continue;
-            }
-            let mut title = [0u16; 64];
-            GetWindowTextW(win, title.as_mut_ptr(), 64);
-            if string(&title) != "Steam" {
-                break;
-            }
-            GetWindowThreadProcessId(win, &mut pid);
-            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if proc.is_null() {
-                break;
-            }
-            let mut buffer = [0u16; 1024];
-            let mut len = buffer.len() as u32;
-            let ok = QueryFullProcessImageNameW(proc, 0, buffer.as_mut_ptr(), &mut len);
-            CloseHandle(proc);
-            let path = PathBuf::from(string(&buffer).to_lowercase());
-            if ok != 0
-                && path.starts_with(&root)
-                && matches!(
-                    path.file_name().and_then(|v| v.to_str()),
-                    Some("steam.exe" | "steamwebhelper.exe")
-                )
-                && GetForegroundWindow() == win
-                && GetLastInputInfo(&mut input) != 0
-                && input.dwTime == stamp
-                && IsWindow(before) != 0
-            {
-                ShowWindowAsync(win, SW_SHOWMINNOACTIVE);
-                SetForegroundWindow(before);
-            }
-            break;
-        }
-        sent
-    }
-}
-pub fn install(app: u32, disk: Option<char>) -> bool {
-    if app == 0 {
+    if !web_link(target) {
         return false;
     }
-    let root = steam_folder();
-    let exe = root.join("steam.exe");
-    if !exe.is_absolute() || !exe.is_file() {
-        return false;
-    }
-    let mut args = format!("-silent +app_install {app}");
-    if let Some(letter) = disk {
-        let Some(index) = crate::library::downloads::volume(&root, letter) else {
-            return false;
-        };
-        args.push_str(&format!(" {index}"));
-    }
-    if cfg!(test) {
-        return false;
-    }
-    let sent = launch_install(&exe, &args);
-    log(&format!(
-        "Steam app={app} install request dispatched={sent}"
-    ));
-    sent
+    shell_open(target)
 }
-fn open_uri(target: &str, show: i32) -> bool {
-    if !["https://", "steam://", "com.epicgames.launcher://"]
-        .iter()
-        .any(|prefix| target.starts_with(prefix))
-        || target.contains(['\0', '"', '\r', '\n'])
+
+// Steamworks delivers GameLobbyJoinRequested to running games through
+// their own client. This is a separate, explicitly labelled user action.
+// Never activate a protocol for an idle Steam client or a different account.
+pub(crate) fn join_running(owner: u64, peer: u64, lobby: dash_cm::Lobby) -> Result<(), &'static str> {
+    if cfg!(any(test, feature = "previews"))
+        || !dash_cm::is_person(owner)
+        || !dash_cm::is_person(peer)
+        || steam_activity() != (lobby.app, owner as u32)
     {
-        return false;
+        return Err("Игра или аккаунт Steam изменились. Проверьте приглашение.");
     }
-    if let Some(route) = target.strip_prefix("steam://") {
-        let exe = steam_folder().join("steam.exe");
-        let kind = route.split('/').next().unwrap_or_default();
-        if exe.is_absolute() && exe.is_file() {
-            let mut command = std::process::Command::new(exe);
-            if let Some(id) = route
-                .strip_prefix("run/")
-                .and_then(|v| v.parse::<u32>().ok())
-            {
-                command.arg("-silent").arg("-applaunch").arg(id.to_string());
-            } else {
-                command.arg(target);
-            }
-            match command.spawn() {
-                Ok(_) => {
-                    log(&format!("Steam {kind}: dispatched"));
-                    return true;
-                }
-                Err(e) => log(&format!(
-                    "Steam {kind}: spawn failed {:?}",
-                    e.raw_os_error()
-                )),
-            }
-        }
-    }
+    steam_client::join_running(owner, peer, lobby)
+}
+
+fn shell_open(target: &str) -> bool {
     let status = unsafe {
         ShellExecuteW(
             null_mut(),
@@ -245,7 +153,7 @@ fn open_uri(target: &str, show: i32) -> bool {
             wide(target).as_ptr(),
             null(),
             null(),
-            show,
+            1,
         ) as isize
     };
     if status <= 32 {
@@ -270,18 +178,99 @@ pub fn folder(dir: &Path) -> bool {
             > 32
     }
 }
+fn process_prefix(dir: &Path) -> Option<String> {
+    if !dir.is_absolute() || dir.parent().is_none() {
+        return None;
+    }
+    Some(format!(
+        "{}\\",
+        dir.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    ))
+}
+
+pub(crate) fn process_running(exe_name: &str) -> bool {
+    #[cfg(any(test, feature = "previews"))]
+    {
+        let _ = exe_name;
+        false
+    }
+    #[cfg(not(any(test, feature = "previews")))]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+            System::Diagnostics::ToolHelp::*,
+        };
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of_val(&entry) as u32;
+            let mut found = false;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&n| n == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case(exe_name) {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
+}
+
 pub fn active(dir: &Path) -> bool {
+    process_prefix(dir).is_some_and(|prefix| any_process_image(|_, path| path.starts_with(&prefix)))
+}
+
+fn process_image(pid: u32, watch: bool) -> Option<(std::os::windows::io::OwnedHandle, String)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | if watch { PROCESS_SYNCHRONIZE } else { 0 };
+    let raw = unsafe { OpenProcess(access, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut name = [0u16; 2048];
+    let mut len = name.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(raw, 0, name.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&name[..len as usize]).to_lowercase();
+    Some((process, path))
+}
+
+fn any_process_image(matches: impl FnMut(u32, &str) -> bool) -> bool {
+    any_process_image_if(|_| true, matches)
+}
+
+fn any_process_image_if(
+    mut candidate: impl FnMut(&[u16]) -> bool,
+    mut matches: impl FnMut(u32, &str) -> bool,
+) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::{Diagnostics::ToolHelp::*, Threading::*},
+        System::Diagnostics::ToolHelp::*,
     };
-    if !dir.is_absolute() || dir.parent().is_none() {
-        return false;
-    }
-    let prefix = format!(
-        "{}\\",
-        dir.to_string_lossy().trim_end_matches('\\').to_lowercase()
-    );
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -292,18 +281,12 @@ pub fn active(dir: &Path) -> bool {
         let mut next = Process32FirstW(snap, &mut entry);
         let mut found = false;
         while next != 0 {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-            if !handle.is_null() {
-                let mut len = 2048;
-                let mut name = [0u16; 2048];
-                if QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut len) != 0 {
-                    found = String::from_utf16_lossy(&name[..len as usize])
-                        .to_lowercase()
-                        .starts_with(&prefix);
-                }
-                CloseHandle(handle);
-                if found {
-                    break;
+            if candidate(&entry.szExeFile) {
+                if let Some((_handle, path)) = process_image(entry.th32ProcessID, false) {
+                    if matches(entry.th32ProcessID, &path) {
+                        found = true;
+                        break;
+                    }
                 }
             }
             next = Process32NextW(snap, &mut entry);
@@ -334,17 +317,19 @@ pub fn steam_api_ready() -> bool {
 
 /// HTTPS only, on a background worker. Keep the optional API key out of URLs, logs and redirects.
 pub fn fetch(host: &str, path: &str, auth: bool) -> Option<Vec<u8>> {
-    fetch_part(host, path, auth, None)
+    retry::get(host, path, auth, |temporary| {
+        fetch_once(host, path, auth, None, |_| {}, temporary)
+    })
 }
 pub fn store_header(path: &str) -> Option<String> {
-    let head = fetch_part("store.steampowered.com", path, false, Some(65536))?;
+    let head = fetch_progress("store.steampowered.com", path, false, Some(65536), |_| {})?;
     Some(String::from_utf8_lossy(&head).into_owned())
 }
-// Reuse a worker’s WinHTTP connection pool without cookies.
+// Set options before publishing the session. Each request owns its connection.
 fn http_session() -> Handle {
     unsafe {
         let agent = Handle(WinHttpOpen(
-            wide("DashLauncher/1.0").as_ptr(),
+            wide(concat!("DashLauncher/", env!("CARGO_PKG_VERSION"))).as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -356,18 +341,56 @@ fn http_session() -> Handle {
         agent
     }
 }
-thread_local! {static PUBLIC_HTTP: std::rc::Rc<Handle>=std::rc::Rc::new(http_session());}
+// The anonymous pool belongs to the process. Calling WinHttpCloseHandle from a
+// thread-local destructor during Windows process detach can deadlock on the loader lock.
+// SAFETY: WinHttpConnect supports simultaneous calls on the same session. Only this
+// sealed handle is shared, never a request, credentials or mutable options.
+// https://learn.microsoft.com/windows/win32/winhttp/concurrency-in-winhttp
+struct PublicSession(Handle);
+unsafe impl Send for PublicSession {}
+unsafe impl Sync for PublicSession {}
+
+fn public_session(host: &str) -> Option<&'static Handle> {
+    static POOL: std::sync::OnceLock<PublicSession> = std::sync::OnceLock::new();
+    static EPIC: std::sync::OnceLock<PublicSession> = std::sync::OnceLock::new();
+    // Steam discovery can issue many simultaneous catalog and image requests.
+    // Keep Epic's initial layout and giveaways independent of that burst.
+    let pool = if host == "store-site-backend-static.ak.epicgames.com" {
+        &EPIC
+    } else {
+        &POOL
+    };
+    if let Some(session) = pool.get() {
+        return Some(&session.0);
+    }
+    let agent = http_session();
+    if agent.0.is_null() {
+        return None;
+    }
+    Some(&pool.get_or_init(move || PublicSession(agent)).0)
+}
 static COMMUNITY_PAUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn fetch_part(host: &str, path: &str, auth: bool, limit: Option<usize>) -> Option<Vec<u8>> {
-    fetch_progress(host, path, auth, limit, |_| {})
+pub(crate) fn community_paused() -> bool {
+    COMMUNITY_PAUSED.load(std::sync::atomic::Ordering::Relaxed) > crate::library::now()
 }
+
 pub fn fetch_progress(
     host: &str,
     path: &str,
     auth: bool,
     limit: Option<usize>,
+    progress: impl FnMut(usize),
+) -> Option<Vec<u8>> {
+    fetch_once(host, path, auth, limit, progress, &mut false)
+}
+fn fetch_once(
+    host: &str,
+    path: &str,
+    auth: bool,
+    limit: Option<usize>,
     mut progress: impl FnMut(usize),
+    temporary: &mut bool,
 ) -> Option<Vec<u8>> {
     if auth && host != "api.steampowered.com" {
         return None;
@@ -380,15 +403,15 @@ pub fn fetch_progress(
     };
     unsafe {
         let community = host == "steamcommunity.com" && !auth;
-        if community
-            && COMMUNITY_PAUSED.load(std::sync::atomic::Ordering::Relaxed) > crate::library::now()
-        {
+        if community && community_paused() {
             return None;
         }
+        let authenticated;
         let agent = if auth {
-            std::rc::Rc::new(http_session())
+            authenticated = http_session();
+            &authenticated
         } else {
-            PUBLIC_HTTP.with(Clone::clone)
+            public_session(host)?
         };
         if agent.0.is_null() {
             return None;
@@ -409,6 +432,15 @@ pub fn fetch_progress(
         if req.0.is_null() {
             return None;
         }
+        // The large, shared Epic layout can take more than seven seconds
+        // to send its first bytes on a cold edge. This applies only to the
+        // anonymous background catalog request, never login or game traffic.
+        if !auth
+            && host == "store-site-backend-static.ak.epicgames.com"
+            && path.starts_with("/storefrontLayout?")
+        {
+            WinHttpSetTimeouts(req.0, 3500, 3500, 5000, 10500);
+        }
         // Only release binaries follow the HTTPS redirect to GitHub's asset CDN.
         // WinHTTP defaults to refusing HTTPS -> HTTP redirects.
         let asset = host == "github.com" && path.starts_with("/goshkow/dash/releases/download/");
@@ -426,6 +458,27 @@ pub fn fetch_progress(
         {
             return None;
         }
+        // Layouts and StoreBrowse documents can be several MB before gzip.
+        // Leave binary downloads, authenticated requests and their byte counts alone.
+        // WinHTTP negotiates and decodes the body. The cap below applies after decoding.
+        if !auth
+            && matches!(
+                host,
+                "store-site-backend-static.ak.epicgames.com"
+                    | "store-content.ak.epicgames.com"
+                    | "store.steampowered.com"
+                    | "api.steampowered.com"
+                    | "api.steamcmd.net"
+            )
+        {
+            let codecs = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+            let _ = WinHttpSetOption(
+                req.0,
+                WINHTTP_OPTION_DECOMPRESSION,
+                (&codecs as *const u32).cast(),
+                4,
+            );
+        }
         if WinHttpSendRequest(
             req.0,
             headers.as_ptr(),
@@ -437,6 +490,7 @@ pub fn fetch_progress(
         ) == 0
             || WinHttpReceiveResponse(req.0, null_mut()) == 0
         {
+            *temporary = retry::transport(windows_sys::Win32::Foundation::GetLastError());
             return None;
         }
         let mut code = 0u32;
@@ -453,6 +507,7 @@ pub fn fetch_progress(
             return None;
         }
         if code != 200 {
+            *temporary = retry::status(code);
             if host.ends_with("steampowered.com") || host == "steamcommunity.com" {
                 log(&format!("HTTP {host} status={code}"));
             }
@@ -470,6 +525,7 @@ pub fn fetch_progress(
         while data.len() <= max * 1024 * 1024 {
             let mut n = 0;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 {
+                *temporary = retry::transport(windows_sys::Win32::Foundation::GetLastError());
                 return None;
             }
             if n == 0 {
@@ -482,5 +538,45 @@ pub fn fetch_progress(
             }
         }
         None
+    }
+}
+
+// Wall time of the Windows process before our Rust entry point. The monotonic
+// timer starts in main, so a slow load of the executable would otherwise be
+// attributed to library or window initialization by an external stopwatch.
+pub(crate) fn report_process_start(entry: std::time::Instant) {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            SystemInformation::GetSystemTimePreciseAsFileTime,
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    let ticks = |v: FILETIME| ((v.dwHighDateTime as u64) << 32) | v.dwLowDateTime as u64;
+    let (mut created, mut exit, mut kernel, mut user, mut now) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: all outputs are writable, distinct FILETIMEs. The process
+    // pseudo-handle is local to this process and needs no CloseHandle.
+    unsafe {
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) == 0
+        {
+            return;
+        }
+        GetSystemTimePreciseAsFileTime(&mut now);
+    }
+    if let Some(age) = ticks(now).checked_sub(ticks(created)) {
+        let before = (age as u128 / 10).saturating_sub(entry.elapsed().as_micros());
+        eprintln!("Before_main_us={before}");
     }
 }

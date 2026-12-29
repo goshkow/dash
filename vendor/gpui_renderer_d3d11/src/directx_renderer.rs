@@ -91,6 +91,7 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    static_overlay_presented: bool,
 }
 
 /// Direct3D objects
@@ -244,6 +245,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            static_overlay_presented: false,
         })
     }
 
@@ -318,7 +320,7 @@ impl D3D11Renderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self) -> Result<bool> {
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -326,7 +328,8 @@ impl D3D11Renderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        Ok(result.0 == 0) // S_OK only. Occluded windows must retry.
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -337,6 +340,7 @@ impl D3D11Renderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        self.static_overlay_presented = false;
         let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
@@ -415,8 +419,28 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        // High-rate input keeps GPUI presenting for one second after the
+        // scene stops changing. DirectComposition already retains the last
+        // successful surface and composites the game independently. Don't
+        // rotate an unwritten back buffer or discard a new paint.
+        let painted = self.atlas.take_paint_started();
+        let overlay = background_appearance == WindowBackgroundAppearance::Transparent
+            && self.direct_composition.is_some();
+        if overlay && !painted && self.static_overlay_presented {
+            return Ok(());
+        }
+        self.static_overlay_presented = false;
         self.render(scene, background_appearance)?;
-        self.present()
+        self.static_overlay_presented = self.present()?
+            && painted
+            && overlay
+            && scene.surfaces.is_empty()
+            && scene.native_views.is_empty()
+            && scene
+                .monochrome_sprites
+                .iter()
+                .all(|s| s.animation == Default::default());
+        Ok(())
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -529,6 +553,7 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<image::RgbaImage> {
+        self.static_overlay_presented = false;
         // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
         // tile references from the previous device; drawing before the forced
         // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
@@ -641,6 +666,7 @@ impl D3D11Renderer {
         if self.width == width && self.height == height {
             return Ok(());
         }
+        self.static_overlay_presented = false;
         self.width = width;
         self.height = height;
 
@@ -1903,5 +1929,92 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod overlay_replay {
+    use super::*;
+    use crate::D3D11Session;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+    use windows::core::w;
+
+    struct Hidden(HWND);
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    // Real swap-chain counters. Requires a Windows graphics session.
+    #[test]
+    #[ignore]
+    fn transparent_replay_keeps_new_paints_and_drops_only_idle_presents() -> Result<()> {
+        let hwnd = Hidden(unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1920,
+                1080,
+                None,
+                None,
+                None,
+                None,
+            )?
+        });
+        let session = D3D11Session::new(false)?;
+        let mut r = session.create_renderer(
+            hwnd.0,
+            FontRenderingParams {
+                gamma_ratios: [1.; 4],
+                grayscale_enhanced_contrast: 1.,
+                subpixel_enhanced_contrast: 1.,
+                is_bgr: false,
+            },
+        )?;
+        let size = |width| Size {
+            width: DevicePixels(width),
+            height: DevicePixels(1080),
+        };
+        r.resize(size(1920));
+        let scene = Scene::default();
+        let count = |r: &D3D11Renderer| unsafe {
+            r.resources
+                .as_ref()
+                .unwrap()
+                .swap_chain
+                .GetLastPresentCount()
+                .unwrap()
+        };
+        use WindowBackgroundAppearance::{Opaque, Transparent};
+        let atlas = r.sprite_atlas();
+        let _ = atlas.take_glyphs_invalidated();
+        r.draw(&scene, Transparent)?;
+        let start = count(&r);
+        assert!(start > 0);
+        for _ in 0..120 {
+            r.draw(&scene, Transparent)?;
+        }
+        assert_eq!(count(&r), start);
+        for _ in 0..3 {
+            let _ = atlas.take_glyphs_invalidated();
+            r.draw(&scene, Transparent)?;
+        }
+        assert_eq!(count(&r), start + 3);
+        r.resize(size(1900));
+        let resized = count(&r);
+        r.draw(&scene, Transparent)?;
+        assert_eq!(count(&r), resized + 1);
+        for _ in 0..2 {
+            r.draw(&scene, Opaque)?;
+        }
+        assert_eq!(count(&r), resized + 3);
+        Ok(())
     }
 }

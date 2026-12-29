@@ -1,4 +1,28 @@
 use super::*;
+mod search;
+
+const PICKER_ROW: f32 = 50.;
+const PICKER_CHROME: f32 = 174.;
+
+fn picker_height(window: f32, games: usize) -> f32 {
+    let count = ((window - 70. - PICKER_CHROME) / PICKER_ROW).floor();
+    PICKER_CHROME + count.clamp(1., games.clamp(1, 9) as f32) * PICKER_ROW
+}
+
+// Both panes must use the same search results and shelf membership for a frame.
+pub(crate) struct LibraryRows {
+    query: search::Query,
+    ids: Vec<usize>,
+    rank: Vec<usize>,
+    flat: bool,
+    pub(super) groups: Vec<Vec<usize>>,
+}
+
+fn first_item(top: f32, scroll: f32, step: f32, cols: usize) -> usize {
+    // Include the row crossing the top margin, including exact pixel boundaries.
+    let rows = ((scroll - 20. - top) / step).floor() as usize;
+    rows.saturating_sub(1) * cols
+}
 
 #[derive(Clone, Copy)]
 struct DragGame {
@@ -70,20 +94,19 @@ impl Launcher {
     }
 
     fn news_strip(&self, mut d: Div, w: f32, cx: &mut Cx) -> (Div, f32) {
-        if self.rt.prefs.hide_library_news {
+        if self.rt.prefs.hide_library_news || self.rt.feed.is_empty() {
             return (d, 0.);
         }
         let mut items = self
             .games
             .iter()
             .enumerate()
-            .filter(|(_, g)| self.public_game(g))
             .filter_map(|(i, g)| self.rt.feed.get(&g.uid).map(|s| (i, g, s)))
+            .filter(|(_, g, _)| self.public_game(g))
             .collect::<Vec<_>>();
         if items.is_empty() {
             return (d, 0.);
         }
-        items.sort_by_key(|(_, _, s)| std::cmp::Reverse(s.timestamp));
         let cols = if w >= 1120. {
             4
         } else if w >= 790. {
@@ -121,6 +144,7 @@ impl Launcher {
         if self.scroll > total + TOP_NAV {
             return (d, total);
         }
+        items.sort_by_key(|(_, _, s)| std::cmp::Reverse(s.timestamp));
         d = d.child(label(0., 40., w - 140., "Что нового", 23., BOLD, WHITE));
         let len = items.len();
         if len > count {
@@ -158,7 +182,7 @@ impl Launcher {
             let art = if let Some(path) = &s.image {
                 art::framed(img(path.clone()), width, height, 12.)
             } else {
-                picture(g.key, Small, width, height, 12.)
+                picture(g.library_art(Small), Small, width, height, 12.)
             };
             let tile = rect(x, 0., width, height + 52.)
                 .opacity(motion::smooth(visible))
@@ -173,7 +197,7 @@ impl Launcher {
                     WHITE,
                 ))
                 .child(rect(0., height + 33., 17., 17.).child(picture(
-                    g.key,
+                    g.library_art(art::Kind::AppIcon(g.steam)),
                     art::Kind::AppIcon(g.steam),
                     17.,
                     17.,
@@ -189,25 +213,69 @@ impl Launcher {
                     MUTED,
                 ));
             strip = strip.child(
-                click(format!("news-item-{n}-{i}"), tile, A::FeedArticle(i), cx)
-                    .hover(|s| s.opacity(0.82)),
+                article_click(
+                    format!("news-item-{n}-{i}"),
+                    tile,
+                    A::FeedArticle(i),
+                    cx,
+                    width,
+                    height,
+                )
+                .hover(|s| s.opacity(0.82)),
             );
         }
         (d.child(strip), total)
     }
-    pub(super) fn library_view(&self, mut d: Div, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
-        let (base, offset) = self.news_strip(d, w, cx);
-        d = rect(0., offset, w, 188.);
-        let ids = self.results();
-        let allowed: std::collections::HashSet<_> = ids.iter().copied().collect();
-        let filtered = self.studio.only_favorites || self.filter.is_some() || self.installed;
+    pub(super) fn library_rows(&self) -> LibraryRows {
+        let query = search::Query::parse(&self.query);
+        let ids = self.library_matches(&query);
         let flat = self.studio.flat || !self.query.is_empty() || self.studio.only_favorites;
-        let mut order = vec![usize::MAX; self.games.len()];
-        if self.sort != 0 {
+        let mut rank = Vec::new();
+        let mut groups = Vec::new();
+        if !flat || (self.rt.prefs.top_nav && !self.rt.prefs.hide_browser) {
+            rank.resize(self.games.len(), usize::MAX);
             for (pos, &i) in ids.iter().enumerate() {
-                order[i] = pos;
+                rank[i] = pos;
+            }
+            for shelf in &self.studio.shelves {
+                groups.push(
+                    shelf
+                        .items
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            rank.get(i).is_some_and(|&n| n != usize::MAX)
+                                && match shelf.special {
+                                    1 => self.games[i].favorite,
+                                    3 => self.games[i].installed(),
+                                    _ => true,
+                                }
+                        })
+                        .collect(),
+                );
             }
         }
+        LibraryRows {
+            query,
+            ids,
+            rank,
+            flat,
+            groups,
+        }
+    }
+
+    pub(super) fn library_view(
+        &self,
+        w: f32,
+        h: f32,
+        library: &LibraryRows,
+        cx: &mut Cx,
+    ) -> (Div, f32) {
+        let (base, offset) = self.news_strip(rect(0., 0., w, h), w, cx);
+        let mut d = rect(0., offset, w, 188.);
+        let ids = &library.ids;
+        let flat = library.flat;
+        let filtered = self.studio.only_favorites || self.filter.is_some() || self.installed;
         let compact = w < 850.;
         let tools = if compact { 302. } else { 346. };
         let sw = (w - tools - 217.).clamp(140., 330.);
@@ -300,7 +368,11 @@ impl Launcher {
                 123.,
                 if compact { 154. } else { 179. },
                 37.,
-                ["Мой порядок", "По алфавиту", "По времени"][self.sort],
+                if self.sort == 0 && !library.query.title.is_empty() {
+                    "По совпадению"
+                } else {
+                    ["Мой порядок", "По алфавиту", "По времени"][self.sort]
+                },
                 "sort",
                 A::Sort,
                 cx,
@@ -360,8 +432,9 @@ impl Launcher {
                 A::List,
                 cx,
             ));
-        d = base.child(d);
-        let mut y = 209. + offset;
+        let (header, extra) = self.quick_search(d, w, &library.query, cx);
+        d = base.child(header.h(px(188. + extra)));
+        let mut y = 209. + offset + extra;
         if ids.is_empty() {
             let empty = !self.games.iter().any(|g| self.visible(g));
             let (title, action, cmd) = if empty && self.games.iter().any(|g| g.owned) {
@@ -370,7 +443,7 @@ impl Launcher {
                 (
                     "Здесь появятся ваши игры",
                     "Подключения",
-                    A::Show(D::Profile),
+                    A::Show(if self.demo { D::Profile } else { D::Players }),
                 )
             } else {
                 (
@@ -404,41 +477,14 @@ impl Launcher {
             if flat && shelf.special != if self.studio.only_favorites { 1 } else { 2 } {
                 continue;
             }
-            let mut items: Vec<_> = if flat {
-                ids.clone()
+            let mut items = std::borrow::Cow::Borrowed(if flat {
+                ids.as_slice()
             } else {
-                shelf
-                    .items
-                    .iter()
-                    .copied()
-                    .filter(|i| {
-                        allowed.contains(i)
-                            && match shelf.special {
-                                1 => self.games[*i].favorite,
-                                3 => self.games[*i].installed(),
-                                _ => true,
-                            }
-                    })
-                    .collect()
-            };
-            if !flat && self.sort != 0 {
-                items.sort_by_key(|&i| order[i]);
-            }
+                library.groups[n].as_slice()
+            });
             if items.is_empty() && (shelf.special != 0 || filtered) && !flat {
                 continue;
             }
-            let name = if flat {
-                if !self.query.is_empty() {
-                    format!("Поиск «{}»", self.query)
-                } else if self.studio.only_favorites {
-                    "Избранное".into()
-                } else {
-                    "Все игры".into()
-                }
-            } else {
-                shelf.name.clone()
-            };
-            let custom = !flat && shelf.special == 0;
             let open = if flat {
                 1.
             } else if !self.motion {
@@ -450,6 +496,28 @@ impl Launcher {
             } else {
                 motion::smooth(shelf.expansion)
             };
+            let space = if items.is_empty() {
+                68.
+            } else {
+                step * items.len().div_ceil(cols) as f32 + if self.list { 23. } else { 14. }
+            };
+            let revealed = (space * open).round();
+            if y + 38. + revealed < self.scroll - 55. || y - 22. > self.scroll + h + 85. {
+                y += 38. + revealed;
+                continue;
+            }
+            let name = if flat {
+                if !self.query.is_empty() {
+                    library.query.heading()
+                } else if self.studio.only_favorites {
+                    "Избранное".into()
+                } else {
+                    "Все игры".into()
+                }
+            } else {
+                shelf.name.clone()
+            };
+            let custom = !flat && shelf.special == 0;
             let header = rect(0., y - 22., if custom { w - 134. } else { w }, 42.)
                 .flex()
                 .items_center()
@@ -514,13 +582,7 @@ impl Launcher {
             if open <= 0. {
                 continue;
             }
-            let space = if items.is_empty() {
-                68.
-            } else {
-                step * items.len().div_ceil(cols) as f32 + if self.list { 23. } else { 14. }
-            };
-            let revealed = (space * open).round();
-            if y + revealed < self.scroll - 55. || y > self.scroll + h + 85. {
+            if y > self.scroll + h + 85. {
                 y += revealed;
                 continue;
             }
@@ -548,12 +610,16 @@ impl Launcher {
                         })),
                 );
             }
-            for (k, &i) in items.iter().enumerate() {
+            if !flat && self.sort != 0 {
+                items.to_mut().sort_unstable_by_key(|&i| library.rank[i]);
+            }
+            let first = first_item(y, self.scroll, step, cols);
+            for (k, &i) in items.iter().enumerate().skip(first) {
                 let row = y + step * (k / cols) as f32;
-                if row >= y + revealed {
+                if row >= y + revealed || row > h + self.scroll + 85. {
                     break;
                 }
-                if row + step < self.scroll - 20. || row > h + self.scroll + 85. {
+                if row + step < self.scroll - 20. {
                     continue;
                 }
                 let x = (cw + gap) * (k % cols) as f32;
@@ -582,7 +648,7 @@ impl Launcher {
                     }
                 }
                 let game = &self.games[i];
-                let key = game.key;
+                let key = ArtSource::Library.key(game, Cover);
                 let title = game.title.clone();
                 let button = if self.list {
                     self.row_button(i, row, w, false, cx).top(px(row - y))
@@ -633,69 +699,99 @@ impl Launcher {
                     .child(round("close-sheet", 425., 18., 35., "x", A::Dismiss, cx)),
             )
     }
-    pub(super) fn folder_contents(&self, n: usize, w: f32, h: f32, cx: &mut Cx) -> Div {
-        let Some(shelf) = self.studio.shelves.get(n).filter(|s| s.special == 0) else {
-            return div();
-        };
-        let mut ids: Vec<_> = self
+    fn folder_choices(&self, shelf: &Shelf) -> (Vec<(usize, bool)>, usize) {
+        let mut members = vec![false; self.games.len()];
+        for &i in &shelf.items {
+            if let Some(selected) = members.get_mut(i) {
+                *selected = true;
+            }
+        }
+        let mut choices: Vec<_> = self
             .games
             .iter()
             .enumerate()
             .filter(|(_, g)| self.visible(g))
-            .map(|(i, _)| i)
+            .map(|(i, _)| (i, members[i]))
             .collect();
-        ids.sort_by_cached_key(|&i| self.games[i].title.to_lowercase());
-        let selected = ids.iter().filter(|id| shelf.items.contains(id)).count();
-        let height = (h - 70.).clamp(270., 615.);
-        let mut rows = div()
-            .id(("folder-members", n))
-            .absolute()
-            .top(px(95.))
-            .left(px(22.))
-            .w(px(436.))
-            .h(px(height - 174.))
-            .overflow_y_scroll();
-        for i in ids {
-            let g = &self.games[i];
-            let checked = shelf.items.contains(&i);
-            let line = div()
-                .relative()
-                .w(px(434.))
-                .h(px(46.))
-                .mb(px(4.))
-                .rounded(px(9.))
-                .bg(rgb(if checked { 0x363636 } else { 0x262626 }))
-                .child(glyph(14., 23., g.store.icon(), 17., SOFT))
-                .child(label(44., 23., 340., g.title.clone(), 15., MED, WHITE))
-                .child(glyph(
-                    397.,
-                    23.,
-                    if checked { "check" } else { "plus" },
-                    17.,
-                    if checked { GREEN } else { MUTED },
-                ));
-            rows = rows.child(
-                click(
-                    format!("folder-member-{i}"),
-                    line,
-                    A::Ui(Cmd::Member(n, i)),
-                    cx,
-                )
-                .hover(|s| s.bg(rgb(0x414141))),
-            );
-        }
+        choices.sort_by_cached_key(|&(i, _)| self.games[i].title.to_lowercase());
+        let selected = choices.iter().filter(|(_, checked)| *checked).count();
+        (choices, selected)
+    }
+
+    pub(super) fn folder_contents(&self, n: usize, w: f32, h: f32, cx: &mut Cx) -> Div {
+        let Some(shelf) = self.studio.shelves.get(n).filter(|s| s.special == 0) else {
+            return div();
+        };
+        let (choices, selected) = self.folder_choices(shelf);
+        let total = choices.len();
+        let height = picker_height(h, total);
+        let rows = uniform_list(
+            ("folder-members", n),
+            choices.len(),
+            cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|pos| {
+                        let &(i, checked) = choices.get(pos)?;
+                        let g = app.games.get(i)?;
+                        let line = div()
+                            .relative()
+                            .w(px(434.))
+                            .h(px(46.))
+                            .rounded(px(9.))
+                            .bg(rgb(if checked { 0x363636 } else { 0x262626 }))
+                            .child(glyph(14., 23., g.store.icon(), 17., SOFT))
+                            .child(label(44., 23., 340., g.title.clone(), 15., MED, WHITE))
+                            .child(glyph(
+                                397.,
+                                23.,
+                                if checked { "check" } else { "plus" },
+                                17.,
+                                if checked { GREEN } else { MUTED },
+                            ));
+                        // Count the gap in the measured row height, outside the hit area.
+                        Some(
+                            div().h(px(PICKER_ROW)).child(
+                                click(
+                                    format!("folder-member-{i}"),
+                                    line,
+                                    A::Ui(Cmd::Member(n, i)),
+                                    cx,
+                                )
+                                .hover(|s| s.bg(rgb(0x414141))),
+                            ),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .size_full();
         let content = rect(0., 0., 480., height)
             .child(label(24., 34., 383., shelf.name.clone(), 22., BOLD, WHITE))
             .child(label(
                 24.,
                 68.,
                 430.,
-                format!("В папке  ·  {selected}"),
+                format!("В папке  ·  {selected} из {total}"),
                 14.,
                 MED,
                 SOFT,
             ))
-            .child(rows)
+            .child(
+                rect(22., 95., 436., height - PICKER_CHROME)
+                    .overflow_hidden()
+                    .when(total > 0, |d| d.child(rows))
+                    .when(total == 0, |d| {
+                        d.child(label(
+                            2.,
+                            23.,
+                            428.,
+                            "Нет доступных игр для этой папки",
+                            15.,
+                            REG,
+                            SOFT,
+                        ))
+                    }),
+            )
             .child(btn(
                 "done-editing",
                 22.,
@@ -815,10 +911,24 @@ impl Launcher {
         self.sheet(w, h, 224., content, cx)
     }
     pub(super) fn trophy_view(&self, i: usize, n: usize, w: f32, h: f32, cx: &mut Cx) -> Div {
-        let g = &self.games[i];
-        let (name, caption, art) = if self.demo {
+        let Some(g) = self.games.get(i) else {
+            return div();
+        };
+        let epic = matches!(self.page, P::Game(_) | P::Awards(_)) && self.epic_awards_selected(i);
+        let rows = if epic {
+            self.active_awards(i)
+        } else {
+            &g.awards
+        };
+        let (name, caption, art) = if self.demo && !epic && rows.is_empty() {
+            let Some(name) = steam_data::achievements(g.key)
+                .get(n)
+                .map(|name| name.to_string())
+            else {
+                return div();
+            };
             (
-                steam_data::achievements(g.key)[n].to_string(),
+                name,
                 if n < 4 {
                     "Получено".to_owned()
                 } else {
@@ -827,7 +937,9 @@ impl Launcher {
                 img(format!("{}/badge{n}.jpg", g.key)),
             )
         } else {
-            let award = &g.awards[n];
+            let Some(award) = rows.get(n) else {
+                return div();
+            };
             (
                 award.name.clone(),
                 format!(
@@ -843,6 +955,13 @@ impl Launcher {
                     .image
                     .clone()
                     .map(img)
+                    .or_else(|| {
+                        award
+                            .remote
+                            .as_deref()
+                            .filter(|_| epic)
+                            .and_then(|url| art::epic_badge(url, 86.))
+                    })
                     .unwrap_or_else(|| img("icons/trophy.svg")),
             )
         };
@@ -869,11 +988,141 @@ impl Launcher {
                 192.,
                 431.,
                 43.,
-                "Все достижения в Steam",
-                "steam",
-                A::Ui(Cmd::Link(g.steam, Link::Achievements)),
+                "Все достижения",
+                if epic { "epic" } else { "steam" },
+                A::Ui(Cmd::Link(self.stores(i).0, Link::Achievements)),
                 cx,
             ));
         self.sheet(w, h, 260., content, cx)
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn folder_picker_opens_on_complete_rows() {
+        for h in [560., 600., 660., 800., 1080., 1440.] {
+            for n in [0, 1, 2, 8, 9, 10_000] {
+                let height = picker_height(h, n);
+                let visible = (height - PICKER_CHROME) / PICKER_ROW;
+                assert_eq!(visible.fract(), 0.);
+                assert!((1. ..=n.clamp(1, 9) as f32).contains(&visible));
+                assert!(height <= h - 70.);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn folder_picker_scroll_and_toggle_keep_the_last_row_visible(cx: &mut gpui::TestAppContext) {
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let mut a = Launcher::new(focus, Instant::now());
+            a.snapshot = None;
+            a.motion = false;
+            a.goto(P::Games);
+            a.list = true;
+            a
+        });
+        ui.simulate_resize(gpui::size(px(960.), px(660.)));
+        ui.run_until_parked();
+        let (n, last, y) = app.update(ui, |a, cx| {
+            a.input = "Последняя строка".into();
+            a.act(A::Ui(Cmd::Create), cx);
+            let D::FolderContents(n) = a.popup else {
+                panic!("picker closed")
+            };
+            let (choices, _) = a.folder_choices(&a.studio.shelves[n]);
+            assert!(choices.len() > 9);
+            let height = picker_height(660., choices.len());
+            (
+                n,
+                choices.last().unwrap().0,
+                (660. + height) / 2. - 79. - PICKER_ROW / 2.,
+            )
+        });
+        ui.run_until_parked();
+        ui.simulate_event(gpui::ScrollEvent {
+            position: point(px(480.), px(330.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-2400.))),
+            ..Default::default()
+        });
+        ui.run_until_parked();
+        for checked in [true, false] {
+            ui.simulate_click(point(px(480.), px(y)), Default::default());
+            ui.run_until_parked();
+            app.read_with(ui, |a, _| {
+                assert_eq!(a.target, 0.);
+                assert_eq!(a.studio.shelves[n].items.contains(&last), checked);
+                assert_eq!(a.studio.shelves[n].items.len(), usize::from(checked));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn folder_picker_uses_visible_games_once_in_stable_title_order(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.games.truncate(5);
+            for (g, title) in a.games.iter_mut().zip(["Б", "А", "а", "в", "г"]) {
+                g.owned = true;
+                g.title = title.into();
+            }
+            a.rt.prefs.hidden.insert(a.games[3].uid.clone());
+            a.games[4].owned = false;
+            let shelf = Shelf::new("Папка", vec![4, 3, 2, 2, 0, usize::MAX], 0);
+            let (rows, selected) = a.folder_choices(&shelf);
+            assert_eq!(rows, [(1, false), (2, true), (0, true)]);
+            assert_eq!(selected, 2);
+        });
+    }
+
+    #[test]
+    fn deep_scroll_starts_within_one_row_of_the_first_visible_card() {
+        for (step, cols) in [(85., 1), (308., 6), (359., 10)] {
+            for scroll in [0., 300., 86_123.75, 267. + step * 4000.] {
+                let first = first_item(247., scroll, step, cols);
+                let expected = (0..5000)
+                    .find(|&row| 247. + (row + 1) as f32 * step >= scroll - 20.)
+                    .unwrap()
+                    * cols;
+                assert!(first <= expected && expected - first <= cols);
+                assert_eq!(first % cols, 0);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn shared_groups_apply_filters_before_sorting(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.rt.prefs.top_nav = true;
+            a.rt.prefs.hide_browser = false;
+            a.games.truncate(3);
+            a.games[0].favorite = false;
+            a.games[1].favorite = true;
+            a.games[1].drive = '-';
+            a.rt.prefs.hidden.insert(a.games[2].uid.clone());
+            a.studio.shelves = [0, 1, 2, 3]
+                .map(|kind| Shelf::new("Shelf", vec![2, 1, 0], kind))
+                .into();
+            let rows = a.library_rows();
+            assert_eq!(rows.groups, vec![vec![1, 0], vec![1], vec![1, 0], vec![0]]);
+            a.studio.only_favorites = true;
+            let rows = a.library_rows();
+            assert!(rows.flat);
+            assert_eq!(rows.ids, vec![1]);
+            assert_eq!(rows.groups, vec![vec![1], vec![1], vec![1], vec![]]);
+            a.studio.only_favorites = false;
+            a.query = a.games[0].title.clone();
+            let rows = a.library_rows();
+            assert_eq!(rows.ids, vec![0]);
+            assert_eq!(rows.groups, vec![vec![0], vec![], vec![0], vec![0]]);
+            a.rt.prefs.hide_browser = true;
+            assert!(a.library_rows().groups.is_empty());
+        });
     }
 }

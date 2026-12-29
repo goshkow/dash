@@ -1,24 +1,54 @@
+[workspace]
+members = ["crates/dash-cm", "vendor/aurelia-steam-cdn"]
+resolver = "2"
+
 [package]
 name = "dash"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 publish = false
 
 [dependencies]
+zeroize = "1"
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+wv_windows = { package = "windows", version = "=0.62.2", features = ["Win32_Media_Audio_XAudio2","Win32_UI_Shell","Win32_Storage_FileSystem","Win32_Foundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_WindowsAndMessaging"] }
+tempfile = "3.27"
+crc32fast = "1.5"
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std"] }
+zip = { version = "=9.10.1", default-features = false }
+flate2 = "1"
 sha2 = "0.11.3"
 raw-window-handle = "0.6.2"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "0.2", default-features = false, features = ["std","tz-system","tzdb-bundle-platform"] }
 async-channel = "2.5"
+futures-util = "0.3"
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
-image = { version = "0.25", default-features = false, features = ["png","jpeg","webp"] }
+image = { version = "0.25", default-features = false, features = ["png","jpeg","webp","gif","ico"] }
+av1oxide = "0.6.2"
 rust-embed = "8.14"
 serde = {version = "1", features = ["derive"]}
 serde_json = "1"
 url = "2"
 roxmltree = "0.21"
-windows = { version = "=0.57.0", features = ["Win32_Foundation","Win32_System_Com","Win32_UI_Accessibility"] }
-windows-sys = {version = "0.61", features = ["Win32_Security","Win32_System_SystemInformation","Win32_UI_Input_KeyboardAndMouse","Win32_Networking_WinHttp","Win32_System_Registry","Win32_Storage_FileSystem","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_System_LibraryLoader","Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+windows = { version = "=0.57.0", features = ["Win32_Foundation","Win32_System_Com","Management_Deployment","ApplicationModel_Core","Foundation_Collections","Win32_System_WinRT","Media_Playback","Media_Core","Foundation","Graphics_Capture","Win32_System_WinRT_Graphics_Capture","Graphics_DirectX_Direct3D11","Win32_Graphics_Direct3D11","Win32_Graphics_Direct3D","Win32_Graphics_Dxgi_Common","Win32_System_WinRT_Direct3D11"] }
+windows-sys = {version = "0.61", features = ["Win32_Globalization","Win32_Security","Win32_Security_Credentials","Win32_Security_Cryptography","Win32_Security_WinTrust","Win32_Security_Cryptography_Catalog","Win32_Security_Cryptography_Sip","Win32_System_SystemInformation","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Input_XboxController","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_Networking_WinHttp","Win32_System_Registry","Win32_Storage_FileSystem","Win32_System_StationsAndDesktops","Win32_System_Threading","Win32_System_IO","Win32_Devices_HumanInterfaceDevice","Win32_System_Diagnostics_ToolHelp","Win32_System_LibraryLoader","Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+dash-cm = {path="crates/dash-cm"}
+steam-cm-protocol = { version = "=0.4.1", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
+qrcode = { version = "0.14", default-features = false }
+egs-api = "=0.9.0"
+reqwest = {version = "0.12.28", default-features = false,features=["rustls-tls"]}
+ring = "0.17"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+sha1 = "0.10.7"
+steam-cdn = {package="aurelia-steam-cdn",version="=5.4.1"}
+steam-vent = {package="aurelia-steam-vent",version="=0.8.1"}
+steam-vent-proto = {package="aurelia-steam-vent-proto",version="0.6.1"}
+keyvalues-parser = "0.2.4"
+rustls = "0.23.49"
 
 [profile.release]
 strip = true
@@ -35,8 +65,10 @@ optional = true
 [build-dependencies]
 embed-manifest = "1.5.1"
 
-[dev-dependencies]
-tempfile = "3.27"
-
 [patch.crates-io]
+aurelia-steam-cdn = { path = "vendor/aurelia-steam-cdn" }
+steam-cm-protocol = { path = "vendor/steam-cm-protocol" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+
+[dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }

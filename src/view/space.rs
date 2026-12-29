@@ -171,6 +171,15 @@ impl Launcher {
         }
         let selected = self.studio.disk_item.filter(|i| list.contains(i));
         let gb = selected.map_or(used, |i| physical(&self.games[i]));
+        let drives: Vec<_> = if self.demo {
+            vec!['*', 'C', 'D']
+        } else {
+            std::iter::once('*')
+                .chain(self.rt.drives.keys().copied())
+                .collect()
+        };
+        let grid = drive_grid(w, drives.len());
+        let offset = grid.2;
         let wide = w >= 1000.;
         let cw = if wide {
             (w * 0.30).clamp(335., 432.)
@@ -180,9 +189,9 @@ impl Launcher {
         let split = if wide { cw + 32. } else { 0. };
         let width = w - split;
         let cy = if wide {
-            (self.scroll + 45.).max(112.)
+            (self.scroll + 45.).max(112. + offset)
         } else {
-            112.
+            112. + offset
         };
         let r = if wide { 226. } else { 200. };
         let rx = if wide { (cw - r) / 2. } else { 35. };
@@ -255,13 +264,6 @@ impl Launcher {
             y += if wide { 39. } else { 33. };
         }
         d = d.child(plot);
-        let drives: Vec<_> = if self.demo {
-            vec!['*', 'C', 'D']
-        } else {
-            std::iter::once('*')
-                .chain(self.rt.drives.keys().copied())
-                .collect()
-        };
         for (i, &drive) in drives.iter().enumerate() {
             let name = if drive == '*' {
                 "Все диски".into()
@@ -270,8 +272,8 @@ impl Launcher {
             };
             d = d.child(chip(
                 format!("disk{i}"),
-                w + 9. - (drives.len() - i) as f32 * 119.,
-                41.,
+                grid.0 + (i % grid.1) as f32 * 119.,
+                41. + (i / grid.1) as f32 * 48.,
                 110.,
                 &name,
                 disk == drive,
@@ -279,7 +281,7 @@ impl Launcher {
                 cx,
             ));
         }
-        let mut y = if wide { 132. } else { 446. };
+        let mut y = offset + if wide { 132. } else { 446. };
         d = d
             .child(label(
                 split,
@@ -323,7 +325,7 @@ impl Launcher {
                     .bg(rgb(if hot { 0x322c25 } else { PANEL }))
                     .border_1()
                     .border_color(rgb(if hot { 0x72583d } else { 0x292929 }))
-                    .child(rect(11., 8., 46., 69.).child(poster(g, 46., 69., 6.)))
+                    .child(rect(11., 8., 46., 69.).child(library_poster(g, 46., 69., 6.)))
                     .child(label(76., 29., x - 92., g.title.clone(), 16., MED, WHITE))
                     .child(glyph(76., 56., store.icon(), 16., MUTED))
                     .child(label(100., 56., x - 112., description, 14., REG, MUTED))
@@ -368,28 +370,42 @@ impl Launcher {
                         cx,
                     ))
                     .child(btn(
-                        format!("delete{i}"),
+                        format!("manage{i}"),
                         w - 55.,
                         23. + y,
                         40.,
                         40.,
                         "",
                         "more",
-                        if self.demo {
-                            A::Show(D::Move(i))
-                        } else {
-                            A::Show(D::Sources(i))
-                        },
+                        A::Show(D::Manage(i)),
                         cx,
                     ));
             }
             y += 96.;
         }
-        (d, (y + 35.).max(cap_h + 144.))
+        (d, (y + 35.).max(cap_h + 144. + offset))
     }
 }
+// Keep the full Back button and heading clear even on a multi-drive PC.
+fn drive_grid(width: f32, count: usize) -> (f32, usize, f32) {
+    let columns = (((width - 264.) / 119.).floor().max(1.) as usize).min(count.max(1));
+    let offset = (count.div_ceil(columns).saturating_sub(1)) as f32 * 48.;
+    (width + 9. - columns as f32 * 119., columns, offset)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drives_wrap_beside_storage_title() {
+        for width in [492., 620., 702., 924., 1100., 1840.] {
+            for n in 1..=27 {
+                let (x, columns, extra) = super::drive_grid(width, n);
+                assert!(x >= 264. && x + 119. * columns as f32 - 9. <= width);
+                assert_eq!(extra, ((n - 1) / columns) as f32 * 48.);
+            }
+        }
+    }
+
     #[test]
     fn disk_uses_installed_source_even_if_another_is_selected() {
         use crate::{

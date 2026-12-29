@@ -1,33 +1,65 @@
 use super::*;
-mod browse;
+pub(crate) mod browse;
+mod cart;
+mod couch;
+pub(crate) use couch::pad_cap;
 mod layout;
+mod local_art;
+use local_art::{local_art_fallback, local_background, local_game_icon, local_mark};
+pub(crate) mod login;
+pub(crate) mod login_fields;
+mod settings;
+pub(crate) const SETTINGS_TABS: usize = settings::TAB_COUNT;
+mod welcome;
 pub(crate) use browse::ShopIndex;
 mod context;
-mod hub;
+pub(crate) mod hub;
 mod motion;
 #[cfg(test)]
 pub(crate) use motion::banner_height;
 pub(crate) mod scroll;
 mod shelves;
 mod social;
+mod workshop_search;
+pub(crate) use social::{nav_unread, FriendSearch};
 mod space;
 use art::{picture, Kind::*};
 use gpui::{Div, Stateful};
+mod article;
+mod awards;
+pub(crate) use awards::{
+    progress as award_progress, rarity as award_rarity, secret as award_secret,
+    unlocked as award_unlocked,
+};
+mod agreements;
+mod captures;
+mod cloud;
+mod community;
 mod details;
+mod extras;
 pub(crate) mod home;
+mod inventory;
 mod pages;
+mod players;
 mod popup;
+mod product_page;
+pub(crate) use product_page::loading_tile;
+pub(crate) use product_page::DescriptionLayout;
+mod profile;
+mod reader;
+mod tray;
+mod wish;
 
 pub const BG: u32 = 0x181818;
-const SIDE: u32 = 0x1c1c1c;
-const PANEL: u32 = 0x222222;
-const HOVER: u32 = 0x303030;
-const EDGE: u32 = 0x353535;
+pub(crate) const SIDE: u32 = 0x1c1c1c;
+pub(crate) const PANEL: u32 = 0x222222;
+pub(crate) const HOVER: u32 = 0x303030;
+pub(crate) const EDGE: u32 = 0x353535;
 pub const WHITE: u32 = 0xf6f6f6;
-const SOFT: u32 = 0xcccccc;
-const MUTED: u32 = 0xa6a6a6;
-const BRIGHT: u32 = 0xeeeeee;
-const GREEN: u32 = 0xa2da8a;
+pub(crate) const SOFT: u32 = 0xcccccc;
+pub(crate) const MUTED: u32 = 0xa6a6a6;
+pub(crate) const BRIGHT: u32 = 0xeeeeee;
+pub(crate) const GREEN: u32 = 0xa2da8a;
 const ACCENT: u32 = 0x999999;
 const BOLD: FontWeight = FontWeight::BOLD;
 const MED: FontWeight = FontWeight::SEMIBOLD;
@@ -75,7 +107,7 @@ fn normalizes_display_dashes_only() {
         "A-B-C 1-3 -25%"
     );
 }
-fn font(s: impl Into<SharedString>, size: f32, weight: FontWeight, col: u32) -> Div {
+pub(crate) fn font(s: impl Into<SharedString>, size: f32, weight: FontWeight, col: u32) -> Div {
     div()
         .text_size(px(size))
         .line_height(px((size * 1.35).ceil()))
@@ -101,7 +133,7 @@ fn label(
         .w(px(width.max(0.)))
         .truncate()
 }
-fn icon(name: &str, size: f32, col: u32) -> Svg {
+pub(crate) fn icon(name: &str, size: f32, col: u32) -> Svg {
     svg()
         .path(format!("icons/{name}.svg"))
         .size(px(size))
@@ -112,26 +144,46 @@ fn glyph(x: f32, mid: f32, name: &str, s: f32, c: u32) -> Div {
     rect(x, mid - s / 2., s, s).child(icon(name, s, c))
 }
 fn click(id: impl Into<SharedString>, d: Div, a: A, cx: &mut Cx) -> Button {
+    anchored_click(id, d, a, cx, None)
+}
+
+fn article_click(id: impl Into<SharedString>, d: Div, a: A, cx: &mut Cx, w: f32, h: f32) -> Button {
+    anchored_click(id, d, a, cx, Some([0., 0., w, h]))
+}
+
+fn anchored_click(
+    id: impl Into<SharedString>,
+    d: Div,
+    a: A,
+    cx: &mut Cx,
+    media: Option<[f32; 4]>,
+) -> Button {
+    bound_click(id, d, a, cx, media, move |_| Some(a))
+}
+
+fn bound_click(
+    id: impl Into<SharedString>,
+    d: Div,
+    a: A,
+    cx: &mut Cx,
+    media: Option<[f32; 4]>,
+    resolve: impl Fn(&Launcher) -> Option<A> + 'static,
+) -> Button {
     // A hard dim on mouse-down flashes back to full brightness on the first frame.
-    let pressed = if matches!(a, A::Ui(Cmd::Open(..)) | A::Back) {
+    let pressed = if media.is_some() || matches!(a, A::Ui(Cmd::Open(..)) | A::Back) {
         0.97
     } else {
         0.72
     };
-    let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<[f32; 4]>));
-    let d = if matches!(a, A::Ui(Cmd::Product(_))) {
-        let target = anchor.clone();
+    // Measure the artwork relative to the painted button. Prices and captions
+    // belong to the hit target, never to the moving image. Text-only links use
+    // ordinary navigation instead of inventing a cover from their bounds.
+    let anchor = media.map(|_| std::rc::Rc::new(std::cell::Cell::new(None::<[f32; 2]>)));
+    let d = if let Some(target) = anchor.clone() {
         d.child(
             canvas(
                 |_, _, _| {},
-                move |b, _, _, _| {
-                    target.set(Some([
-                        b.origin.x.into(),
-                        b.origin.y.into(),
-                        b.size.width.into(),
-                        b.size.height.into(),
-                    ]))
-                },
+                move |b, _, _, _| target.set(Some([b.origin.x.into(), b.origin.y.into()])),
             )
             .absolute()
             .top_0()
@@ -146,10 +198,23 @@ fn click(id: impl Into<SharedString>, d: Div, a: A, cx: &mut Cx) -> Button {
         .active(move |el| el.opacity(pressed))
         .on_click(cx.listener(move |me, _, _, cx| {
             cx.stop_propagation();
-            let [side, top] = me.studio.inset;
-            me.studio.origin = anchor
-                .get()
-                .map(|[x, y, w, h]| [x - side - me.studio.pad, y - top, w, h]);
+            let Some(a) = resolve(me) else {
+                return;
+            };
+            let painted = anchor.as_ref().and_then(|pos| pos.get());
+            me.studio.origin = painted.zip(media).map(|(position, art)| {
+                // Articles fly in window coordinates. Product origins use
+                // the source page's content column, including on Back.
+                let [side, top] = me.studio.inset;
+                let left = if matches!(a, A::Ui(Cmd::Product(_))) {
+                    side + me.studio.pad
+                } else if me.rt.prefs.top_nav {
+                    0.
+                } else {
+                    side
+                };
+                motion::art_origin(position, art, [left, top])
+            });
             me.act(a, cx);
             me.studio.origin = None;
         }))
@@ -238,13 +303,18 @@ fn round(
     .hover(|el| el.bg(rgba(0xffffff38)))
 }
 impl Launcher {
-    fn contact_status(&self, i: usize) -> (String, u32) {
+    pub(crate) fn contact_status(&self, i: usize) -> (String, u32) {
         let f = &self.rt.contacts[i];
         if self.blocked(f.app, &f.game) {
             return (f.availability.label().into(), MUTED);
         }
         let (body, color) = if f.playing() {
-            (format!("В игре · {}", self.contact_title(i)), GREEN)
+            let title = self.contact_title(i);
+            if title.is_empty() {
+                ("В игре".into(), GREEN)
+            } else {
+                (format!("В игре · {title}"), GREEN)
+            }
         } else {
             (
                 f.availability.label().into(),
@@ -266,9 +336,10 @@ impl Launcher {
         )
     }
 
-    fn avatar(&self, i: usize, size: f32, online: bool) -> Div {
+    pub(crate) fn avatar(&self, i: usize, size: f32, online: bool) -> Div {
         let f = &self.rt.contacts[i];
         let photo = self.rt.contact_avatar(f);
+        let fixture = FRIENDS.get(i).filter(|_| self.demo);
         div()
             .relative()
             .flex_none()
@@ -278,10 +349,10 @@ impl Launcher {
             .flex()
             .items_center()
             .justify_center()
-            .when(self.demo, |d| {
-                d.child(picture(FRIENDS[i].avatar, Face, size, size, size / 2.))
+            .when_some(fixture, |d, friend| {
+                d.child(picture(friend.avatar, Face, size, size, size / 2.))
             })
-            .when(!self.demo && !photo.is_empty(), |d| {
+            .when(fixture.is_none() && !photo.is_empty(), |d| {
                 d.child(art::framed(
                     img(std::path::PathBuf::from(photo)),
                     size,
@@ -289,7 +360,7 @@ impl Launcher {
                     size * 0.5,
                 ))
             })
-            .when(!self.demo && photo.is_empty(), |d| {
+            .when(fixture.is_none() && photo.is_empty(), |d| {
                 d.child(font(
                     f.name
                         .chars()
@@ -343,31 +414,81 @@ fn fade(w: f32, h: f32, angle: f32, a: u32, b: u32, end: f32) -> Div {
         linear_color_stop(rgba(b), end),
     ))
 }
+// A single game can be on both a store page and a personal shelf. Resolve
+// each slot against that exact game, never by looking up its shared asset key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtSource {
+    Original,
+    Library,
+}
+
+impl ArtSource {
+    fn from_store(store: bool) -> Self {
+        if store {
+            Self::Original
+        } else {
+            Self::Library
+        }
+    }
+
+    fn cards(page: P) -> Self {
+        Self::from_store(matches!(page, P::Shop | P::Wishlist | P::Sale(_)))
+    }
+
+    fn key(self, g: &Game, kind: art::Kind) -> &'static str {
+        match self {
+            Self::Original => g.key,
+            Self::Library if local_art_fallback(g, kind) => "custom",
+            Self::Library => g.library_art(kind),
+        }
+    }
+
+    fn embedded_title(self, g: &Game) -> bool {
+        thumbnail_has_title(g)
+            && (self == Self::Original || !(g.custom_art(Small) || g.custom_art(Logo)))
+    }
+}
+
 fn backdrop(g: &Game, w: f32, h: f32, r: f32, blur: f32) -> Div {
+    backdrop_for(ArtSource::Original, g, w, h, r, blur)
+}
+
+fn library_backdrop(g: &Game, w: f32, h: f32, r: f32, blur: f32) -> Div {
+    backdrop_for(ArtSource::Library, g, w, h, r, blur)
+}
+
+fn backdrop_for(source: ArtSource, g: &Game, w: f32, h: f32, r: f32, blur: f32) -> Div {
+    let key = source.key(g, Hero);
     let mut frame = rect(0., 0., w, h)
         .rounded(px(r))
         .overflow_hidden()
         .bg(rgb(g.color));
-    if g.key != "custom" {
+    if source == ArtSource::Library && local_art_fallback(g, Hero) {
+        frame = frame.child(local_background(g, w, h, r));
+    } else if key != "custom" {
         // Keep portraits above the fold in a wide viewport.
-        let ratio = if g.key == "aw2" { 1.94 } else { 3.097 };
-        let image_h = h.max(w / ratio);
-        let top = if matches!(g.key, "arc" | "rdr2" | "kcd" | "cs2" | "alan-wake") {
+        let ratio = if key == "aw2" { 1.94 } else { 3.097 };
+        let image_h = if source == ArtSource::Library && g.custom_art(Hero) {
+            h
+        } else {
+            h.max(w / ratio)
+        };
+        let top = if matches!(key, "arc" | "rdr2" | "kcd" | "cs2" | "alan-wake") {
             0.
         } else {
             (h - image_h) / 2.
         };
-        frame = frame.child(picture(g.key, Hero, w, image_h, 0.).absolute().top(px(top)));
+        frame = frame.child(picture(key, Hero, w, image_h, 0.).absolute().top(px(top)));
         if blur > 0.001 {
             frame = frame.child(
-                picture(g.key, Soft, w, image_h, 0.)
+                picture(source.key(g, Soft), Soft, w, image_h, 0.)
                     .absolute()
                     .top(px(top))
                     .opacity(blur),
             );
         }
     }
-    let shade = if matches!(g.key, "cyberpunk" | "witcher" | "tsushima") {
+    let shade = if matches!(key, "cyberpunk" | "witcher" | "tsushima") {
         0x11111178
     } else {
         0x111111db
@@ -378,18 +499,20 @@ fn backdrop(g: &Game, w: f32, h: f32, r: f32, blur: f32) -> Div {
     rounded_edges(frame, w, h, r)
 }
 
-fn rounded_edges(mut frame: Div, w: f32, h: f32, r: f32) -> Div {
-    if r > 0. {
-        for (corner, x, y) in [
-            ("tl", 0., 0.),
-            ("tr", w - r, 0.),
-            ("br", w - r, h - r),
-            ("bl", 0., h - r),
-        ] {
-            frame = frame.child(rect(x, y, r, r).child(icon(corner, r, BG)));
-        }
+pub(crate) fn rounded_edges(frame: Div, w: f32, h: f32, r: f32) -> Div {
+    if r <= 0. {
+        return frame;
     }
-    frame
+    // Clip a single border to the artwork. Its inner arc follows the frame
+    // continuously at fractional DPI, without four separately snapped sprites.
+    // The outer arc must enclose the frame's square corner at sqrt(2) * r.
+    let bleed = (0.5 * r).ceil() + 1.;
+    frame.overflow_hidden().child(
+        rect(-bleed, -bleed, w + 2. * bleed, h + 2. * bleed)
+            .rounded(px(r + bleed))
+            .border(px(bleed))
+            .border_color(rgb(BG)),
+    )
 }
 // Epic's landscape thumbnails already include the title. A game launched
 // through Epic can still use an unlettered Steam or bundled background.
@@ -398,7 +521,10 @@ fn thumbnail_has_title(g: &Game) -> bool {
 }
 
 fn logo(g: &Game, x: f32, y: f32, w: f32, h: f32) -> Div {
-    logo_layer(g, x, y, w, h, Logo)
+    rect(x, y, w, h).child(game_logo_layer(ArtSource::Original, g, w, h, Logo, false))
+}
+fn library_logo(g: &Game, x: f32, y: f32, w: f32, h: f32) -> Div {
+    rect(x, y, w, h).child(game_logo(g, w, h, false))
 }
 fn fit_logo(w: f32, h: f32, ratio: f32) -> (f32, f32) {
     let ratio = if ratio.is_finite() && ratio > 0. {
@@ -408,24 +534,42 @@ fn fit_logo(w: f32, h: f32, ratio: f32) -> (f32, f32) {
     };
     ((h * ratio).min(w), (w / ratio).min(h))
 }
-fn logo_layer(g: &Game, x: f32, y: f32, w: f32, h: f32, kind: art::Kind) -> Div {
-    let ratio = art::logo_ratio(g.key);
+pub(crate) fn game_logo(g: &Game, w: f32, h: f32, centered: bool) -> Div {
+    game_logo_layer(ArtSource::Library, g, w, h, Logo, centered)
+}
+fn game_logo_layer(
+    source: ArtSource,
+    g: &Game,
+    w: f32,
+    h: f32,
+    kind: art::Kind,
+    centered: bool,
+) -> Div {
+    if source == ArtSource::Library && local_art_fallback(g, kind) {
+        return local_mark(g, w, h, centered);
+    }
+    let key = source.key(g, kind);
+    let ratio = art::logo_ratio(key);
     let font_size = (h * 0.55)
         .min(34.)
         .min(w / (0.63 * g.title.chars().count().max(1) as f32))
         .max(10.);
-    if !art::has_logo(g.key) {
-        return label(x, y + h / 2., w, g.title.clone(), font_size, BOLD, WHITE);
+    if !art::has_logo(key) {
+        return label(0., h / 2., w, g.title.clone(), font_size, BOLD, WHITE)
+            .when(centered, |d| d.text_align(TextAlign::Center));
     }
     let (width, height) = ratio.map(|r| fit_logo(w, h, r)).unwrap_or((w, h));
     let title = g.title.clone();
-    rect(x, y, w, h).overflow_hidden().child(
-        picture(g.key, kind, width, height, 0.)
+    let left = if centered { (w - width) * 0.5 } else { 0. };
+    div().relative().w(px(w)).h(px(h)).overflow_hidden().child(
+        picture(key, kind, width, height, 0.)
             .with_fallback(move || {
-                label(0., height * 0.5, w, title.clone(), font_size, BOLD, WHITE).into_any_element()
+                label(0., height * 0.5, w, title.clone(), font_size, BOLD, WHITE)
+                    .when(centered, |d| d.text_align(TextAlign::Center))
+                    .into_any_element()
             })
             .absolute()
-            .left(px(0.))
+            .left(px(left))
             .top(px((h - height) * 0.5))
             .max_w(px(w))
             .max_h(px(h))
@@ -457,6 +601,13 @@ fn cover_image(key: &'static str, title: String, w: f32, h: f32, r: f32) -> gpui
         .left_0()
 }
 fn poster(g: &Game, w: f32, h: f32, r: f32) -> Div {
+    poster_for(ArtSource::Original, g, w, h, r)
+}
+fn library_poster(g: &Game, w: f32, h: f32, r: f32) -> Div {
+    poster_for(ArtSource::Library, g, w, h, r)
+}
+fn poster_for(source: ArtSource, g: &Game, w: f32, h: f32, r: f32) -> Div {
+    let key = source.key(g, Cover);
     let d = div()
         .w(px(w))
         .h(px(h))
@@ -464,7 +615,18 @@ fn poster(g: &Game, w: f32, h: f32, r: f32) -> Div {
         .bg(rgb(PANEL))
         .relative()
         .overflow_hidden();
-    let poster = if g.key == "custom" {
+    let poster = if source == ArtSource::Library && local_art_fallback(g, Cover) {
+        d.child(local_background(g, w, h, r))
+            .child(rect(w * 0.065, h * 0.1, w * 0.87, h * 0.8)
+                .child(local_mark(g, w * 0.87, h * 0.8, true)))
+    } else if key == "custom" {
+        let kind = AppIcon(g.steam);
+        let mark = if source == ArtSource::Library && g.custom_art(kind) {
+            let size = w * 0.33;
+            picture(g.library_art(kind), kind, size, size, size * 0.2).into_any_element()
+        } else {
+            icon("game", w * 0.33, SOFT).into_any_element()
+        };
         d.bg(linear_gradient(
             140.,
             linear_color_stop(rgb(g.color), 0.),
@@ -475,14 +637,14 @@ fn poster(g: &Game, w: f32, h: f32, r: f32) -> Div {
         .justify_center()
         .items_center()
         .gap(px(12.))
-        .child(icon("game", w * 0.33, SOFT))
+        .child(mark)
         .child(
             font(g.title.clone(), 16., BOLD, WHITE)
                 .max_w(px(w - 10.))
                 .truncate(),
         )
     } else {
-        d.child(cover_image(g.key, g.title.clone(), w, h, r))
+        d.child(cover_image(key, g.title.clone(), w, h, r))
     };
     poster.child(cover_outline(w, h, r))
 }
@@ -494,12 +656,58 @@ pub(crate) fn sidebar_width(viewport: f32) -> f32 {
 pub(crate) fn page_padding(width: f32) -> f32 {
     (width * 0.029).round().clamp(20., 52.)
 }
+// Store controls, product details and shelves share a reading column. The
+// backdrop and the featured row still use the full content area.
+pub(crate) fn store_padding(width: f32) -> f32 {
+    let base = page_padding(width);
+    (width / 16.)
+        .round()
+        .max((width - 1680.) * 0.5)
+        .clamp(base, ((width - 700.) * 0.5).max(base))
+}
+
+impl Launcher {
+    pub(crate) fn route_padding(&self, page: Page, width: f32) -> f32 {
+        if matches!(page, P::Shop | P::Sale(_))
+            || matches!(page, P::Game(i) if self.on_store_product(i))
+        {
+            store_padding(width)
+        } else {
+            page_padding(width)
+        }
+    }
+}
+
+#[core::prelude::v1::test]
+fn storefront_keeps_a_centered_column_and_full_width_hero() {
+    for width in 722..=3840 {
+        let w = width as f32;
+        let outer = store_padding(w);
+        let inner = w - outer * 2.;
+        let hero = w - 2. * page_padding(w);
+        assert!(inner <= hero && inner <= 1680.);
+        // At minimum window width the sidebar leaves 722px before margins.
+        assert!(inner >= hero.min(700.) && inner >= 680.);
+        assert_eq!(inner + 2. * outer, w);
+        assert_eq!(hero - 2. * (outer - page_padding(w)), inner);
+    }
+    assert_eq!(store_padding(1280.), 80.);
+    assert_eq!(store_padding(1920.), 120.);
+}
+
 pub(crate) fn navigation(height: f32) -> (f32, f32) {
     if height < 750. {
         (66., 40.)
     } else {
         (80., (height * 0.053).round().clamp(43., 49.))
     }
+}
+
+fn navigation_meter(x: f32, y: f32, w: f32, progress: f32) -> Div {
+    rect(x, y, w, 3.)
+        .rounded_full()
+        .bg(rgb(EDGE))
+        .child(rect(0., 0., w * progress, 3.).rounded_full().bg(rgb(GREEN)))
 }
 
 // These are window dimensions, independent of the sidebar and page layout.
@@ -597,7 +805,9 @@ impl Launcher {
                     .when(close, |control| {
                         control.on_click(|_, window, cx| {
                             cx.stop_propagation();
-                            window.remove_window();
+                            if crate::runtime::game_window::should_close(window, cx) {
+                                window.remove_window();
+                            }
                         })
                     })
                     .hover(move |e| e.bg(rgb(if close { 0xd83642 } else { 0x373737 })))
@@ -613,7 +823,11 @@ impl Launcher {
         let q = if shop { &self.store_query } else { &self.query };
         let filled = !q.is_empty();
         let hint = if shop && width >= 308. {
-            "Поиск в Steam и Epic Games"
+            match self.region.single() {
+                Some(Store::Steam) => "Поиск в Steam",
+                Some(Store::Epic) => "Поиск в Epic Games",
+                _ => "Поиск в Steam и Epic Games",
+            }
         } else if !shop && width >= 265. {
             "Поиск в библиотеке"
         } else {
@@ -680,6 +894,44 @@ impl Launcher {
                 )
             })
     }
+    fn navigation_transfer(&self) -> Option<&library::downloads::Transfer> {
+        use library::downloads::Phase;
+        // Native queue entries can precede a running store download.
+        let mut fallback = None;
+        let mut best = 3;
+        for t in &self.rt.transfers {
+            let priority = match t.phase {
+                Phase::Update => continue,
+                Phase::Waiting => 1,
+                Phase::Verifying if self.transfer_pending(t) => 1,
+                Phase::Downloading | Phase::Staging | Phase::Verifying => 0,
+                Phase::Paused | Phase::Queued => 2,
+            };
+            if priority < best && self.show_download(t) {
+                if priority == 0 {
+                    return Some(t);
+                }
+                fallback = Some(t);
+                best = priority;
+            }
+        }
+        fallback
+    }
+
+    fn navigation_status(&self, t: &library::downloads::Transfer) -> (&'static str, Option<f32>) {
+        if let Some(local) = hub::LocalWork::for_transfer(t) {
+            return (local.label(), local.fraction());
+        }
+        if self.transfer_pending(t) {
+            return ("Подготовка", None);
+        }
+        if t.phase == library::downloads::Phase::Waiting {
+            return ("Ожидание", None);
+        }
+        let progress = hub::stage_progress(t).filter(|&p| p > 0. || t.local_counts().is_some());
+        (self.rt.installs.label(t), progress)
+    }
+
     pub fn sidebar(&self, w: f32, h: f32, cx: &mut Cx) -> Div {
         let pad = (w * 0.06).round();
         let inner = w - 2. * pad;
@@ -699,25 +951,47 @@ impl Launcher {
                     .h(px(36.))
                     .text_color(rgb(WHITE)),
             );
-        let entries = [
-            (P::Home, "home", "Главная"),
-            (P::Games, "library", "Библиотека"),
-            (P::Shop, "bag", "Магазин"),
-            (P::Friends, "people", "Друзья"),
-            (P::Storage, "disk", "Хранилище"),
-        ];
-        for (i, (page, _symbol, name)) in entries.into_iter().enumerate() {
+        for (i, (page, name)) in NAVIGATION.into_iter().enumerate() {
             let active = self.page == page
-                || (matches!(self.page, P::Sale(_)) && page == P::Shop)
-                || (matches!(self.page, P::Game(_) | P::Downloads) && page == P::Games);
+                || (matches!(self.page, P::EpicFriend(_)) && page == P::Friends)
+                || (matches!(self.page, P::SteamProfile | P::EpicProfile | P::Inventory)
+                    && page == P::Showcase)
+                || (matches!(self.page, P::Community(_) | P::Contribution(_))
+                    && page
+                        == if self.rt.community.from_shop {
+                            P::Shop
+                        } else {
+                            P::Games
+                        })
+                || (matches!(
+                    self.page,
+                    P::Sale(_) | P::Wishlist | P::Reviews(_) | P::Extras(_)
+                ) && page == P::Shop)
+                || (matches!(
+                    self.page,
+                    P::Downloads | P::Awards(_) | P::Cloud(_) | P::Captures(_)
+                ) && page == P::Games)
+                || self.page == P::Article
+                    && page
+                        == if self.rt.article.from_store {
+                            P::Shop
+                        } else {
+                            P::Games
+                        }
+                || matches!(self.page,P::Game(g) if page==if self.on_store_product(g){P::Shop}else{P::Games});
             let col = if active { WHITE } else { SOFT };
+            let unread = if page == P::Friends {
+                self.rt.messenger.total_unread()
+            } else {
+                0
+            };
             let mut item = rect(pad, nav_y + step * i as f32, inner, step - 4.)
                 .rounded(px(11.))
                 .child(rect(14., (step - 4.) / 2. - 10., 20., 20.).child(self.nav_symbol(i, 20.)))
                 .child(label(
                     48.,
                     (step - 4.) / 2.,
-                    inner - 66.,
+                    inner - if unread > 0 { 109. } else { 66. },
                     name,
                     15.5,
                     MED,
@@ -726,7 +1000,14 @@ impl Launcher {
             item = item.bg(rgba(
                 0xffffff00 | (motion::smooth(self.studio.nav[i]) * 30.) as u32,
             ));
-            if page == P::Friends && (self.rt.live || self.rt.epic_live) {
+            if unread > 0 {
+                item = item.child(social::unread_pill(
+                    inner - 8.,
+                    (step - 4.) / 2.,
+                    1.,
+                    unread,
+                ));
+            } else if page == P::Friends && (self.rt.live || self.rt.epic_live) {
                 item = item.child(
                     rect(inner - 35., (step - 25.) / 2., 22., 21.)
                         .bg(rgb(0x393939))
@@ -753,11 +1034,6 @@ impl Launcher {
             );
         }
         let section = nav_y + 5. * step + 17.;
-        let transfer = self
-            .rt
-            .transfers
-            .iter()
-            .find(|t| t.phase != library::downloads::Phase::Update && self.show_download(t));
         let mut bottom = h - 98.;
         if let Some(status) = self.rt.updater.badge() {
             bottom -= 50.;
@@ -770,39 +1046,42 @@ impl Launcher {
                 click("side-update", tile, A::Go(P::Downloads), cx).hover(|s| s.bg(rgb(HOVER))),
             );
         }
-        if transfer.is_some() {
+        if let Some(t) = self.navigation_transfer() {
             bottom -= 72.;
-        }
-        if let Some(t) = transfer {
             let i = self.download_game(t);
             let name = i.map_or_else(|| t.title.clone(), |i| self.games[i].title.clone());
             let mut tile = rect(pad, bottom, inner, 62.)
                 .rounded(px(11.))
                 .bg(rgb(PANEL));
-            if let Some(g) = i.map(|i| &self.games[i]).filter(|g| g.key != "custom") {
-                tile =
-                    tile.child(rect(9., 8., 30., 45.).child(picture(g.key, Cover, 30., 45., 5.)));
+            if let Some(key) = i
+                .map(|i| self.games[i].library_art(Cover))
+                .filter(|&key| key != "custom")
+            {
+                tile = tile.child(rect(9., 8., 30., 45.).child(picture(key, Cover, 30., 45., 5.)));
             } else {
                 tile = tile.child(glyph(14., 30., t.target.store().icon(), 20., SOFT));
             }
-            let progress = t.progress().filter(|_| t.done > 0);
+            let (phase, progress) = self.navigation_status(t);
             let note = progress.map_or_else(
-                || t.phase.label().to_string(),
-                |v| format!("{:.1}%  ·  {}", 100. * v, t.phase.label()),
+                || phase.to_owned(),
+                |v| {
+                    let phase = if t.applying_changes() { "Применение" } else { phase };
+                    format!("{} · {phase}", library::downloads::percent(v))
+                },
             );
             tile = tile
                 .child(label(48., 17., inner - 54., name, 14., BOLD, WHITE))
-                .child(label(48., 35., inner - 54., note, 12., MED, SOFT))
-                .child(
-                    rect(48., 49., inner - 60., 3.)
-                        .rounded_full()
-                        .bg(rgb(EDGE))
-                        .child(
-                            rect(0., 0., (inner - 60.) * progress.unwrap_or(0.), 3.)
-                                .rounded_full()
-                                .bg(rgb(GREEN)),
-                        ),
-                );
+                .child(if t.applying_changes() && progress.is_none() && inner < 204. {
+                    rect(48., 26., inner - 54., 32.)
+                        .child(label(0., 8., inner - 54., "Применение", 11., MED, SOFT))
+                        .child(label(0., 22., inner - 54., "изменений", 11., MED, SOFT))
+                } else {
+                    let size = if t.applying_changes() && inner < 204. { 11. } else { 12. };
+                    label(48., 38., inner - 54., note, size, MED, SOFT)
+                })
+                .when_some(progress, |tile, p| {
+                    tile.child(navigation_meter(48., 50., inner - 60., p))
+                });
             d = d.child(
                 click("sidebar-download", tile, A::Go(P::Downloads), cx)
                     .hover(|e| e.bg(rgb(HOVER))),
@@ -862,7 +1141,7 @@ impl Launcher {
                                 58.,
                                 35.,
                                 inner - 60.,
-                                self.contact_title(i),
+                                self.contact_status(i).0,
                                 12.5,
                                 REG,
                                 MUTED,
@@ -910,7 +1189,7 @@ impl Launcher {
                     .border_color(rgb(SIDE))
                     .bg(rgb(
                         if self.demo
-                            || self.rt.steam_game != 0
+                            || self.rt.own_steam_activity()
                             || self.rt.playing.len() > self.rt.starting.len()
                             || self.rt.live
                             || self.rt.epic_live
@@ -961,7 +1240,7 @@ impl Launcher {
                 ))
             });
         d.child(rect(pad + 4., h - 89., inner - 8., 1.).bg(rgb(EDGE)))
-            .child(click("profile", account, A::Go(P::Showcase), cx).hover(|e| e.bg(rgb(HOVER))))
+            .child(click("profile", account, A::Show(D::Account), cx).hover(|e| e.bg(rgb(HOVER))))
             .child(
                 click(
                     "settings",
@@ -1005,25 +1284,265 @@ impl Launcher {
         }
         group
     }
-    pub fn body(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
+    pub fn body(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32, Option<shelves::LibraryRows>) {
         let pad = self.studio.pad;
         let inner = w - pad * 2.;
+        let mut library = None;
         let (page, full) = match self.page {
+            P::Games => self.library_view(inner, h, library.insert(self.library_rows()), cx),
             P::Home => self.home(inner, h, cx),
             P::Shop => self.browse(inner, h, cx),
+            P::Extras(app) => self.extras_page(app, inner, h, cx),
+            P::Awards(i) => self.awards_page(i, inner, h, cx),
+            P::Captures(i) => self.captures_page(i, inner, h, cx),
+            P::Inventory => self.inventory_page(inner, h, cx),
+            P::Cloud(i) => self.cloud_page(i, inner, h, cx),
+            P::Community(id) => self.hub_page(id, inner, h, cx),
+            P::Contribution(id) => self.contribution_page(id, inner, h, cx),
+            P::Article => self.article_page(inner, h, cx),
+            P::Wishlist => self.wishlist_page(inner, h, cx),
+            P::Reviews(app) => self.review_page(app, inner, h, cx),
             P::Sale(store) => self.sale_page(store, inner, h, cx),
             P::Game(i) => self.details(i, inner, h, cx),
             P::Downloads => self.downloads(inner, h, cx),
-            P::Showcase => self.showcase(inner, h, cx),
+            P::Showcase | P::SteamProfile | P::EpicProfile => self.showcase(inner, h, cx),
+            P::EpicFriend(_) => self.epic_friend_page(inner, h, cx),
             _ => self.other(inner, h, cx),
         };
-        (rect(pad, -self.scroll, inner, full).child(page), full)
+        (
+            rect(pad, -self.scroll, inner, full).child(page),
+            full,
+            library,
+        )
     }
 }
 
 #[cfg(test)]
 mod layout_tests {
     use super::{caption_rect, navigation, page_padding, sidebar_width};
+
+    #[gpui::test]
+    fn steam_wallpaper_extends_under_the_blurred_navigation(cx: &mut gpui::TestAppContext) {
+        use super::{Launcher, P, TOP_NAV};
+        use gpui::{hsla, px, rgba, size};
+        let (app, ui) = cx.add_window_view(|_, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), std::time::Instant::now());
+            a.rt = crate::runtime::Runtime::preview();
+            a.rt.prefs.top_nav = true;
+            a.rt.steam.id = Some(0x0110_0001_0000_0003);
+            a.motion = false;
+            a
+        });
+        ui.simulate_resize(size(px(1152.), px(720.)));
+        for (page, friend, editing) in [
+            (P::SteamProfile, None, false),
+            (P::Showcase, Some(0x0110_0001_0000_0004), false),
+            (P::Showcase, None, true),
+        ] {
+            app.update(ui, |a, cx| {
+                a.page = page;
+                a.rt.decorations.friend = friend;
+                a.rt.decorations.editing = editing;
+                cx.notify();
+            });
+            ui.run_until_parked();
+            ui.update(|window, _| {
+                let viewport = window.viewport_size().scale(window.scale_factor());
+                let quads = window.painted_quads();
+                let mut captures = quads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| q.background == hsla(0.71875, 0., 0.084, 0.997).into());
+                let (index, menu) = captures
+                    .next()
+                    .expect("top navigation must use the D3D11 blur marker");
+                assert!(captures.next().is_none());
+                assert_eq!(menu.bounds.size.width, viewport.width);
+                assert_eq!(
+                    menu.bounds.size.height,
+                    px(TOP_NAV).scale(window.scale_factor())
+                );
+                // Offline profiles have a viewport-sized gradient beneath their art.
+                assert!(quads[..index].iter().any(|q| {
+                    q.background.as_solid().is_none()
+                        && q.bounds.size == viewport
+                        && q.bounds.origin == menu.bounds.origin
+                        && q.content_mask.bounds.top() <= menu.bounds.top()
+                }));
+                if editing {
+                    assert!(quads.iter().any(|q| {
+                        q.background == rgba(0x0d1117aa).into()
+                            && q.bounds.top() == menu.bounds.bottom()
+                            && q.bounds.bottom() == viewport.height
+                    }));
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn patch_local_navigation_follows_each_stage_without_reusing_traffic(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{Launcher, Target};
+        use crate::library::downloads::{Phase, Transfer};
+        use gpui::AppContext;
+
+        let entity = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        entity.update(cx, |a, _| {
+            let mut t = Transfer::pending(Target::Steam(252490), "Rust".into(), Some('D'));
+            t.native_update = true;
+            t.phase = Phase::Verifying;
+            t.logical_speed = Some(0);
+            assert_eq!(a.navigation_status(&t), ("Проверка файлов", None));
+            t.native_update = false;
+            t.local_check = Some(crate::library::downloads::LocalCheck::Saved);
+            assert_eq!(a.navigation_status(&t), ("Проверка кэша", None));
+            t.staged = Some((10, 40));
+            assert_eq!(a.navigation_status(&t), ("Проверка кэша", Some(0.25)));
+            t.local_check = None;
+            t.native_update = true;
+            t.total = 56_000_000_000;
+            t.done = 600_000_000;
+            t.staged = Some((14_000_000_000, t.total));
+            t.payload = Some((70_000_000, 140_000_000));
+            assert_eq!(a.navigation_status(&t).1, Some(0.25));
+            assert_eq!(t.display_counts(), (0, 0));
+
+            t.phase = Phase::Downloading;
+            assert_eq!(a.navigation_status(&t).1, Some(0.5));
+            assert_eq!(t.display_counts(), (70_000_000, 140_000_000));
+
+            t.phase = Phase::Verifying;
+            t.payload = Some((140_000_000, 140_000_000));
+            t.staged = Some((600_000_000, 800_000_000));
+            assert_eq!(a.navigation_status(&t), ("Применение изменений", Some(0.75)));
+            assert_eq!(t.display_counts(), (0, 0));
+            t.staged = None;
+            assert_eq!(a.navigation_status(&t).1, None);
+
+            // External verification can retain unrelated stale counters.
+            t.native_update = false;
+            t.external_update = true;
+            t.payload = None;
+            t.logical_speed = None;
+            t.staged = Some((12_000_000, 60_000_000));
+            assert_eq!(a.navigation_status(&t).1, None);
+            t.phase = Phase::Staging;
+            assert_eq!(a.navigation_status(&t).1, Some(0.2));
+        });
+    }
+
+    #[gpui::test]
+    fn download_shortcuts_follow_active_game_on_small_windows(cx: &mut gpui::TestAppContext) {
+        use super::{Launcher, Target, D, P};
+        use crate::library::downloads::{Phase, Transfer};
+        use gpui::{point, px, Modifiers};
+
+        for upper in [true, false] {
+            let (app, ui) = cx.add_window_view(|window, cx| {
+                let mut a = Launcher::new(cx.focus_handle(), std::time::Instant::now());
+                window.focus(&a.focus, cx);
+                a.rt = crate::runtime::Runtime::preview();
+                a.motion = false;
+                a.rt.prefs.top_nav = upper;
+                a.rt.name = "Длинное имя профиля".repeat(3);
+                a.rt.updater.state = crate::update::State::Ready("2.0".into());
+                let mut paused = Transfer::pending(Target::Steam(1), "Paused".into(), None);
+                paused.phase = Phase::Paused;
+                let waiting = Transfer::pending(Target::Steam(2), "Waiting".into(), None);
+                a.rt.transfers = vec![paused, waiting];
+                a
+            });
+            #[cfg(debug_assertions)]
+            if upper {
+                for width in [1366., 1266., 1130.] {
+                    ui.simulate_resize(gpui::size(px(width), px(600.)));
+                    ui.run_until_parked();
+                    let logo = ui.debug_bounds("upper-dash").unwrap();
+                    assert_eq!(logo.origin.x, px(15.));
+                    assert_eq!(logo.size, gpui::size(px(116.), px(30.)));
+                }
+            }
+            ui.simulate_resize(gpui::size(px(920.), px(600.)));
+            ui.run_until_parked();
+            #[cfg(debug_assertions)]
+            if upper {
+                let width = ui.debug_bounds("upper-dash").unwrap().size.width;
+                assert!((px(60.)..=px(116.)).contains(&width));
+            }
+            app.update(ui, |a, cx| {
+                let waiting = a.navigation_transfer().unwrap();
+                assert_eq!(a.navigation_status(waiting), ("Ожидание", None));
+                let mut active = Transfer::pending(Target::Steam(3), "Running".into(), None);
+                active.phase = Phase::Downloading;
+                active.done = 50;
+                active.total = 100;
+                a.rt.transfers.push(active);
+                assert_eq!(
+                    a.navigation_status(a.navigation_transfer().unwrap()).1,
+                    Some(0.5)
+                );
+                cx.notify();
+            });
+            ui.run_until_parked();
+            assert!(app.read_with(ui, |a, _| a.page == P::Home && a.popup == D::None));
+            let (x, y) = if upper { (655., 27.) } else { (85., 411.) };
+            ui.simulate_click(point(px(x), px(y)), Modifiers::default());
+            ui.run_until_parked();
+            assert!(app.read_with(ui, |a, _| a.page == P::Downloads));
+            if upper {
+                ui.simulate_click(point(px(724.), px(22.)), Modifiers::default());
+                ui.run_until_parked();
+                assert!(app.read_with(ui, |a, _| a.popup == D::Account));
+            }
+        }
+    }
+
+    #[test]
+    fn library_art_follows_the_game_and_store_pages_keep_the_catalog_images() {
+        use super::{art::Kind::*, ArtSource, Store, P};
+        let mut game = crate::fixtures::library().remove(0);
+        game.store = Store::Epic;
+        game.key = "epic-catalog-test";
+        let mut twin = game.clone();
+        twin.uid.push_str("-other-edition");
+        game.artwork = [
+            Some("poster"),
+            Some("banner"),
+            Some("wordmark"),
+            Some("icon"),
+        ];
+
+        for (kind, expected) in [
+            (Cover, "poster"),
+            (Small, "banner"),
+            (Hero, "banner"),
+            (Soft, "banner"),
+            (Ambient, "banner"),
+            (Logo, "wordmark"),
+            (MistLogo, "wordmark"),
+            (AppIcon(game.steam), "icon"),
+        ] {
+            for page in [P::Home, P::Games, P::Downloads] {
+                assert_eq!(ArtSource::cards(page).key(&game, kind), expected);
+                assert_eq!(ArtSource::cards(page).key(&twin, kind), game.key);
+            }
+            for page in [P::Shop, P::Wishlist] {
+                assert_eq!(ArtSource::cards(page).key(&game, kind), game.key);
+            }
+            assert_eq!(ArtSource::from_store(true).key(&game, kind), game.key);
+            assert_eq!(ArtSource::from_store(false).key(&game, kind), expected);
+        }
+        assert!(ArtSource::Original.embedded_title(&game));
+        assert!(!ArtSource::Library.embedded_title(&game));
+        game.artwork[1] = None;
+        assert!(!ArtSource::Library.embedded_title(&game));
+        game.artwork[2] = None;
+        assert!(ArtSource::Library.embedded_title(&game));
+        assert_eq!(ArtSource::Library.key(&game, Cover), "poster");
+    }
+
     #[test]
     fn epic_thumbnails_use_the_artwork_source_and_keep_the_detail_logo() {
         use super::{art, thumbnail_has_title, Store};

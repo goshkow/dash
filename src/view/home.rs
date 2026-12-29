@@ -1,3 +1,4 @@
+mod rows;
 use super::*;
 
 fn focus_rim(x: f32, w: f32, h: f32, seconds: f32) -> Div {
@@ -57,14 +58,20 @@ pub(crate) fn hero_bounds(w: f32, h: f32, offset: f32) -> [f32; 4] {
 }
 
 pub(super) fn scene(g: &Game, w: f32, h: f32) -> Div {
-    let iw = (h * 3.097).max(w);
-    let dark = art::dark_logo(g.key);
+    let iw = if g.custom_art(Hero) {
+        w
+    } else {
+        (h * 3.097).max(w)
+    };
+    let dark = art::dark_logo(g.library_art(Logo));
+    let key = ArtSource::Library.key(g, Hero);
     rect(0., 0., w, h)
         .overflow_hidden()
         .bg(rgb(BG))
-        .when(g.key != "custom", |d| {
+        .when(local_art_fallback(g, Hero), |d| d.child(local_background(g, w, h, 0.)))
+        .when(key != "custom", |d| {
             d.child(
-                picture(g.key, Hero, iw, h, 0.)
+                picture(key, Hero, iw, h, 0.)
                     .absolute()
                     .left(px((w - iw) * 0.58))
                     .top_0(),
@@ -92,47 +99,27 @@ pub(super) fn scene(g: &Game, w: f32, h: f32) -> Div {
         .child(fade(w, h, 0., 0x181818ff, 0x18181800, 0.48))
         .child(fade(w, h, 0., 0x181818ff, 0x18181800, 0.21))
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GameAccess {
+    Ready,
+    Repair(u64),
+    Checking,
+    SignIn(Store),
+    Retry,
+    Missing(Store),
+    Source,
+    Owner,
+}
+
 impl Launcher {
     fn summary(&self, w: f32, h: f32, cx: &mut Cx) -> Div {
         let owned = self.games.iter().filter(|g| self.public_game(g));
         let hours = owned.clone().map(|g| g.time).sum::<u32>() / 60;
-        let large = w > 950.;
-        let mid = (h / 2. + 7.).max(56.);
-        let mut d = rect(0., 0., w, h).child(click(
-            "weekly",
-            rect(0., 0., w * 0.4, h)
-                .child(label(
-                    0.,
-                    mid - 15.,
-                    w * 0.4,
-                    self.week_time(),
-                    if large { 30. } else { 23. },
-                    BOLD,
-                    WHITE,
-                ))
-                .child(label(
-                    0.,
-                    mid + 14.,
-                    w * 0.4,
-                    "За последние две недели",
-                    15.,
-                    REG,
-                    MUTED,
-                )),
-            A::Go(P::Stats),
-            cx,
-        ));
-        let bw = (w * 0.195).min(220.);
-        let start = w - 3. * bw;
-        for (i, (_ic, value, cap, page)) in [
+        let recent = owned.clone().filter(|g| g.recent > 0).count();
+        let metrics = [
+            (recent.to_string(), "Игр за 14 дней", P::Stats),
+            (owned.count().to_string(), "Игр в библиотеке", P::Games),
             (
-                "game",
-                owned.count().to_string(),
-                "Игр в библиотеке",
-                P::Games,
-            ),
-            (
-                "clock",
                 if hours >= 1000 {
                     format!("{} {:03}", hours / 1000, hours % 1000)
                 } else {
@@ -141,49 +128,260 @@ impl Launcher {
                 "Часов в игре",
                 P::Stats,
             ),
-            (
-                "disk",
-                format!("{} ГБ", self.usage('*')),
-                "На диске",
-                P::Storage,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = start + i as f32 * bw;
+            (format!("{} ГБ", self.usage('*')), "На диске", P::Storage),
+        ];
+        let col = w / metrics.len() as f32;
+        let large = col >= 210.;
+        let mut d = rect(0., 0., w, h);
+        for (i, (value, title, page)) in metrics.into_iter().enumerate() {
+            let x = i as f32 * col;
             if i > 0 {
-                d = d.child(rect(x, mid - 20., 1., 45.).bg(rgb(EDGE)));
+                d = d.child(rect(x, (h - 44.) * 0.5, 1., 44.).bg(rgb(EDGE)));
             }
-            let stat = rect(x + 4., mid - 32., bw - 8., 70.)
+            let stat = rect(x + 6., 10., col - 12., h - 20.)
                 .rounded(px(11.))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap(px(2.))
-                .child(row().gap(px(10.)).child(font(
-                    value,
-                    if large { 26. } else { 21. },
-                    BOLD,
-                    WHITE,
-                )))
-                .child(font(cap, if large { 14. } else { 12. }, REG, MUTED));
+                .child(font(value, if large { 26. } else { 21. }, BOLD, WHITE))
+                .child(font(title, if large { 14. } else { 12. }, REG, MUTED));
             d = d.child(
-                click(format!("stat{i}"), stat, A::Go(page), cx).hover(|s| s.bg(rgb(PANEL))),
+                click(format!("stat{i}"), stat, A::Go(page), cx).hover(|s| s.bg(rgb(HOVER))),
             );
         }
         d
     }
+    // Display rows include installed copies and the restored catalog. Only a
+    // live owner of the actual launch target can make a store action ready.
+    pub(crate) fn source_access(&self, target: &Target) -> GameAccess {
+        self.source_access_for(target, false)
+    }
+
+    pub(crate) fn installed_source_access(&self, source: &Launch) -> GameAccess {
+        self.source_access_for(&source.target, source.dir.is_absolute())
+    }
+
+    fn source_access_for(&self, target: &Target, installed: bool) -> GameAccess {
+        let store = target.store();
+        if self.demo || store == Store::Local {
+            return GameAccess::Ready;
+        }
+        let owners = self.rt.owners(target);
+        let preferred = self.rt.preferred_owner(target);
+        let (mut checking, mut signed, mut offline, mut retry, mut other) =
+            (false, false, false, false, false);
+        let mut observe = |slot: u64, linked: bool, online: bool, pending: bool, loaded: bool| {
+            let owns = owners.contains(&slot);
+            if !owns && !owners.is_empty() {
+                return false;
+            }
+            checking |= pending;
+            signed |= online;
+            offline |= linked && !online;
+            retry |= online && !loaded;
+            if online && owns && loaded && !pending {
+                // Multiple confirmed owners use the normal chooser on click.
+                // A sole early responder cannot displace a saved preference.
+                if preferred == Some(slot) || preferred.is_none() && owners.len() > 1 {
+                    return true;
+                }
+                other = true;
+            }
+            false
+        };
+        let ready = match store {
+            Store::Steam => self.rt.all_steam().any(|s| {
+                let online = s.connected() && s.session.is_some();
+                observe(
+                    s.generation,
+                    s.id.is_some(),
+                    online,
+                    s.busy || online && s.waiting_for_pics(),
+                    s.grant_catalog_ready(),
+                )
+            }),
+            Store::Epic => self.rt.all_epic().any(|e| {
+                observe(
+                    e.generation,
+                    !e.id.is_empty(),
+                    e.session.is_some() && !e.id.is_empty(),
+                    e.busy || e.pending_catalog && !owners.contains(&e.generation),
+                    e.grant_catalog_ready() || installed && e.can_wait_for_renewal(),
+                )
+            }),
+            Store::Local => unreachable!(),
+        };
+        if ready {
+            GameAccess::Ready
+        } else if other {
+            GameAccess::Owner
+        } else if checking {
+            GameAccess::Checking
+        } else if !signed || offline {
+            GameAccess::SignIn(store)
+        } else if retry {
+            GameAccess::Retry
+        } else {
+            GameAccess::Missing(store)
+        }
+    }
+
+    // The scan checks the executable off the UI thread. Never infer damage
+    // from a game title, a different copy, or an unfinished installation.
+    pub(crate) fn damaged_store_copy(&self, game: &Game) -> bool {
+        game.owned
+            && game.installed()
+            && game.sources.first().is_some_and(|s| {
+                matches!(s.target, Target::Steam(_) | Target::Epic(_))
+                    && s.dir.is_absolute()
+                    && self.needs_repair(s)
+            })
+    }
+
+    fn repair_ticket(&self, game: &Game, selected: &Launch) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (
+            self.rt.profile_key,
+            self.rt.session,
+            self.rt.revision,
+            &game.uid,
+            &selected.target,
+            &selected.dir,
+            self.rt.preferred_owner(&selected.target),
+        )
+            .hash(&mut h);
+        match selected.target {
+            Target::Steam(_) => {
+                for owner in self.rt.all_steam() {
+                    (
+                        owner.id,
+                        owner.generation,
+                        owner.session.as_ref().map(std::sync::Arc::as_ptr),
+                        owner.games.as_ref().map(std::sync::Arc::as_ptr),
+                    )
+                        .hash(&mut h);
+                }
+            }
+            Target::Epic(_) => {
+                for owner in self.rt.all_epic() {
+                    (
+                        &owner.id,
+                        owner.generation,
+                        owner.session.as_ref().map(std::sync::Arc::as_ptr),
+                        owner.library.as_ref().map(std::sync::Arc::as_ptr),
+                    )
+                        .hash(&mut h);
+                }
+            }
+            _ => unreachable!(),
+        }
+        h.finish()
+    }
+
+    pub(crate) fn current_repair(&self, i: usize, ticket: u64) -> bool {
+        !self.demo
+            && !self.rt.loading
+            && self.rt.selected_profile_key() == self.rt.profile_key
+            && self.games.get(i).is_some_and(|g| {
+                self.visible(g)
+                    && !self.game_in_use(g)
+                    && !self.rt.starting.contains(&g.uid)
+                    && self.transfer_for(g).is_none()
+                    && self.game_access(g) == GameAccess::Repair(ticket)
+            })
+    }
+
+    pub(crate) fn game_access(&self, game: &Game) -> GameAccess {
+        let Some((selected, rest)) = game.sources.split_first() else {
+            return GameAccess::Ready;
+        };
+        let access = if game.installed() && !self.damaged_store_copy(game) {
+            self.installed_source_access(selected)
+        } else {
+            self.source_access(&selected.target)
+        };
+        if access == GameAccess::Ready && self.damaged_store_copy(game) {
+            return GameAccess::Repair(self.repair_ticket(game, selected));
+        }
+        if !matches!(access, GameAccess::Ready | GameAccess::Owner)
+            && rest.iter().any(|s| {
+                matches!(
+                    self.installed_source_access(s),
+                    GameAccess::Ready | GameAccess::Owner
+                )
+            })
+        {
+            return GameAccess::Source;
+        }
+        access
+    }
+
+    fn access_offer(&self, i: usize, access: GameAccess) -> bool {
+        matches!(access, GameAccess::Missing(store)
+            if self.on_store_product(i) && self.region.includes(store))
+    }
+
+    pub(crate) fn game_access_action(&self, i: usize, access: GameAccess) -> Option<A> {
+        if matches!(
+            access,
+            GameAccess::Source | GameAccess::Owner | GameAccess::Repair(_)
+        ) && self.needs_choice(i)
+        {
+            return Some(A::Show(D::Choose(i, true)));
+        }
+        Some(match access {
+            GameAccess::Checking | GameAccess::Ready => return None,
+            GameAccess::Repair(ticket) => A::Ui(Cmd::RepairCopy(i, ticket)),
+            GameAccess::Missing(_) if self.access_offer(i, access) => self.product(i),
+            // Only the explicit desktop sign-in button skips confirmation.
+            // Play, install and controller actions keep the account prompt.
+            GameAccess::SignIn(Store::Epic)
+                if !self.rt.couch.active
+                    && !self.rt.egs.waiting
+                    && !self.rt.egs.busy
+                    && self.games[i].sources.len() == 1
+                    && !self.needs_choice(i) =>
+            {
+                A::Ui(Cmd::EpicAccount)
+            }
+            GameAccess::SignIn(store) | GameAccess::Missing(store) => A::Show(D::Connect(store)),
+            GameAccess::Retry => A::Ui(Cmd::Sync),
+            GameAccess::Owner => A::Ui(Cmd::SelectOwner(i)),
+            GameAccess::Source => A::Show(D::Sources(i)),
+        })
+    }
+
     pub(super) fn actions(&self, i: usize, x: f32, y: f32, wide: bool, cx: &mut Cx) -> Div {
         let g = &self.games[i];
         let playing = self.is_playing(g);
         let details = self.page == P::Game(i);
         let starting = self.rt.starting.contains(&g.uid);
+        let committed = starting && !self.rt.pending.contains_key(&g.uid);
         let h = if wide { 49. } else { 43. };
         let w = if wide { 150. } else { 132. };
         let transfer = self.transfer_for(g);
-        let (symbol, caption) = if starting {
+        let access = if g.owned && !playing && !starting && transfer.is_none() {
+            self.game_access(g)
+        } else {
+            GameAccess::Ready
+        };
+        let offer = self.access_offer(i, access);
+        let steam_play = !playing
+            && !starting
+            && transfer.is_none()
+            && matches!(access, GameAccess::Checking | GameAccess::Ready)
+            && self.can_wait_for_steam(g);
+        let (symbol, caption) = if committed
+            || self
+                .agreement
+                .as_ref()
+                .is_some_and(|d| d.checking_game(&g.uid))
+        {
+            ("play", "Запуск…")
+        } else if starting {
             ("x", "Отменить")
         } else if playing && details {
             ("game", "В игре")
@@ -191,13 +389,9 @@ impl Launcher {
             ("info", "Об игре")
         } else if let Some(index) = transfer {
             let t = &self.rt.transfers[index];
-            let (title, icon) = if self.transfer_pending(t) {
-                ("Загрузки", "download")
-            } else {
-                t.command()
-            };
+            let (title, icon) = self.rt.transfer_command(t);
             (icon, title)
-        } else if !g.owned {
+        } else if !g.owned || offer {
             (
                 "bag",
                 if self.waiting_for_store(i) {
@@ -208,20 +402,49 @@ impl Launcher {
                     "Купить"
                 },
             )
-        } else if g.installed() {
-            ("play", "Играть")
         } else {
-            ("download", "Установить")
+            match access {
+                GameAccess::Checking if steam_play => ("play", "Играть"),
+                GameAccess::Checking => ("clock", "Проверка…"),
+                GameAccess::SignIn(store) => (store.icon(), "Войти"),
+                GameAccess::Retry => ("cloud", "Обновить"),
+                GameAccess::Missing(_) | GameAccess::Owner => ("lock", "Аккаунт"),
+                GameAccess::Source => ("gear", "Источник"),
+                GameAccess::Repair(_) => ("check", "Проверить файлы"),
+                GameAccess::Ready if g.installed() && g.sources.first().is_some_and(|s| {
+                    crate::library::discovery::xbox_launcher(&s.target)
+                }) => ("play", "Открыть"),
+                GameAccess::Ready if g.installed() => ("play", "Играть"),
+                GameAccess::Ready => ("download", "Установить"),
+            }
         };
+        let multi = !playing
+            && !starting
+            && access == GameAccess::Ready
+            && (details || !g.installed())
+            && g.sources
+                .first()
+                .is_some_and(|s| self.rt.owners(&s.target).len() > 1);
+        let repair = matches!(access, GameAccess::Repair(_));
         let play = rect(0., 0., w, h)
+            .when(multi, |s| s.pr(px(24.)))
             .rounded_full()
             .bg(rgb(0xfafafa))
             .flex()
             .items_center()
             .justify_center()
             .gap(px(10.))
-            .child(icon(symbol, 19., BG))
-            .child(font(caption, if wide { 17. } else { 15. }, BOLD, BG));
+            .when(!repair, |el| el.child(icon(symbol, 19., BG)))
+            .child(font(
+                caption,
+                match (wide, repair) {
+                    (true, false) => 17.,
+                    (false, true) => 13.,
+                    _ => 15.,
+                },
+                BOLD,
+                BG,
+            ));
         if !g.owned {
             if self.waiting_for_store(i) {
                 return rect(x, y, w, h).child(play.opacity(0.7));
@@ -231,28 +454,73 @@ impl Launcher {
             );
         }
         rect(x, y, w + h * 2. + 28., h)
-            .child(if starting {
-                click(
+            .child(if committed {
+                play.opacity(0.75).into_any_element()
+            } else if starting {
+                let uid = g.uid.clone();
+                let serial = self.rt.pending[&uid];
+                bound_click(
                     "cancel-launch",
                     play,
                     A::Ui(Cmd::Game(i, GameAction::Cancel)),
                     cx,
+                    None,
+                    move |app| {
+                        if app.rt.pending.get(&uid) != Some(&serial) {
+                            return None;
+                        }
+                        let index = app.games.iter().position(|g| g.uid == uid)?;
+                        Some(A::Ui(Cmd::Game(index, GameAction::Cancel)))
+                    },
                 )
                 .hover(|s| s.bg(rgb(0xdddddd)))
                 .into_any_element()
             } else if playing && details {
                 play.bg(rgb(GREEN)).into_any_element()
+            } else if steam_play {
+                let request = self.steam_play_request(g);
+                bound_click("play", play, A::Run(i), cx, None, move |app| {
+                    request.action(app)
+                })
+                .hover(|el| el.bg(rgb(0xdedede)))
+                .into_any_element()
+            } else if transfer.is_none()
+                && (access == GameAccess::Checking || offer && self.waiting_for_store(i))
+            {
+                play.opacity(0.7).into_any_element()
             } else {
                 let action = if let Some(index) = transfer.filter(|_| !playing) {
-                    A::Ui(Cmd::Transfer(index))
+                    A::Ui(Cmd::Transfer(self.rt.transfer_key(index)))
                 } else if playing {
                     A::Ui(Cmd::Open(i, self.studio.hero))
                 } else {
-                    A::Run(i)
+                    self.game_access_action(i, access).unwrap_or(A::Run(i))
                 };
-                click("play", play, action, cx)
+                let id = match action {
+                    A::Ui(Cmd::RepairCopy(_, ticket)) => format!("repair-{i}-{ticket}").into(),
+                    A::Ui(Cmd::EpicAccount) => format!("epic-sign-in-{i}").into(),
+                    _ => SharedString::from("play"),
+                };
+                click(id, play, action, cx)
                     .hover(|el| el.bg(rgb(0xdedede)))
                     .into_any_element()
+            })
+            .when(multi, |e| {
+                e.child(
+                    click(
+                        "change-owner",
+                        rect(w - 36., 4., 32., h - 8.).rounded_full().child(glyph(
+                            8.,
+                            (h - 8.) / 2.,
+                            "down",
+                            16.,
+                            BG,
+                        )),
+                        A::Ui(Cmd::SelectOwner(i)),
+                        cx,
+                    )
+                    .hover(|s| s.bg(rgba(0x00000014))),
+                )
             })
             .child(round(
                 "fav",
@@ -274,7 +542,9 @@ impl Launcher {
             ))
     }
     pub(crate) fn hero_status(&self, game: &Game) -> &'static str {
-        if self.is_playing(game) {
+        if let Some(stage) = self.rt.steam_launch_status(&game.uid) {
+            stage
+        } else if self.is_playing(game) {
             "ВЫ СЕЙЧАС В ИГРЕ"
         } else if self.rt.starting.contains(&game.uid) {
             "ИГРА ЗАПУСКАЕТСЯ"
@@ -284,10 +554,19 @@ impl Launcher {
             } else {
                 "В ЗАГРУЗКАХ"
             }
-        } else if game.installed() {
-            "ПРОДОЛЖИТЬ ИГРУ"
         } else {
-            "В БИБЛИОТЕКЕ"
+            match self.game_access(game) {
+                GameAccess::Checking if self.can_wait_for_steam(game) => "ПРОДОЛЖИТЬ ИГРУ",
+                GameAccess::Checking => "ПРОВЕРЯЕМ ЛИЦЕНЗИЮ",
+                GameAccess::SignIn(_) => "ТРЕБУЕТСЯ ВХОД",
+                GameAccess::Retry => "НЕ УДАЛОСЬ ПРОВЕРИТЬ ЛИЦЕНЗИЮ",
+                GameAccess::Missing(_) => "НУЖНА ЛИЦЕНЗИЯ",
+                GameAccess::Source => "ВЫБЕРИТЕ ИСТОЧНИК",
+                GameAccess::Owner => "ВЫБЕРИТЕ АККАУНТ",
+                GameAccess::Repair(_) => "ФАЙЛ ЗАПУСКА НЕ НАЙДЕН",
+                GameAccess::Ready if game.installed() => "ПРОДОЛЖИТЬ ИГРУ",
+                GameAccess::Ready => "В БИБЛИОТЕКЕ",
+            }
         }
     }
 
@@ -322,34 +601,46 @@ impl Launcher {
                 );
             }
         }
-        let info = rect(x, hh * 0.627, w - 20., 25.)
+        let reveal = self.studio.banner.map_or(1., |(_, t)| motion::smooth(t));
+        let info = rect(
+            x + (1. - reveal) * self.studio.banner_dir * 10.,
+            hh * 0.627,
+            w - 20.,
+            25.,
+        )
+        .opacity(reveal)
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(icon(g.store.icon(), 18., WHITE))
+        .child(font(g.store.label(), 15., MED, WHITE))
+        .when(g.time > 0, |d| {
+            d.child(font("·", 16., MED, SOFT))
+                .child(font(duration(g.time), 15., MED, WHITE))
+        })
+        .when(!self.is_playing(g) && !g.last.is_empty(), |d| {
+            d.child(font("·", 16., MED, SOFT))
+                .child(font(g.last_played_label(), 15., REG, SOFT))
+        });
+        // Logo ink says nothing about the brightness behind the status label.
+        let status_y = (hh * 0.29).max(85.);
+        let cap = art::dark_logo(g.library_art(Logo));
+        let status = div()
+            .absolute()
+            .left(px(x - if cap { 11. } else { 0. }))
+            .top(px(status_y - 13.))
+            .h(px(26.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .child(icon(g.store.icon(), 18., WHITE))
-            .child(font(g.store.label(), 15., MED, WHITE))
-            .child(font("·", 16., MED, SOFT))
-            .child(font(duration(g.time), 15., MED, WHITE))
-            .when(!self.is_playing(g), |d| {
-                d.child(font("·", 16., MED, SOFT))
-                    .child(font(g.last.clone(), 15., REG, SOFT))
-            });
-        back = back
-            .child(label(
-                x,
-                (hh * 0.29).max(85.),
-                w - 30.,
+            .when(cap, |d| d.px(px(11.)).rounded(px(8.)).bg(rgba(0x101114bb)))
+            .child(font(
                 self.hero_status(g),
                 13.,
                 BOLD,
-                if self.is_playing(g) {
-                    GREEN
-                } else if art::dark_logo(g.key) {
-                    0x1b1b1b
-                } else {
-                    0xd7d5d7
-                },
-            ))
+                if self.is_playing(g) { GREEN } else { 0xf6f6f7 },
+            ));
+        back = back
+            .child(status)
             .child(self.rotating_logo(g, x, hh * 0.353, w * 0.37, hh * 0.215))
             .child(info);
         let clock = rect(9., lift + (hh * 0.085).clamp(23., 35.), 344., 31.)
@@ -388,18 +679,48 @@ impl Launcher {
                 names
             };
             let span = (w - 290.).min(365.);
-            let group = rect(w - span, ay + if wide { 3. } else { 0. }, span, 43.)
+            let group = rect(w - span, ay, span, if wide { 49. } else { 43. })
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(px(10.))
-                .child(self.stack(&people, if wide { 36. } else { 28. }))
-                .child(font(names, 14., MED, WHITE))
-                .child(icon("right", 16., SOFT));
-            d = d.child(click("playing", group, action, cx).hover(|s| s.opacity(0.76)));
+                .child(
+                    row()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(0xffffff1c))
+                        .bg(rgba(0x161618b8))
+                        .pl(px(6.))
+                        .pr(px(12.))
+                        .py(px(5.))
+                        .gap(px(9.))
+                        .child(
+                            self.stack(&people, if wide { 36. } else { 30. })
+                                .flex_none(),
+                        )
+                        .child(font(names, 14., MED, WHITE).truncate())
+                        .child(icon("right", 16., SOFT)),
+                );
+            d = d.child(click("playing", group, action, cx).hover(|s| s.opacity(0.84)));
         }
         d
     }
+    pub(super) fn home_pick_reason(&self, game: &Game) -> String {
+        let reason = if self.players(game).next().is_some() {
+            "сейчас играют друзья"
+        } else if game.available(None, true) && game.time == 0 {
+            "уже установлена, можно попробовать"
+        } else if game.favorite {
+            "из вашего избранного"
+        } else if game.available(None, true) {
+            "уже установлена"
+        } else if game.time == 0 {
+            "вы ещё не играли"
+        } else {
+            "из вашей библиотеки"
+        };
+        format!("{} · {reason}", game.title)
+    }
+
     fn home_strip(
         &self,
         mut d: Div,
@@ -459,7 +780,8 @@ impl Launcher {
             .child(icon("shuffle", 16., WHITE))
             .when(!tiny, |s| s.child(font("Подобрать игру", 14.5, MED, WHITE)));
         d = d.child(
-            click("choose-game", chooser, A::ScrollTo(picks - 38.), cx).hover(|s| s.bg(rgb(HOVER))),
+            click("choose-game", chooser, A::ChooseGame(picks - 38.), cx)
+                .hover(|s| s.bg(rgb(HOVER))),
         );
         if ids.is_empty() {
             let message = if tab == HomeTab::Friends {
@@ -543,11 +865,14 @@ impl Launcher {
                         .child(glyph(6., 13., "download", 14., WHITE)),
                 );
             }
-            let caption = if self.is_playing(g) {
+            let caption = if let Some(stage) = self.rt.steam_launch_status(&g.uid) {
+                stage.to_owned()
+            } else if self.is_playing(g) {
                 "Сейчас в игре".into()
             } else {
                 match tab {
-                    HomeTab::Recent => g.last.clone(),
+                    HomeTab::Recent if g.last.is_empty() => duration(g.time),
+                    HomeTab::Recent => g.last_played_label(),
                     HomeTab::Loved => {
                         if g.favorite {
                             "В избранном".to_string()
@@ -573,53 +898,6 @@ impl Launcher {
             strip = strip.child(context::contextual(button, i, cx));
         }
         d.child(strip)
-    }
-    fn friend_shelf(&self, now: u64) -> Vec<(usize, Vec<usize>, usize, u64)> {
-        let mut by_key = std::collections::HashMap::new();
-        for (i, g) in self.games.iter().enumerate() {
-            if self.hidden(g) || self.rt.prefs.private.contains(&g.uid) {
-                continue;
-            }
-            if g.steam > 0 {
-                by_key.insert(format!("steam:{}", g.steam), i);
-            }
-            by_key.insert(model::normalize(&g.title), i);
-        }
-        let mut groups = std::collections::BTreeMap::<usize, (Vec<usize>, usize, u64)>::new();
-        for (n, f) in self.rt.contacts.iter().enumerate() {
-            if f.availability == Availability::Private {
-                continue;
-            }
-            let current = self
-                .contact_game(n)
-                .filter(|i| !self.rt.prefs.private.contains(&self.games[*i].uid));
-            if let Some(i) = current {
-                let (ids, live, _) = groups.entry(i).or_default();
-                ids.insert(0, n);
-                *live += 1;
-            }
-            for (key, _) in &f.played {
-                let Some(&i) = by_key.get(key) else { continue };
-                if current == Some(i) {
-                    continue;
-                }
-                let at = f.last_played.get(key).copied().unwrap_or_default();
-                if at != 0 && now.saturating_sub(at) > 30 * 86400 {
-                    continue;
-                }
-                let (ids, _, last) = groups.entry(i).or_default();
-                if !ids.contains(&n) {
-                    ids.push(n);
-                }
-                *last = (*last).max(at);
-            }
-        }
-        let mut result = groups
-            .into_iter()
-            .map(|(i, (ids, n, t))| (i, ids, n, t))
-            .collect::<Vec<_>>();
-        result.sort_by_key(|(_, ids, n, t)| std::cmp::Reverse((*n, *t > 0, ids.len(), *t)));
-        result
     }
     pub(super) fn home(&self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
         let [_, _, _, hh] = hero_bounds(w, h, 0.);
@@ -667,115 +945,245 @@ impl Launcher {
                 )
                 .child(
                     panel(0., stats + 33., w, 99., 16.)
-                        .child(self.summary(w - 48., 99., cx).left(px(24.)).top(px(-6.))),
+                        .child(self.summary(w - 16., 99., cx).left(px(8.))),
                 );
         }
-        let (mut d, mut y) = self.picks(d, w, h, picks, cx);
-        let now = library::now();
-        let friends = self.friend_shelf(now);
-        let cols = if w > 1150. {
-            4
-        } else if w > 820. {
-            3
-        } else {
-            2
-        };
-        let cw = (w + 16.) / cols as f32 - 16.;
-        let ph = cw * 0.52;
-        if !friends.is_empty() {
-            y += 24.;
-            d = d.child(label(
-                0.,
-                y,
-                w,
-                "Во что играют ваши друзья",
-                23.,
-                BOLD,
-                WHITE,
+        let (d, y) = self.picks(d, w, h, picks, cx);
+        self.activity_rows(d, w, h, y, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn game(id: u32, title: &str) -> Game {
+        let mut game = Game::new("custom", title, Store::Steam, (0, 0), 0, '-', "", None, 0);
+        game.steam = id;
+        game.uid = format!("steam:{id}");
+        game
+    }
+
+    #[gpui::test]
+    fn missing_steam_executable_requires_a_current_explicit_repair(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            a.rt = crate::runtime::Runtime::default();
+            let _rx = a.rt.steam.test_update_catalog(42, 1);
+            let owner = a.rt.steam.id.unwrap();
+            let mut other = crate::accounts::Steam::default();
+            let _other = other.test_update_catalog(42, 1);
+            other.id = Some(owner + 1);
+            other.generation += 1;
+            a.rt.accounts.steam.push(other);
+            a.rt.accounts.invalidate_owners();
+            let mut copy = game(42, "Test");
+            let target = Target::Steam(42);
+            let dir = std::path::PathBuf::from("D:/Games/Test");
+            library::attach(
+                &mut copy,
+                Launch {
+                    target: target.clone(),
+                    dir: dir.clone(),
+                    bytes: 42,
+                },
+            );
+            let report = |damaged: bool| library::Report {
+                user: owner,
+                profile_key: owner,
+                games: vec![copy.clone()],
+                repair: damaged
+                    .then(|| (target.clone(), dir.clone()))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            let action = |a: &Launcher| {
+                let access = a.game_access(&a.games[0]);
+                let Some(A::Ui(cmd @ Cmd::RepairCopy(0, _))) = a.game_access_action(0, access)
+                else {
+                    panic!("expected repair for the selected Steam copy")
+                };
+                cmd
+            };
+            a.apply_report(report(true));
+            assert_eq!(a.rt.owners(&target).len(), 2);
+            assert!(a.rt.preferred_owner(&target).is_none());
+            assert_eq!(a.hero_status(&a.games[0]), "ФАЙЛ ЗАПУСКА НЕ НАЙДЕН");
+            let old = action(a);
+            assert!(a.rt.accounts.pending_install.is_none());
+            assert!(a.rt.transfers.is_empty() && a.agreement.is_none());
+            a.apply_report(report(true));
+            a.command(old, cx);
+            assert!(a.rt.accounts.pending_install.is_none());
+            let old = action(a);
+            a.rt.steam.session = Some(std::sync::Arc::new("new fixture".into()));
+            a.command(old, cx);
+            assert!(a.rt.accounts.pending_install.is_none());
+            let old = action(a);
+            a.games[0].sources[0].dir = "D:/Other".into();
+            assert_eq!(a.game_access(&a.games[0]), GameAccess::Ready);
+            a.rt.repair.insert((target.clone(), "D:/Other".into()));
+            a.command(old, cx);
+            assert!(a.rt.accounts.pending_install.is_none());
+            a.games[0].sources[0].dir = dir.clone();
+            a.rt.steam.licenses_changing = true;
+            a.rt.accounts.steam[0].licenses_changing = true;
+            assert_eq!(a.game_access(&a.games[0]), GameAccess::Checking);
+            a.command(old, cx);
+            assert!(a.rt.accounts.pending_install.is_none());
+            a.rt.steam.licenses_changing = false;
+            a.rt.accounts.steam[0].licenses_changing = false;
+            a.command(Cmd::Repair(0), cx);
+            assert!(a.rt.accounts.pending_install.is_none());
+
+            // Both owners are eligible. The explicit action must stop at their chooser.
+            let valid = action(a);
+            a.command(valid, cx);
+            assert!(a.popup == D::Owners(0));
+            let (request, source) = a.rt.accounts.pending_install.take().unwrap();
+            assert!(matches!(request, crate::install::Request::Repair(_)));
+            assert_eq!(source.target, target);
+            assert_eq!(source.dir, dir);
+            assert!(a.rt.transfers.is_empty() && a.agreement.is_none());
+            a.apply_report(report(false));
+            assert!(!a.damaged_store_copy(&a.games[0]));
+            assert_eq!(a.game_access(&a.games[0]), GameAccess::Ready);
+            a.command(valid, cx);
+            assert!(a.rt.accounts.pending_install.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn installed_store_actions_follow_live_grants_and_alternate_sources(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.demo = false;
+            a.rt = crate::runtime::Runtime::default();
+            a.games = vec![game(42, "Test")];
+            library::attach(
+                &mut a.games[0],
+                Launch {
+                    target: Target::Steam(42),
+                    dir: "D:/Games/Test".into(),
+                    bytes: 42,
+                },
+            );
+            let access = |a: &Launcher| a.game_access(&a.games[0]);
+            assert_eq!(access(a), GameAccess::SignIn(Store::Steam));
+            assert!(matches!(
+                a.game_access_action(0, access(a)),
+                Some(A::Show(D::Connect(Store::Steam)))
             ));
-            y += 36.;
-            if y < self.scroll + h + 50. && y + ph + 60. > self.scroll {
-                for (n, (i, people, count, last)) in friends.into_iter().take(cols).enumerate() {
-                    let avatars = 30. + (people.len().min(3) - 1) as f32 * 21.6;
-                    let text = if count > 0 {
-                        format!("Сейчас играют · {count}")
-                    } else if last > 0 {
-                        format!("Недавно играли · {}", people.len())
-                    } else {
-                        format!("Играли · {}", people.len())
-                    };
-                    let x = n as f32 * (cw + 16.);
-                    let g = &self.games[i];
-                    let card = rect(x, y, cw, ph + 61.)
-                        .child(self.spotlight_thumbnail(50000 + i as u64, g, cw, ph, 13.))
-                        .child(label(0., ph + 20., cw, g.title.clone(), 16., MED, WHITE))
-                        .child(rect(0., ph + 33., avatars, 30.).child(self.stack(&people, 30.)))
-                        .child(label(
-                            avatars + 8.,
-                            ph + 48.,
-                            cw - avatars - 8.,
-                            text,
-                            13.,
-                            REG,
-                            if count > 0 { GREEN } else { SOFT },
-                        ));
-                    d = d.child(
-                        click(
-                            format!("active-game-{i}"),
-                            card,
-                            A::Ui(Cmd::Open(i, [x, y - self.scroll, cw, ph])),
-                            cx,
-                        )
-                        .hover(|s| s.opacity(0.82)),
-                    );
-                }
+            a.rt.steam.busy = true;
+            assert_eq!(access(a), GameAccess::Checking);
+            assert!(a.game_access_action(0, access(a)).is_none());
+            a.rt.steam.busy = false;
+            let _rx = a.rt.steam.test_update_catalog(7, 1);
+            a.rt.accounts.invalidate_owners();
+            assert_eq!(access(a), GameAccess::Missing(Store::Steam));
+            let mut other = crate::accounts::Steam::default();
+            other.id = Some(76561198000000008);
+            a.rt.accounts.steam.push(other);
+            a.rt.accounts.invalidate_owners();
+            assert_eq!(access(a), GameAccess::SignIn(Store::Steam));
+            a.rt.accounts.steam.clear();
+            a.rt.steam.games = None;
+            a.rt.steam.error = Some("Offline");
+            a.rt.accounts.invalidate_owners();
+            assert_eq!(access(a), GameAccess::Retry);
+            let _rx = a.rt.steam.test_update_catalog(42, 1);
+            a.rt.steam.error = None;
+            a.rt.accounts.invalidate_owners();
+            assert_eq!(access(a), GameAccess::Ready);
+            let mut pending = crate::accounts::Steam::default();
+            pending.generation = a.rt.steam.generation + 1;
+            pending.id = Some(76561198000000008);
+            pending.busy = true;
+            a.rt.accounts.steam.push(pending);
+            a.rt.accounts.invalidate_owners();
+            assert_eq!(access(a), GameAccess::Owner);
+            a.rt.accounts.chosen = Some((Target::Steam(42), a.rt.steam.generation));
+            assert_eq!(access(a), GameAccess::Ready);
+            a.rt.accounts.chosen = None;
+            a.rt.accounts.steam.clear();
+            a.rt.accounts.invalidate_owners();
+            a.rt.steam.licenses_changing = true;
+            assert_eq!(access(a), GameAccess::Checking);
+            a.rt.steam.session = None;
+            assert_eq!(access(a), GameAccess::SignIn(Store::Steam));
+            a.games[0].sources.push(Launch {
+                target: Target::Xbox("test".into()),
+                dir: "D:/XboxGames/Test".into(),
+                bytes: 10,
+            });
+            assert_eq!(access(a), GameAccess::Source);
+            assert!(matches!(
+                a.game_access_action(0, access(a)),
+                Some(A::Show(D::Sources(0)))
+            ));
+            library::select(&mut a.games[0], 1);
+            assert_eq!(access(a), GameAccess::Ready);
+        });
+    }
+
+    #[gpui::test]
+    fn home_picks_use_public_library_and_favor_related_unplayed_games(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.games = vec![
+                game(1, "Favorite"),
+                game(2, "Summit"),
+                game(3, "Other"),
+                game(4, "Summit Deluxe Edition"),
+                game(5, "Hidden"),
+                game(6, "Private"),
+                game(7, "Store"),
+                game(8, "Private Complete Edition"),
+            ];
+            a.games[0].favorite = true;
+            a.games[0].time = 60_000;
+            a.games[0].tags = vec![1663, 1774];
+            a.games[1].tags = a.games[0].tags.clone();
+            a.games[6].owned = false;
+            a.games[6].tags = vec![1663];
+            a.rt.prefs.hidden.insert("steam:5".into());
+            a.rt.prefs.private.insert("steam:6".into());
+            a.refresh_hidden();
+            assert_eq!(a.recommendations(0), [1, 0, 2]);
+            assert_eq!(a.recommendations(1), [1, 0]);
+            a.games[1].owned = false;
+            assert_eq!(a.recommendations(1), [0]);
+        });
+    }
+
+    #[gpui::test]
+    fn picker_scrolls_to_fresh_cards_only_when_they_are_visible(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.games = (1..=16).map(|id| game(id, &format!("Game {id}"))).collect();
+            a.motion = false;
+            a.limit = 1400.;
+            let _ = a.picks(div(), 880., 660., 920., cx);
+            assert!(a.rt.curation.borrow().history.is_empty());
+            for (step, action) in [A::ChooseGame(882.), A::ChooseGame(882.), A::Suggest]
+                .into_iter()
+                .enumerate()
+            {
+                a.act(action, cx);
+                assert_eq!(a.scroll, 882.);
+                let _ = a.picks(div(), 880., 660., 920., cx);
+                let history = a.rt.curation.borrow().history.clone();
+                assert_eq!(history.len(), 5 * (step + 1));
+                let _ = a.picks(div(), 880., 660., 920., cx);
+                assert_eq!(a.rt.curation.borrow().history, history);
             }
-            y += ph + 88.;
-        }
-        if let Some(page) = &self.rt.shop {
-            let rows = page
-                .chart
-                .iter()
-                .filter(|r| {
-                    r.released <= now
-                        && now - r.released < 30 * 86400
-                        && !self.blocked(r.offer.id, &r.offer.name)
-                })
-                .take(cols)
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                y += 24.;
-                d = d.child(label(0., y, w, "Новые игры за 30 дней", 23., BOLD, WHITE));
-                y += 36.;
-                if y < self.scroll + h + 50. {
-                    for (n, row) in rows.iter().enumerate() {
-                        let o = &row.offer;
-                        let tile = rect(n as f32 * (cw + 16.), y, cw, ph + 65.)
-                            .child(Self::offer_banner(o, cw, ph))
-                            .child(label(0., ph + 20., cw, o.name.clone(), 16., MED, WHITE))
-                            .child(label(
-                                0.,
-                                ph + 44.,
-                                cw,
-                                format!("{} · {}", row.date, o.cost),
-                                14.,
-                                REG,
-                                SOFT,
-                            ));
-                        d = d.child(
-                            click(
-                                format!("home-release-{n}"),
-                                tile,
-                                A::Ui(Cmd::Product(studio::Product::Steam(o.id))),
-                                cx,
-                            )
-                            .hover(|s| s.opacity(0.84)),
-                        );
-                    }
-                }
-                y += ph + 82.;
-            }
-        }
-        (d, y)
+        });
     }
 }

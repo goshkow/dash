@@ -1,6 +1,6 @@
 use crate::fixtures::aliases;
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
 pub enum Store {
     Steam,
     Epic,
@@ -32,18 +32,19 @@ pub struct Friend {
     pub online: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     Steam(u32),
     Epic(String),
     File(std::path::PathBuf),
+    Xbox(String),
 }
 impl Target {
     pub fn store(&self) -> Store {
         match self {
             Self::Steam(_) => Store::Steam,
             Self::Epic(_) => Store::Epic,
-            Self::File(_) => Store::Local,
+            Self::File(_) | Self::Xbox(_) => Store::Local,
         }
     }
 }
@@ -133,18 +134,32 @@ impl Contact {
         self.availability.online() && (!self.game.is_empty() || self.app != 0)
     }
 }
+/// Snapshot for Properties. The installer checks the manifest again on its worker.
+pub(crate) struct SteamCopyLanguage {
+    pub app: u32,
+    pub dir: std::path::PathBuf,
+    pub code: &'static str,
+}
+
 #[derive(Clone)]
 pub struct Game {
     pub uid: String,
     pub epic_slug: String,
+    /// Catalog items in the Epic store offer, never proof of ownership.
+    pub epic_items: Vec<String>,
     pub steam: u32,
+    pub(crate) steam_copy_language: Option<std::sync::Arc<SteamCopyLanguage>>,
     pub sources: Vec<Launch>,
     pub recent: u32,
     pub stamp: u64,
     pub awards: Vec<Award>,
+    pub(crate) award_account: Option<u64>,
     pub tags: Vec<u32>,
 
     pub key: &'static str,
+    /// Library-only overrides for cover, banner, logo and icon. The catalog
+    /// and store always keep using the original key, even for an owned game.
+    pub(crate) artwork: [Option<&'static str>; 4],
     pub title: String,
     pub store: Store,
     pub time: u32,
@@ -156,7 +171,86 @@ pub struct Game {
     pub favorite: bool,
     pub owned: bool,
 }
+/// Extract a catalog key from a fully qualified Epic launch target. Older
+/// installations may carry only the artifact name, which is not an item ID.
+pub(crate) fn epic_item(app: &str) -> Option<&str> {
+    let (key, artifact) = app.rsplit_once(':')?;
+    let (namespace, item) = key.split_once(':')?;
+    (!namespace.is_empty() && !item.is_empty() && !item.contains(':') && !artifact.is_empty())
+        .then_some(key)
+}
+
+pub(crate) fn epic_license_index(games: &[Game], items: &[String]) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut matching = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.owns_epic_item(items));
+    let (index, _) = matching.next()?;
+    matching.next().is_none().then_some(index)
+}
+
 impl Game {
+    fn artwork_for(&self, kind: crate::art::Kind) -> Option<&'static str> {
+        use crate::art::Kind::*;
+        self.artwork[match kind {
+            Cover => 0,
+            Hero | Soft | Ambient | Small | Feature => 1,
+            Logo | MistLogo => 2,
+            AppIcon(_) => 3,
+            News(_) | Face => return None,
+        }]
+    }
+
+    pub(crate) fn library_art(&self, kind: crate::art::Kind) -> &'static str {
+        self.artwork_for(kind).unwrap_or(self.key)
+    }
+
+    pub(crate) fn custom_art(&self, kind: crate::art::Kind) -> bool {
+        self.artwork_for(kind).is_some()
+    }
+
+    pub(crate) fn epic_licenses(&self) -> impl Iterator<Item = &str> {
+        self.sources.iter().filter_map(|s| match &s.target {
+            Target::Epic(app) => epic_item(app),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn owns_epic_item(&self, items: &[String]) -> bool {
+        // A base game can appear in several editions. A single shared item
+        // does not establish ownership of an entire offer.
+        self.owned
+            && !items.is_empty()
+            && items.iter().all(|i| self.epic_licenses().any(|k| i == k))
+    }
+
+    /// Matching names and suggested Steam counterparts cannot override
+    /// conflicting catalog IDs. A genuine Steam target can still be acquired.
+    pub(crate) fn accepts_offer(&self, steam: u32, items: &[String], slug: &str) -> bool {
+        if !items.is_empty() {
+            if self.owns_epic_item(items) {
+                return true;
+            }
+            if !self.epic_items.is_empty() && self.epic_items != items {
+                return false;
+            }
+            if self.owned
+                && (self.epic_licenses().next().is_some()
+                    || steam == 0
+                    || !self
+                        .sources
+                        .iter()
+                        .any(|s| s.target == Target::Steam(steam)))
+            {
+                return false;
+            }
+        }
+        slug.is_empty() || self.epic_slug.is_empty() || self.epic_slug == slug
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         key: &'static str,
@@ -171,13 +265,17 @@ impl Game {
     ) -> Self {
         Self {
             key,
+            artwork: Default::default(),
             uid: key.into(),
             epic_slug: String::new(),
+            epic_items: Vec::new(),
             steam: crate::steam_data::app_id(key),
+            steam_copy_language: None,
             sources: Vec::new(),
             recent: 0,
             stamp: 0,
             awards: vec![],
+            award_account: None,
             tags: vec![],
             title: title.into(),
             store,
@@ -298,6 +396,45 @@ pub fn normalize(input: &str) -> String {
     name
 }
 
+/// Promotional suffixes can describe the same base game in another store.
+/// Only for visibility and curation. Never use this to infer ownership, attach
+/// a license, select a launch account or substitute one offer for another.
+pub(crate) fn recommendation_key(input: &str) -> String {
+    let mut name = normalize(input);
+    for ending in [
+        "обновленноеиздание",
+        "расширенноеиздание",
+        "полноеиздание",
+        "стандартноеиздание",
+        "gameoftheyearedition",
+        "digitaldeluxeedition",
+        "deluxeedition",
+        "ultimateedition",
+        "completeedition",
+        "enhancededition",
+        "reloadededition",
+        "definitiveedition",
+    ] {
+        if let Some(base) = name
+            .strip_suffix(ending)
+            .filter(|base| base.chars().count() >= 4)
+        {
+            name.truncate(base.len());
+            break;
+        }
+    }
+    name
+}
+
+#[test]
+fn promotion_titles_can_be_hidden_together_without_substituting_a_purchase() {
+    let base = "Ведьмак 3: Дикая Охота";
+    let sale = "Ведьмак 3: Дикая Охота - Обновлённое издание";
+    assert_eq!(recommendation_key(base), recommendation_key(sale));
+    assert_ne!(normalize(base), normalize(sale));
+    assert_ne!(recommendation_key("Hades"), recommendation_key("Hades II"));
+}
+
 fn similarity(a: &str, b: &str) -> usize {
     if !a
         .chars()
@@ -353,6 +490,38 @@ pub fn count(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_art_is_scoped_to_the_game_and_slot() {
+        use crate::art::Kind::*;
+        let mut game = Game::new("custom", "A", Store::Local, (0, 0), 0, '-', "", None, 0);
+        let other = game.clone();
+        game.artwork = [Some("cover"), Some("banner"), Some("logo"), Some("icon")];
+        for (kind, expected) in [
+            (Cover, "cover"),
+            (Hero, "banner"),
+            (Soft, "banner"),
+            (Ambient, "banner"),
+            (Small, "banner"),
+            (Feature, "banner"),
+            (Logo, "logo"),
+            (MistLogo, "logo"),
+            (AppIcon(0), "icon"),
+            (AppIcon(42), "icon"),
+        ] {
+            assert!(game.custom_art(kind));
+            assert_eq!(game.library_art(kind), expected);
+            assert!(!other.custom_art(kind));
+            assert_eq!(other.library_art(kind), "custom");
+        }
+        game.artwork[1] = None;
+        for kind in [Hero, Small, News(0), Face] {
+            assert!(!game.custom_art(kind));
+            assert_eq!(game.library_art(kind), "custom");
+        }
+        assert_eq!(game.key, "custom");
+        assert_eq!(game.library_art(Cover), "cover");
+    }
+
     #[test]
     fn titles_and_sequels() {
         let games = crate::fixtures::library();

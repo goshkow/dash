@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Reflection;
 using System.Diagnostics;
+using System.Globalization;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -10,7 +12,6 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
-[assembly:AssemblyVersion("1.0.0.0")]
 
 static class Setup {
     static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","DashLauncher");
@@ -31,7 +32,21 @@ static class Setup {
             if(File.Exists(target)) File.Replace(tmp,target,null); else File.Move(tmp,target);
         } finally {File.Delete(tmp);}
     }
+    static void StopRunningDash() {
+        foreach(var p in Process.GetProcessesByName("DASH")) {
+            bool stillOpen=false;
+            try {
+                if(String.Equals(p.MainModule.FileName,Exe,StringComparison.OrdinalIgnoreCase)) {
+                    p.CloseMainWindow();
+                    stillOpen=!p.WaitForExit(3000);
+                }
+            } catch {}
+            finally { p.Dispose(); }
+            if(stillOpen) throw new IOException("DASH ещё работает. Дождитесь завершения текущей задачи.");
+        }
+    }
     static void Remove(){
+        StopRunningDash();
         File.Delete(Exe);
         foreach(string path in new[]{Menu,Desktop}) if(File.Exists(path)) {
             dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
@@ -57,6 +72,7 @@ static class Setup {
     }
 
     static void Install(bool desktop, bool menu) {
+        StopRunningDash();
         Directory.CreateDirectory(Folder);
         Extract(Exe);
         using(var src=Assembly.GetExecutingAssembly().GetManifestResourceStream("Remove.exe"))
@@ -64,6 +80,62 @@ static class Setup {
         if(menu) Link(Menu);
         if(desktop) Link(Desktop);
         Register();
+    }
+
+    static bool SteamProgress(string line, out string stage, out ulong completed, out ulong total) {
+        stage=null;
+        completed=total=0;
+        // .NET's numeric parser also accepts trailing NULs.
+        if(String.IsNullOrEmpty(line) || line.IndexOf('\0')>=0) return false;
+        var fields=line.Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries);
+        if(fields.Length!=3
+            || !ulong.TryParse(fields[1],NumberStyles.None,CultureInfo.InvariantCulture,out completed)
+            || !ulong.TryParse(fields[2],NumberStyles.None,CultureInfo.InvariantCulture,out total)
+            || completed>total) return false;
+        stage=fields[0];
+        switch(stage) {
+            case "packages": return total<=int.MaxValue; // Legacy 0/0 means preparing.
+            case "bytes": return total>0;
+            case "unpack": return total>0 && total<=int.MaxValue;
+            case "applying": return total==0;
+            default: return false;
+        }
+    }
+
+    static readonly CultureInfo Russian=CultureInfo.GetCultureInfo("ru-RU");
+    static string Size(ulong bytes) {
+        if(bytes>=1000000000) return (bytes/1000000000m).ToString("F2",Russian)+" ГБ";
+        if(bytes>=1000000) return (bytes/1000000m).ToString("F1",Russian)+" МБ";
+        if(bytes>=1000) return (bytes/1000)+" КБ";
+        return bytes+" Б";
+    }
+
+    static string Percent(decimal fraction) {
+        if(fraction>0 && fraction<0.001m) return "<0,1%";
+        if(fraction>0.999m && fraction<1) return ">99,9%";
+        return (fraction*100).ToString("F1",Russian)+"%";
+    }
+
+    // DASH owns the download and validation. Its exit code is independent
+    // of the already committed launcher installation.
+    static bool PrepareSteam(string executable, Action<string,ulong,ulong> progress) {
+        try {
+            var start=new ProcessStartInfo(executable,"--prepare-steam") {
+                WorkingDirectory=Path.GetDirectoryName(executable),
+                UseShellExecute=false, CreateNoWindow=true,
+                RedirectStandardOutput=true, StandardOutputEncoding=System.Text.Encoding.ASCII
+            };
+            using(var child=Process.Start(start)) {
+                string line;
+                while((line=child.StandardOutput.ReadLine())!=null) {
+                    string stage;
+                    ulong completed,total;
+                    if(SteamProgress(line,out stage,out completed,out total)) progress(stage,completed,total);
+                }
+                child.WaitForExit();
+                return child.ExitCode==0;
+            }
+        } catch(Exception) { return false; }
     }
 
     // Only a live DASH process can commit an upgrade over its inherited pipe.
@@ -123,10 +195,23 @@ static class Setup {
         var links=(StackPanel)window.FindName("Links");
         var hint=(TextBlock)window.FindName("Hint");
         var status=(TextBlock)window.FindName("Status");
+        var result=(StackPanel)window.FindName("Result");
+        var progress=(ProgressBar)window.FindName("Progress");
+        var detail=(TextBlock)window.FindName("Detail");
+        var steamOption=(StackPanel)window.FindName("SteamOption");
+        var steam=(CheckBox)window.FindName("PrepareSteam");
         var choices=(Grid)window.FindName("Choices");
         var desktop=(CheckBox)window.FindName("Desktop");
         var menu=(CheckBox)window.FindName("StartMenu");
-        bool done=false;
+        bool fresh=!installed && !removeOnly;
+        bool done=false, closed=false;
+        steamOption.Visibility=fresh?Visibility.Visible:Visibility.Collapsed;
+        window.Closed+=delegate {closed=true;};
+        var dispatcher=window.Dispatcher;
+        Action<Action> post=change=>{
+            if(!dispatcher.HasShutdownStarted)
+                dispatcher.BeginInvoke(new Action(delegate {if(!closed) change();}));
+        };
         if(installed){
             ((TextBlock)window.FindName("ActionTitle")).Text="Обновить";
             ((TextBlock)window.FindName("ActionInfo")).Text="Переустановить файлы DASH";
@@ -137,30 +222,98 @@ static class Setup {
         install.IsEnabled=!removeOnly;
         remove.IsEnabled=installed || removeOnly;
         remove.Checked+=delegate{
+            steamOption.Visibility=Visibility.Collapsed;
             links.Visibility=Visibility.Collapsed;
             hint.Visibility=Visibility.Visible;
             hint.Text="Удалить DASH с этого компьютера?";
             next.Content="Удалить";
         };
         install.Checked+=delegate{
+            steamOption.Visibility=fresh?Visibility.Visible:Visibility.Collapsed;
             links.Visibility=Visibility.Visible;
             hint.Visibility=Visibility.Collapsed;
             next.Content=installed?"Обновить":"Установить";
         };
         if(removeOnly) remove.IsChecked=true;
         next.Click+=delegate{
+            if(!next.IsEnabled) return;
             bool uninstall=remove.IsChecked==true;
+            bool prepare=fresh && !uninstall && steam.IsChecked==true;
+            bool onDesktop=desktop.IsChecked==true, inMenu=menu.IsChecked==true;
+            Action<Exception> failed=error=>{
+                result.Visibility=Visibility.Collapsed;
+                choices.Visibility=Visibility.Visible;
+                links.Visibility=uninstall?Visibility.Collapsed:Visibility.Visible;
+                hint.Visibility=uninstall?Visibility.Visible:Visibility.Collapsed;
+                next.IsEnabled=true;
+                MessageBox.Show(window,"Закройте DASH и повторите попытку.\n"+error.Message,"DASH");
+            };
             try {
                 if(done){if(!uninstall)Process.Start(Exe);window.Close();return;}
-                if(uninstall) Remove();
-                else Install(desktop.IsChecked==true,menu.IsChecked==true);
-                done=true;
+                next.IsEnabled=false;
                 choices.Visibility=links.Visibility=hint.Visibility=Visibility.Collapsed;
-                status.Visibility=Visibility.Visible;
-                status.Text=uninstall?"DASH удалён":"DASH установлен";
-                next.Content=uninstall?"Закрыть":"Запустить";
+                result.Visibility=progress.Visibility=Visibility.Visible;
+                status.Text=uninstall?"Удаляем DASH…":installed?"Обновляем DASH…":"Устанавливаем DASH…";
+                // Shell shortcuts use STA. All UI updates, including finishing after
+                // the optional download, are dispatched without waiting for the UI.
+                var worker=new Thread(new ThreadStart(delegate {
+                    try {
+                        if(uninstall) Remove();
+                        else Install(onDesktop,inMenu);
+                    } catch(Exception error) {
+                        post(delegate {failed(error);});
+                        return;
+                    }
+                    bool ready=false;
+                    if(prepare) {
+                        post(delegate {
+                            hint.Text="DASH установлен";
+                            hint.Visibility=detail.Visibility=Visibility.Visible;
+                            status.Text="Загрузка модуля Steam";
+                            detail.Text="Получаем список пакетов…";
+                        });
+                        ready=PrepareSteam(Exe,(stage,completed,total)=>post(delegate {
+                            decimal fraction=total>0?(decimal)completed/total:0m;
+                            progress.IsIndeterminate=total==0 || (stage=="packages" && completed==total);
+                            progress.Value=(double)fraction;
+                            switch(stage) {
+                                case "packages":
+                                    status.Text=completed==total?"Установка модуля Steam":"Проверка пакетов Steam";
+                                    detail.Text=total==0?"Подготавливаем файлы…":
+                                        String.Format("Проверено {0} из {1} пакетов",completed,total);
+                                    break;
+                                case "bytes":
+                                    status.Text="Загрузка модуля Steam";
+                                    detail.Text=String.Format("Готово {0} из {1}  ·  {2}",Size(completed),Size(total),Percent(fraction));
+                                    break;
+                                case "unpack":
+                                    status.Text="Распаковка модуля Steam";
+                                    detail.Text=String.Format("Распаковано {0} из {1} пакетов",completed,total);
+                                    break;
+                                case "applying":
+                                    status.Text="Установка модуля Steam";
+                                    detail.Text="Применяем файлы…";
+                                    break;
+                            }
+                        }));
+                    }
+                    post(delegate {
+                        done=true;
+                        progress.Visibility=hint.Visibility=Visibility.Collapsed;
+                        status.Text=uninstall?"DASH удалён":"DASH установлен";
+                        if(prepare) detail.Text=ready?"Файлы модуля Steam подготовлены. Вход в Steam выполняется отдельно.":
+                            "Не удалось подготовить модуль Steam. Повторить загрузку можно в настройках DASH.";
+                        next.Content=uninstall?"Закрыть":"Запустить";
+                        next.IsEnabled=true;
+                        next.Focus();
+                    });
+                }));
+                worker.IsBackground=true;
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.Start();
             } catch(Exception e){
-                MessageBox.Show(window,"Закройте DASH и повторите попытку.\n"+e.Message,"DASH");
+                if(done) MessageBox.Show(window,"Не удалось открыть DASH.\n"+e.Message,"DASH");
+                else failed(e);
             }
         };
         return window;

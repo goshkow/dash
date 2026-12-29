@@ -22,6 +22,15 @@ const DETAILS_READY: f32 = 0.82;
 const LIBRARY_READY: f32 = 0.12;
 const PORTRAIT_HANDOFF: f32 = 0.52;
 
+// Ordinary navigation has no shared artwork. Move the live page a short
+// distance and shade the composed result, keeping its images and text opaque.
+// Back reveals the previous page from the other side.
+fn route_pose(progress: f32, backward: bool) -> (f32, f32) {
+    let remaining = 1. - progress.clamp(0., 1.);
+    let distance = if backward { -12. } else { 14. };
+    (distance * remaining, 0.32 * remaining * remaining)
+}
+
 // Exact solution of x'' + 2ωx' + ω²(x - target) = 0. Both position and
 // velocity are continuous if an input reverses the direction between frames.
 fn spring(start: f32, velocity: f32, target: f32, rate: f32, elapsed: f32) -> (f32, f32) {
@@ -67,12 +76,32 @@ fn controls_ready(closing: bool, position: f32) -> bool {
     }
 }
 
-fn scene_width(cover: bool, width: f32, height: f32, full: f32, banner_h: f32) -> f32 {
-    // Reveal the sides of the landscape image while keeping its aspect ratio fixed.
-    if cover {
-        (height * (full / banner_h)).max(width)
+// Friends keeps the live session background (library Small) under the reveal.
+// Carry its own logo even if the destination is a store gallery.
+fn flight_logo_source(from: P, destination: ArtSource) -> ArtSource {
+    if from == P::Friends {
+        ArtSource::Library
     } else {
-        width
+        destination
+    }
+}
+
+pub(super) fn art_origin(
+    [x, y]: [f32; 2],
+    [dx, dy, w, h]: [f32; 4],
+    [left, top]: [f32; 2],
+) -> [f32; 4] {
+    [x + dx - left, y + dy - top, w, h]
+}
+
+fn scene_size(width: f32, height: f32, full: f32, banner_h: f32) -> (f32, f32) {
+    // Both tall posters and very wide store capsules reveal a crop of the
+    // final banner. Change the crop, never the aspect ratio of the artwork.
+    let ratio = full / banner_h;
+    if height * ratio >= width {
+        (height * ratio, height)
+    } else {
+        (width, width / ratio)
     }
 }
 
@@ -101,6 +130,69 @@ fn surface([x, y, w, h]: [f32; 4], full: f32, hh: f32, scroll: f32, p: f32) -> S
 #[cfg(test)]
 mod tests {
     use super::{controls_ready, sample_flight};
+
+    #[test]
+    fn ordinary_navigation_stays_visible_and_rests_in_both_directions() {
+        for backward in [false, true] {
+            for hz in [30., 60., 120., 144., 240.] {
+                let (mut progress, mut velocity) = (0., 0.);
+                let (mut x, mut shade) = super::route_pose(progress, backward);
+                assert_eq!(x < 0., backward);
+                assert!(x.abs() <= 14. && shade < 0.35);
+                for _ in 0..(hz * 0.4) as u32 {
+                    super::approach(&mut progress, &mut velocity, 1., 30., 1. / hz);
+                    let next = super::route_pose(progress, backward);
+                    assert!(next.0.abs() <= x.abs() && next.1 <= shade);
+                    (x, shade) = next;
+                }
+                assert_eq!((x, shade, velocity), (0., 0., 0.));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn ordinary_navigation_animates_back_and_respects_reduced_motion(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{Instant, Launcher, P};
+
+        let (app, ui) = cx.add_window_view(|_, cx| {
+            let mut app = Launcher::new(cx.focus_handle(), Instant::now());
+            app.motion = true;
+            app.studio.freeze = Some(0.35);
+            app
+        });
+        ui.run_until_parked();
+        app.update(ui, |a, cx| {
+            assert_eq!(a.studio.progress, 1.);
+            a.goto(P::Games);
+            cx.notify();
+        });
+        ui.run_until_parked();
+        app.update(ui, |a, cx| {
+            assert!(!a.studio.backward && a.studio.flight.is_none());
+            assert_eq!(a.studio.progress, 0.35);
+            a.go_back();
+            a.studio.freeze = Some(0.65);
+            cx.notify();
+        });
+        ui.run_until_parked();
+        app.update(ui, |a, cx| {
+            assert!(a.page == P::Home && a.studio.backward);
+            assert_eq!(a.studio.progress, 0.65);
+            a.motion = false;
+            cx.notify();
+        });
+        ui.run_until_parked();
+        app.update(ui, |a, cx| {
+            assert_eq!(a.studio.progress, 1.);
+            a.goto(P::Games);
+            cx.notify();
+        });
+        ui.run_until_parked();
+        app.read_with(ui, |a, _| assert_eq!(a.studio.progress, 1.));
+    }
+
     #[test]
     fn carousel_reverses_in_place_and_settles_at_different_refresh_rates() {
         for hz in [30., 60., 120., 144., 240.] {
@@ -232,15 +324,86 @@ mod tests {
     }
 
     #[test]
+    fn store_caption_and_price_are_outside_the_moving_poster() {
+        // A 216px store poster has 79px of clickable text below the image.
+        // The content column starts after the side rail or below the top nav.
+        for inset in [[198. + 80., 0.], [80., 70.]] {
+            let origin = super::art_origin([400., 93.], [0., 0., 216., 322.], inset);
+            let [x, y, w, h] = origin;
+            let source = [x + inset[0], y, w, h];
+            let landing = super::surface(source, 1280., 420., 0., 0.);
+            assert_eq!(landing.portrait, [400., 93. - inset[1], 216., 322.]);
+            assert_eq!(landing.portrait[1] + landing.portrait[3] + inset[1], 415.);
+            for step in 0..=100 {
+                let p = step as f32 / 100.;
+                let [_, _, cw, ch] = super::surface(source, 1280., 420., 0., p).portrait;
+                assert!((cw / ch - 216. / 322.).abs() < 0.00001);
+            }
+        }
+        assert_eq!(
+            super::art_origin([150., 96.], [10., 10., 148., 80.], [80., 70.]),
+            [80., 36., 148., 80.]
+        );
+    }
+
+    #[gpui::test]
+    fn store_row_click_opens_and_returns_to_the_inset_artwork(cx: &mut gpui::TestAppContext) {
+        use crate::{Instant, Launcher, P};
+        use gpui::{point, px, size};
+
+        let (app, ui) = cx.add_window_view(|_, cx| {
+            let mut app = Launcher::new(cx.focus_handle(), Instant::now());
+            app.rt = crate::runtime::Runtime::preview();
+            app.rt.prefs.top_nav = true;
+            app.page = P::Shop;
+            app.preview_store_search();
+            app.motion = true;
+            app.studio.freeze = Some(0.13);
+            app
+        });
+        ui.simulate_resize(size(px(1366.), px(768.)));
+        ui.run_until_parked();
+        // Click the text in the first result, well outside its thumbnail.
+        let pos = point(px(600.), px(crate::view::TOP_NAV + 315.));
+        ui.simulate_click(pos, Default::default());
+        ui.run_until_parked();
+        app.update(ui, |a, cx| {
+            let flight = a.studio.flight.expect("the store thumbnail should move");
+            assert!(flight.old == P::Shop && !flight.closing);
+            assert_eq!(flight.from, [10., 275., 148., 80.]);
+            a.go_back();
+            let back = a.studio.flight.unwrap();
+            assert!(back.closing && back.from == flight.from);
+            assert_eq!(back.start, 0.13);
+            cx.notify();
+        });
+        ui.run_until_parked();
+    }
+
+    #[test]
+    fn friends_session_keeps_library_art_until_the_store_handoff() {
+        use super::{flight_logo_source, ArtSource, Hero, Logo, MistLogo, Small, P};
+        let mut game = crate::fixtures::library().remove(0);
+        game.artwork = [None, Some("session-banner"), Some("session-logo"), None];
+        let store = ArtSource::Original;
+        let mark = flight_logo_source(P::Friends, store);
+        assert_eq!(ArtSource::cards(P::Friends).key(&game, Small), "session-banner");
+        assert_eq!(mark.key(&game, Logo), "session-logo");
+        assert_eq!(mark.key(&game, MistLogo), "session-logo");
+        assert_eq!(store.key(&game, Hero), game.key);
+        assert_eq!(flight_logo_source(P::Shop, store).key(&game, Logo), game.key);
+    }
+
+    #[test]
     fn banner_art_keeps_its_aspect_ratio_during_the_mask_reveal() {
-        for (ww, hh) in [(44., 66.), (210., 315.), (338., 507.)] {
+        for (ww, hh) in [(44., 66.), (210., 315.), (338., 507.), (362., 79.)] {
             for i in 0..=50 {
                 let t = sample_flight(0., 0., false, i as f32 / 100., 1920.).0;
                 let width = super::mix(ww, 1400., t);
                 let height = super::mix(hh, 434., t);
-                let scene = super::scene_width(true, width, height, 1400., 434.);
-                assert!(scene >= width);
-                assert!((scene / height - 1400. / 434.).abs() < 0.00001);
+                let (sw, sh) = super::scene_size(width, height, 1400., 434.);
+                assert!(sw >= width && sh >= height);
+                assert!((sw / sh - 1400. / 434.).abs() < 0.00001);
             }
         }
     }
@@ -451,14 +614,12 @@ fn project(image: &RenderImage, pose: [f32; 3], logical: f32, width: u32) -> Arc
 
 impl Launcher {
     pub fn advance_scroll(&mut self, dt: f32, w: &mut Window) {
+        let flight = self.studio.flight.or(self.studio.article_turn);
         let v = &mut self.studio.scroll_velocity;
         if !self.motion {
             self.scroll = self.target;
             *v = 0.;
-        } else if self
-            .studio
-            .flight
-            .is_none_or(|f| controls_ready(f.closing, self.studio.progress))
+        } else if flight.is_none_or(|f| controls_ready(f.closing, self.studio.progress))
             && (self.target != self.scroll || *v != 0.)
         {
             let frame = if *v == 0. { dt.min(1. / 60.) } else { dt };
@@ -480,10 +641,30 @@ impl Launcher {
         smooth(self.studio.popup_enter)
     }
 
+    pub(crate) fn clear_cover_tilts(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.studio.hover = None;
+        for mut card in self.studio.tilts.drain(..) {
+            card.discard(w, cx);
+        }
+    }
+
     pub fn advance(&mut self, frame: f32, w: &mut Window, cx: &mut Cx) {
         let dt = frame.min(0.026);
+        let store_product = matches!(self.page,P::Game(i) if self.on_store_product(i));
         let s = &mut self.studio;
-        if s.shown_page != Some(self.page) {
+        let changed = s.shown_page != Some(self.page);
+        if changed {
+            if s.flight.is_none() && s.article_turn.is_none() {
+                let enter = self.motion && s.shown_page.is_some() && !self.rt.loading;
+                // Neighbouring top-level pages follow their visible order.
+                // Nested pages follow the history direction supplied by Back.
+                let slot = |page| NAVIGATION.iter().position(|&(p, _)| p == page);
+                if let (Some(from), Some(to)) = (s.shown_page.and_then(slot), slot(self.page)) {
+                    s.backward = to < from;
+                }
+                s.progress = if enter { 0. } else { 1. };
+                s.flight_velocity = 0.;
+            }
             s.store_hover = None;
             s.store_reveal.clear();
             s.shown_page = Some(self.page);
@@ -520,10 +701,25 @@ impl Launcher {
         }
         let active = match self.page {
             P::Home => 0,
-            P::Games | P::Game(_) | P::Downloads => 1,
-            P::Shop | P::Sale(_) => 2,
-            P::Friends => 3,
-            P::Storage => 4,
+            P::Game(_) if store_product => 2,
+            P::Article if self.rt.article.from_store => 2,
+            P::Community(_) | P::Contribution(_) => {
+                if self.rt.community.from_shop {
+                    2
+                } else {
+                    1
+                }
+            }
+            P::Games
+            | P::Game(_)
+            | P::Downloads
+            | P::Article
+            | P::Awards(_)
+            | P::Cloud(_)
+            | P::Captures(_) => 1,
+            P::Shop | P::Reviews(_) | P::Extras(_) | P::Wishlist | P::Sale(_) => 2,
+            P::Friends | P::EpicFriend(_) => 3,
+            P::Showcase | P::SteamProfile | P::EpicProfile | P::Inventory => 4,
             _ => 5,
         };
         let flat = s.flat || !self.query.is_empty() || s.only_favorites;
@@ -548,7 +744,52 @@ impl Launcher {
         } else {
             s.rim = 0.;
         }
+        let prefs = &self.rt.prefs;
+        let targets = [
+            !prefs.hide_browser,
+            !prefs.hide_library_news,
+            self.motion,
+            self.tint,
+            !prefs.disable_discovery,
+            !prefs.disable_update_scan,
+            prefs.pause_while_playing,
+            prefs.startup_couch,
+            !prefs.disable_overlay,
+            prefs.schedule.enabled,
+            prefs.overlay_messages,
+            !prefs.disable_chat_cache,
+            !prefs.disable_chat_preload,
+            !prefs.hide_typing,
+            prefs.network_bits,
+            !prefs.hide_incoming_calls,
+            !prefs.disable_chat_alerts,
+            !prefs.disable_chat_alerts && prefs.chat_alert_preview,
+            prefs.epic_chat_autoload(),
+            !prefs.disable_steam_autoclose,
+            !prefs.disable_steam_freeze,
+            !prefs.disable_chat_sounds,
+        ];
+        for (v, on) in s.switches.iter_mut().zip(targets) {
+            let target = if on { 1. } else { 0. };
+            if !self.motion || self.page != P::Settings {
+                *v = target
+            } else {
+                *v += (target - *v).clamp(-dt * 6.5, dt * 6.5);
+                animating |= *v != target;
+            }
+        }
+        let notes = if s.requirement_notes { 1. } else { 0. };
+        if s.requirement_reveal != notes {
+            let delta = notes - s.requirement_reveal;
+            s.requirement_reveal = if self.motion {
+                s.requirement_reveal + delta.clamp(-dt / 0.18, dt / 0.24)
+            } else {
+                notes
+            };
+            animating |= s.requirement_reveal != notes;
+        }
         animating |= tick(&mut s.tab_enter, 0.17);
+        animating |= tick(&mut s.media_fade, 0.2);
         animating |= tick(&mut s.filter_enter, 0.16);
         for (track, page) in [
             (&mut s.news_motion, P::Games),
@@ -600,21 +841,27 @@ impl Launcher {
                 s.banner = None;
             }
         }
-        if let Some(f) = s.flight {
-            if !f.closing && s.progress == 0. {
+        if let Some(f) = s.flight.or(s.article_turn) {
+            if s.flight.is_some() && !f.closing && s.progress == 0. {
                 // Start local decodes before the foreground layers first become visible.
-                let key = self.games[f.game].key;
-                if key != "custom" {
-                    let _ = w.get_asset::<Art>(&(key, Hero), cx);
-                    if art::has_logo(key) {
-                        let _ = w.get_asset::<Art>(&(key, Logo), cx);
-                    }
-                    if art::local_banner(key) {
-                        for kind in [Soft, MistLogo, Ambient] {
-                            if kind != Ambient || self.tint {
-                                let _ = w.get_asset::<Art>(&(key, kind), cx);
-                            }
+                let game = &self.games[f.game];
+                let source = ArtSource::from_store(store_product);
+                let logo_source = flight_logo_source(f.old, source);
+                let hero = source.key(game, Hero);
+                let mark = logo_source.key(game, Logo);
+                if hero != "custom" {
+                    let _ = w.get_asset::<Art>(&(hero, Hero), cx);
+                    if art::local_banner(hero) {
+                        let _ = w.get_asset::<Art>(&(source.key(game, Soft), Soft), cx);
+                        if self.tint {
+                            let _ = w.get_asset::<Art>(&(source.key(game, Ambient), Ambient), cx);
                         }
+                    }
+                }
+                if art::has_logo(mark) {
+                    let _ = w.get_asset::<Art>(&(mark, Logo), cx);
+                    if art::local_banner(mark) {
+                        let _ = w.get_asset::<Art>(&(logo_source.key(game, MistLogo), MistLogo), cx);
                     }
                 }
             }
@@ -644,11 +891,25 @@ impl Launcher {
             };
             if done || !self.motion {
                 s.flight = None;
+                s.article_turn = None;
                 s.progress = 1.;
                 s.flight_velocity = 0.;
                 animating |= self.scroll != self.target;
             } else {
                 animating |= s.freeze.is_none();
+            }
+        } else if s.progress < 1. {
+            if !self.motion || self.rt.loading {
+                s.progress = 1.;
+                s.flight_velocity = 0.;
+            } else if let Some(position) = s.freeze {
+                s.progress = position.clamp(0., 1.);
+            } else {
+                // The first frame can follow a long idle period. Only count
+                // elapsed display time once the new route has been presented.
+                let elapsed = if changed { 0. } else { frame.min(0.1) };
+                approach(&mut s.progress, &mut s.flight_velocity, 1., 30., elapsed);
+                animating |= s.progress < 1.;
             }
         }
         if self.page == P::Games {
@@ -690,6 +951,7 @@ impl Launcher {
         }
         let mut moving = false;
         let mut warm = None;
+        let source = ArtSource::cards(self.page);
         let flight = s.flight;
         let progress = s.progress;
         s.tilts.retain_mut(|card| {
@@ -710,12 +972,13 @@ impl Launcher {
                 return false;
             }
             if active && before[2] < 0.30 && card.pose[2] >= 0.30 {
-                warm = Some(self.games[id].key);
+                warm = Some(id);
             }
             if card.pose != before || card.image.is_none() {
                 card.discard(w, cx);
                 if card.pose[2] > 0.01 {
-                    if let Some(Ok(src)) = w.get_asset::<Art>(&(self.games[id].key, Cover), cx) {
+                    let key = source.key(&self.games[id], Cover);
+                    if let Some(Ok(src)) = w.get_asset::<Art>(&(key, Cover), cx) {
                         card.image = Some(project(
                             &src,
                             card.pose,
@@ -727,10 +990,13 @@ impl Launcher {
             }
             true
         });
-        if let Some(key) = warm.filter(|key| art::local_banner(key)) {
-            self.remember_art(key, w, cx);
+        if let Some(id) = warm {
             for kind in [Hero, Logo] {
-                let _ = w.get_asset::<Art>(&(key, kind), cx);
+                let key = source.key(&self.games[id], kind);
+                if art::local_banner(key) && (kind != Logo || art::has_logo(key)) {
+                    self.remember_art(key, w, cx);
+                    let _ = w.get_asset::<Art>(&(key, kind), cx);
+                }
             }
         }
         if moving && self.motion {
@@ -748,13 +1014,13 @@ impl Launcher {
     fn route_body(&mut self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
         let rail = self.browser_width(self.page, w);
         let old = (self.studio.pad, self.studio.page_width);
-        self.studio.pad = page_padding(w - rail);
+        self.studio.pad = self.route_padding(self.page, w - rail);
         self.studio.page_width = w - rail;
-        let (body, full) = self.body(w - rail, h, cx);
+        let (body, full, library) = self.body(w - rail, h, cx);
         (self.studio.pad, self.studio.page_width) = old;
-        if rail == 0. {
+        let Some(library) = library.filter(|_| rail > 0.) else {
             return (body, full);
-        }
+        };
         let top = self.studio.inset[1];
         (
             rect(0., -top, w, h + top)
@@ -763,18 +1029,110 @@ impl Launcher {
                         .overflow_hidden()
                         .child(rect(0., top, w - rail, h).child(body)),
                 )
-                .child(self.library_browser(rail, h, cx)),
+                .child(self.library_browser(rail, h, library, cx)),
             full,
         )
     }
+    fn article_transition(&mut self, f: Flight, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
+        let t = self.studio.progress;
+        let inset = self.studio.inset[1];
+        let (page, scroll) = (self.page, self.scroll);
+        let old_alpha = 1. - smooth((t - 0.08) / 0.55);
+        let content = smooth((t - 0.36) / 0.46);
+        self.page = f.old;
+        self.scroll = if f.closing { scroll } else { f.offset };
+        let [sx, sy, sw, sh] = f.from;
+        let sy = sy + f.offset - self.scroll;
+        let (old, old_h) = if old_alpha > 0. || f.closing {
+            self.route_body(w, h, cx)
+        } else {
+            (div(), 0.)
+        };
+        self.page = P::Article;
+        self.scroll = if f.closing { f.detail_offset } else { scroll };
+        // After the reader text disappears on Back, only its last measured
+        // photo is needed. A resize changes its centre and requires reflow.
+        let measured = self
+            .rt
+            .article
+            .hero
+            .get()
+            .is_some_and(|[x, _, width, _]| (2. * x + width - w).abs() < 0.5);
+        let (new, new_h) = if f.closing && content == 0. && measured {
+            (div(), 0.)
+        } else {
+            self.route_body(w, h, cx)
+        };
+        (self.page, self.scroll) = (page, scroll);
+
+        // Align with the measured title even after reflow or scrolling. Shade
+        // the composed page instead of fading every nested image separately.
+        let mut canvas = rect(0., 0., w, h);
+        if old_alpha > 0. {
+            canvas = canvas.child(old).child(
+                rect(0., -inset, w, h + inset)
+                    .bg(rgb(BG))
+                    .opacity(1. - old_alpha),
+            );
+        }
+        let radius = mix(12., 18., t);
+        let sheet = rect(
+            mix(sx, 0., t),
+            mix(sy, -inset, t),
+            mix(sw, w, t),
+            mix(sh, h + inset, t),
+        )
+        .rounded(px(18. * (1. - t)))
+        .bg(rgb(BG))
+        .opacity(smooth(t / 0.55));
+        canvas = canvas.child(sheet);
+        if content > 0. {
+            canvas = canvas.child(new.opacity(content));
+        }
+        if let Some([dx, dy, dw, dh]) = self.rt.article.hero.get() {
+            let (width, height) = (mix(sw, dw, t), mix(sh, dh, t));
+            canvas = canvas.child(
+                self.article_photo(width, height, radius)
+                    .left(px(mix(sx, dx, t)))
+                    .top(px(mix(sy, dy, t)))
+                    .opacity(smooth(t / 0.16)),
+            );
+        }
+        if !controls_ready(f.closing, t) {
+            canvas = canvas.child(rect(0., 0., w, h).block_mouse_except_scroll());
+        }
+        (canvas, if f.closing { old_h } else { new_h })
+    }
+
     pub fn composition(&mut self, w: f32, h: f32, cx: &mut Cx) -> (Div, f32) {
+        if let Some(f) = self.studio.article_turn {
+            let target = if f.closing { f.old } else { P::Article };
+            if self.motion
+                && self.page == target
+                && self.games.get(f.game).is_some()
+                && self.article_available()
+            {
+                return self.article_transition(f, w, h, cx);
+            }
+            self.studio.article_turn = None;
+            self.studio.progress = 1.;
+            self.studio.flight_velocity = 0.;
+        }
         let Some(f) = self.studio.flight else {
-            return self.route_body(w, h, cx);
+            let (body, full) = self.route_body(w, h, cx);
+            if !self.motion || self.studio.progress >= 1. {
+                return (body, full);
+            }
+            let (x, shade) = route_pose(self.studio.progress, self.studio.backward);
+            let top = self.studio.inset[1];
+            let canvas = rect(0., 0., w, h)
+                .child(rect(x, 0., w, h).child(body))
+                .child(rect(0., -top, w, h + top).bg(rgb(BG)).opacity(shade));
+            return (canvas, full);
         };
         let size = self.studio.progress;
         let pad = page_padding(w);
         let rail = self.browser_width(f.old, w);
-        let source_pad = page_padding(w - rail);
         let inset = self.studio.inset[1];
         let (page, scroll) = (self.page, self.scroll);
         // Input can resume during settling. Follow the actual scroll offset of
@@ -796,6 +1154,9 @@ impl Launcher {
         let blend = smooth((size - 0.46) / (DETAILS_READY - 0.46));
         self.page = f.old;
         self.scroll = source_scroll;
+        // An owned game can have both a library and a store page. Resolve
+        // the origin with the same route as the card underneath the flight.
+        let source_pad = self.route_padding(f.old, w - rail);
         let (old, old_h) = if old_alpha > 0. || f.closing {
             self.route_body(w, h, cx)
         } else {
@@ -803,6 +1164,8 @@ impl Launcher {
         };
         self.page = P::Game(f.game);
         self.scroll = detail_scroll;
+        let store_product = self.on_store_product(f.game);
+        let art_source = ArtSource::from_store(store_product);
         let (new, detail_h) = if !f.closing || blend > 0. {
             self.route_body(w, h, cx)
         } else {
@@ -812,6 +1175,24 @@ impl Launcher {
         self.scroll = scroll;
         let full_h = if f.closing { old_h } else { detail_h };
         let g = &self.games[f.game];
+        // The carousel is usable during the final part of Back. Carry its
+        // current selection through the landing, even if its own fade finishes
+        // before the spring comes to rest.
+        let next_banner = if shared_banner && f.closing && old_alpha > 0. {
+            match f.old {
+                P::Home => self
+                    .rt
+                    .home_frame
+                    .as_ref()
+                    .and_then(|ids| ids.get(self.slide % ids.len().max(1)).copied()),
+                P::Shop => self.spotlight(),
+                _ => None,
+            }
+            .filter(|&id| id != f.game)
+            .and_then(|id| self.games.get(id))
+        } else {
+            None
+        };
         let [mut xx, yy, mut ww, hh] = if f.old == P::Games {
             self.studio
                 .landing
@@ -857,11 +1238,18 @@ impl Launcher {
             };
         let (top, height) = (top - extension, height + extension);
         let is_tile = from_icon || ww < hh && f.old != P::Friends;
+        let shop_poster = is_tile && f.old == P::Shop;
         let compact = is_tile && ww <= 50.;
         let [radius, logo_x0, logo_y0, logo_w0, logo_h0] = if is_tile {
             [
                 if from_icon {
                     4.
+                } else if shop_poster {
+                    if ww <= 100. {
+                        10.
+                    } else {
+                        14.
+                    }
                 } else if compact {
                     6.
                 } else {
@@ -877,7 +1265,7 @@ impl Launcher {
         } else if f.old == P::Shop && ww >= w - 1. {
             [0., pad, hh * 0.298, (ww - 2. * pad) * 0.39, hh * 0.294]
         } else if f.old == P::Friends {
-            [17., 18., 104., ww - 40., 53.]
+            super::social::session_mark(ww)
         } else {
             [
                 21.,
@@ -907,32 +1295,47 @@ impl Launcher {
             }
             None
         };
-        // Carry the actual cover, with the clicked pose and status badges.
+        // The shop paints its poster inside the clickable price card. Clear
+        // only that image while it moves, leaving the title and price intact.
+        if shop_poster && old_alpha > 0. {
+            canvas = canvas.child(
+                rect(source[0], source[1], ww, hh)
+                    .rounded(px(radius))
+                    .bg(rgb(BG)),
+            );
+        }
+        // Carry the actual cover. Only library cards have library badges.
         // Hand it off only after the opaque banner completely covers it.
         if is_tile && frame.banner_alpha < 1. {
             let [x, y, cw, ch] = frame.portrait;
             let slot = (yy + f.offset).round() as usize;
             let art = if from_icon {
                 let edge = cw.min(48.);
+                let kind = AppIcon(g.steam);
+                let icon = if local_art_fallback(g, kind) {
+                    local_game_icon(g, edge, edge * 0.2)
+                } else {
+                    picture(g.library_art(kind), kind, edge, edge, edge * 0.2).into_any_element()
+                };
                 rect((cw - edge) * 0.5, (ch - edge) * 0.5, edge, edge)
-                    .child(picture(
-                        g.key,
-                        art::Kind::AppIcon(g.steam),
-                        edge,
-                        edge,
-                        edge * 0.2,
-                    ))
+                    .child(icon)
                     .opacity(1. - smooth(size / 0.30))
+            } else if shop_poster {
+                self.shop_poster(g, cw, ch, radius)
             } else if compact {
-                poster(g, cw, ch, radius)
+                poster_for(art_source, g, cw, ch, radius)
             } else {
-                self.card_art(f.game, slot, cw, ch)
+                self.card_art(ArtSource::cards(f.old), f.game, slot, cw, ch)
             };
             canvas = canvas.child(rect(x, y, cw, ch).child(art));
         }
 
         let haze = 4. * size * (1. - size);
-        let scene_w = scene_width(is_tile, width, height, w, final_h + inset);
+        let (scene_w, scene_h) = if shared_banner {
+            (width, height)
+        } else {
+            scene_size(width, height, w, final_h + inset)
+        };
         let alpha = if from_icon {
             smooth(size / 0.32)
         } else if shared_banner {
@@ -945,17 +1348,40 @@ impl Launcher {
         if alpha > 0. && top + height > 0. {
             let offset = detail_scroll.min(final_h) * size;
             let blur = (smooth(offset / (frame.bounds[3] * 0.93)) * 0.94).max(haze * 0.16);
-            let banner = rect(left, top, width, height).overflow_hidden().child(
-                self.game_scene(g, scene_w, height, blur, 1., offset)
-                    .left(px((width - scene_w) * 0.5)),
-            );
+            let mut banner = rect(left, top, width, height).overflow_hidden();
+            if !shared_banner || size > LIBRARY_READY {
+                banner = banner.child(
+                    self.game_scene_with(art_source, g, scene_w, scene_h, blur, 1., offset)
+                        .left(px((width - scene_w) * 0.5))
+                        .top(px((height - scene_h) * 0.5)),
+                );
+            }
             let banner = if shared_banner && size < 0.56 {
-                let prior = if home_banner {
-                    home::scene(g, width, height)
-                } else {
-                    Self::store_shade(backdrop(g, width, height, 0., 0.), width, height)
+                let scene = |game: &Game| {
+                    if home_banner {
+                        home::scene(game, width, height)
+                    } else {
+                        Self::store_shade(Self::store_art(game, width, height, 0.), width, height)
+                    }
                 };
-                banner.child(prior.opacity(1. - smooth(size / 0.56)))
+                let mut prior = scene(next_banner.unwrap_or(g));
+                if let Some((_, t)) = self.studio.banner.filter(|_| next_banner.is_some()) {
+                    prior = prior.child(scene(g).opacity(1. - smooth(t)));
+                }
+                let progress = smooth((size - LIBRARY_READY) / (0.56 - LIBRARY_READY));
+                let banner = banner.child(prior.opacity(1. - progress));
+                // GPUI fades the image and its bottom gradient separately.
+                // Seal the shared edge while the two gradients are translucent.
+                let edge = smooth(progress.min(1. - progress) * 6.);
+                banner.when(edge > 0., |b| {
+                    let band = height.min(48.);
+                    b.child(
+                        fade(width + 4., band + 2., 0., (BG << 8) | 0xff, BG << 8, 1.)
+                            .left(px(-2.))
+                            .top(px(height - band))
+                            .opacity(edge),
+                    )
+                })
             } else {
                 banner
             };
@@ -971,14 +1397,15 @@ impl Launcher {
                 * (1. - smooth(detail_scroll / (final_h * 0.5)));
             // Reveal the detail chrome inside the same expanding surface.
             // At input handoff the clip reaches the whole viewport.
-            let reveal = smooth((size - 0.46) / (DETAILS_READY - 0.46));
-            let x = mix(left, 0., reveal);
-            let y = mix(top, -inset, reveal);
-            let cw = mix(width, w, reveal);
-            let ch = mix(height, h + inset, reveal);
+            let x = mix(left, 0., blend);
+            let y = mix(top, -inset, blend);
+            let cw = mix(width, w, blend);
+            let ch = mix(height, h + inset, blend);
             canvas = canvas.child(
                 rect(x, y, cw, ch).overflow_hidden().child(
-                    rect(0., rise * (1. - size) + inset, w, h)
+                    // The mask travels from the clicked item, not the whole
+                    // detail layout. Keep the controls in window coordinates.
+                    rect(-x, rise * (1. - size) - y, w, h)
                         .id("morph-to")
                         .child(new.opacity(blend)),
                 ),
@@ -987,13 +1414,24 @@ impl Launcher {
 
         let logo_alpha = if is_tile {
             smooth((size - 0.10) / 0.45)
+        } else if f.old == P::Friends {
+            // moving_source hides only this mark on the session card.
+            1.
         } else if shared_banner {
             // A carousel click can arrive during the last few frames of Back.
-            self.studio
-                .banner
-                .map_or(1., |(_, t)| 1. - smooth(smooth(t) / 0.64))
+            self.studio.banner.map_or_else(
+                || if next_banner.is_some() { 0. } else { 1. },
+                |(_, t)| 1. - smooth(smooth(t) / 0.64),
+            )
         } else {
             smooth(size / 0.28)
+        };
+        // The shop replaces the expanding logo with its title and media gallery.
+        // Hand off before the gallery gets focus, also when reversing the flight.
+        let logo_alpha = if store_product {
+            logo_alpha * (1. - smooth((size - 0.31) / 0.28))
+        } else {
+            logo_alpha
         };
         if logo_alpha > 0. {
             let [x, y, lw, lh] = details::game_header(w - 2. * pad, final_h, detail_scroll).logo;
@@ -1001,16 +1439,25 @@ impl Launcher {
             let mark_y = mix(source[1] + logo_y0, y - detail_scroll, size);
             let mark_w = mix(logo_w0, lw, size);
             let mark_h = mix(logo_h0, lh, size);
-            let blur = if art::has_logo(g.key) {
+            let logo_source = flight_logo_source(f.old, art_source);
+            let blur = if art::has_logo(logo_source.key(g, Logo)) {
                 haze * 0.25
             } else {
                 0.
             };
             let mark = rect(mark_x, mark_y, mark_w, mark_h)
                 .when(blur > 0.001, |el| {
-                    el.child(logo_layer(g, 0., 0., mark_w, mark_h, MistLogo).opacity(blur))
+                    el.child(
+                        game_logo_layer(logo_source, g, mark_w, mark_h, MistLogo, false)
+                            .absolute()
+                            .opacity(blur),
+                    )
                 })
-                .child(logo(g, 0., 0., mark_w, mark_h).opacity(1. - blur * 0.72));
+                .child(
+                    game_logo_layer(logo_source, g, mark_w, mark_h, Logo, false)
+                        .absolute()
+                        .opacity(1. - blur * 0.72),
+                );
             canvas = canvas.child(mark.opacity(logo_alpha));
         }
         // Once the destination is clickable the other page has already left the hit tree.
@@ -1031,34 +1478,84 @@ impl Launcher {
         })
     }
 
+    // Lettered Epic capsules already contain a wordmark. Keep their 16:9
+    // composition on the right, with a quiet area for DASH controls on the left.
+    fn store_art(g: &Game, w: f32, h: f32, r: f32) -> Div {
+        if !thumbnail_has_title(g) || art::has_logo(g.key) {
+            return backdrop(g, w, h, r, 0.);
+        }
+        let start = w * 0.413;
+        let width = w - start;
+        let color = 0x151515;
+        let frame = rect(0., 0., w, h)
+            .rounded(px(r))
+            .overflow_hidden()
+            .bg(rgb(color))
+            .child(
+                rect(start, 0., width, h)
+                    .overflow_hidden()
+                    .child(picture(g.key, Hero, width, h, 0.))
+                    .child(fade(width, h, 90., (color << 8) | 0xff, color << 8, 0.32)),
+            );
+        rounded_edges(frame, w, h, r)
+    }
+
     pub(super) fn rotating_banner(&self, g: &Game, w: f32, h: f32, r: f32) -> Div {
         if self.sharing_banner() {
             let frame = rect(0., 0., w, h).rounded(px(r)).overflow_hidden();
             return if let Some((_, t)) = self.studio.banner {
-                frame.child(backdrop(g, w, h, r, 0.).opacity(smooth(t)))
+                frame.child(Self::store_art(g, w, h, r).opacity(smooth(t)))
             } else {
                 frame
             };
         }
-        let current = backdrop(g, w, h, r, 0.);
         if let Some((previous, t)) = self.studio.banner {
             let t = smooth(t);
             let dir = self.studio.banner_dir;
             let drift = (w * 0.026).min(42.);
-            rect(0., 0., w, h)
+            let frame = rect(0., 0., w, h)
                 .rounded(px(r))
                 .overflow_hidden()
-                .child(current.left(px(dir * drift * (1. - t))))
+                .child(Self::store_art(g, w, h, 0.).left(px(dir * drift * (1. - t))))
                 .child(
-                    backdrop(&self.games[previous], w, h, r, 0.)
+                    Self::store_art(&self.games[previous], w, h, 0.)
                         .left(px(-dir * drift * t))
                         .opacity(1. - t),
-                )
+                );
+            rounded_edges(frame, w, h, r)
         } else {
-            current
+            Self::store_art(g, w, h, r)
         }
     }
     pub(super) fn rotating_logo(&self, g: &Game, x: f32, y: f32, w: f32, h: f32) -> Div {
+        let logo = |game: &Game, x: f32, y: f32, width: f32, height: f32| {
+            if self.page != P::Shop {
+                return library_logo(game, x, y, width, height);
+            }
+            if art::has_logo(game.key) {
+                return super::logo(game, x, y, width, height);
+            }
+            let chars = game.title.chars().count().max(1) as f32;
+            let rows = if chars > 42. && width < 400. { 3 } else { 2 };
+            let size = (width * rows as f32 / (chars * 0.63))
+                .min(height / (1.19 * rows as f32))
+                .clamp(19., 44.);
+            rect(x, y, width, height)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(size))
+                        .line_height(px((size * 1.16).ceil()))
+                        .font_weight(BOLD)
+                        .text_color(rgb(WHITE))
+                        .line_clamp(rows)
+                        .child(display_text(game.title.clone())),
+                )
+        };
         let shared = self.sharing_banner();
         if let Some((previous, t)) = self.studio.banner {
             let t = smooth(t);
@@ -1085,7 +1582,12 @@ impl Launcher {
                     )
                     .opacity(smooth((t - 0.22) / 0.78)),
                 )
-        } else if shared {
+        } else if shared
+            && self
+                .studio
+                .flight
+                .is_some_and(|f| self.games[f.game].uid == g.uid)
+        {
             div()
         } else {
             logo(g, x, y, w, h)
@@ -1108,7 +1610,7 @@ impl Launcher {
 
     pub(super) fn update_badge(&self, g: &Game, w: f32, h: f32, radius: f32) -> Div {
         let mut d = rect(0., 0., w, h);
-        if let Some(row) = self.transfer_for(g).and_then(|i| self.rt.transfers.get(i)) {
+        if let Some(row) = self.display_transfer(g) {
             let small = w < 130.;
             let size = if small { 10. } else { 14. };
             let pad = if small { 4. } else { 10. };
@@ -1131,14 +1633,26 @@ impl Launcher {
                         .border_2()
                         .border_color(rgb(0x153859)),
                 );
-            if !small {
-                let text = if let Some(p) = row.progress().filter(|v| *v > 0.) {
-                    format!("{:.0}%", p * 100.)
+            let (phase, progress) = self.navigation_status(row);
+            if !small && row.applying_changes() && progress.is_none() && w < 205. {
+                let span = w - 3. * pad - size;
+                d = d
+                    .child(label(pad, pad + 7., span, "Применение", 12., BOLD, WHITE))
+                    .child(label(pad, pad + 22., span, "изменений", 12., BOLD, WHITE));
+            } else if !small {
+                let text = if let Some(p) = progress {
+                    let value = library::downloads::percent(p);
+                    if w >= 195. && hub::LocalWork::for_transfer(row).is_some() {
+                        let label = if row.applying_changes() { "Применение" } else { phase };
+                        format!("{label} · {value}")
+                    } else {
+                        value
+                    }
                 } else {
                     match row.phase {
                         library::downloads::Phase::Update => "Обновление",
                         library::downloads::Phase::Waiting => "Ожидание",
-                        _ => row.phase.label(),
+                        _ => phase,
                     }
                     .to_string()
                 };
@@ -1152,7 +1666,7 @@ impl Launcher {
                     WHITE,
                 ));
             }
-            if let Some(progress) = row.progress().filter(|p| *p > 0.) {
+            if let Some(progress) = progress {
                 d = d.child(
                     rect(4., h - 8., w - 8., 4.)
                         .rounded_full()
@@ -1167,7 +1681,7 @@ impl Launcher {
         }
         d
     }
-    fn card_art(&self, i: usize, slot: usize, w: f32, h: f32) -> Div {
+    fn card_art(&self, source: ArtSource, i: usize, slot: usize, w: f32, h: f32) -> Div {
         let g = &self.games[i];
         let projected = self
             .studio
@@ -1176,7 +1690,7 @@ impl Launcher {
             .find(|c| c.matches(i, slot))
             .and_then(|c| c.image.as_ref().map(|img| (img, c.pose[2])));
         let mut tile = rect(0., 0., w, h);
-        if let Some((img_data, lift)) = projected.filter(|_| self.transfer_for(g).is_none()) {
+        if let Some((img_data, lift)) = projected.filter(|_| self.display_transfer(g).is_none()) {
             tile = tile.child(
                 img(img_data.clone())
                     .absolute()
@@ -1186,7 +1700,7 @@ impl Launcher {
                     .h(px(h * SURFACE)),
             );
         } else {
-            tile = tile.child(poster(g, w, h, COVER_RADIUS));
+            tile = tile.child(poster_for(source, g, w, h, COVER_RADIUS));
         }
         tile = tile.child(self.update_badge(g, w, h, COVER_RADIUS));
         let players: Vec<_> = self.players(g).collect();
@@ -1224,20 +1738,38 @@ impl Launcher {
         let g = &self.games[i];
         let h = (w * 1.5).round();
         let slot = y.round() as usize;
+        let source = ArtSource::cards(self.page);
         let mut tile = rect(0., 0., w, h + 55.);
         if !self.moving_source(i, x, y) {
-            tile = tile.child(self.card_art(i, slot, w, h));
+            tile = tile.child(self.card_art(source, i, slot, w, h));
         }
         let mut text_x = 1.;
         for store in g.platforms() {
             tile = tile.child(glyph(text_x, h + 44., store.icon(), 15., MUTED));
             text_x += 21.;
         }
+        let text_width = if self.page == P::Games {
+            let more = rect(w - 32., h + 6., 32., 32.)
+                .rounded_full()
+                .child(glyph(7., 16., "more", 18., SOFT));
+            tile = tile.child(
+                click(
+                    format!("manage-{slot}-{i}"),
+                    more,
+                    A::Show(D::Manage(i)),
+                    cx,
+                )
+                .hover(|s| s.bg(rgba(0xffffff1c))),
+            );
+            w - 35.
+        } else {
+            w - 2.
+        };
         tile = tile
             .child(label(
                 1.,
                 h + 21.,
-                w - 2.,
+                text_width,
                 g.title.clone(),
                 15.5,
                 MED,
@@ -1258,7 +1790,10 @@ impl Launcher {
         let button = click(format!("game-{slot}-{i}"), tile, target, cx).on_hover(cx.listener(
             move |app, inside: &bool, _, cx| {
                 if app.motion
-                    && app.games.get(i).is_some_and(|g| g.key != "custom")
+                    && app
+                        .games
+                        .get(i)
+                        .is_some_and(|g| source.key(g, Cover) != "custom")
                     && !app.studio.rearrange
                 {
                     if *inside {

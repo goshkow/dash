@@ -70,13 +70,18 @@ impl Launcher {
             || self.limit <= 0.
             || self.popup != D::None
             || self.studio.flight.is_some()
+            || self.studio.article_turn.is_some()
         {
             *r = Rail {
                 page: Some(self.page),
                 last: self.scroll,
                 ..Default::default()
             };
-            if self.limit <= 0. || self.popup != D::None || self.studio.flight.is_some() {
+            if self.limit <= 0.
+                || self.popup != D::None
+                || self.studio.flight.is_some()
+                || self.studio.article_turn.is_some()
+            {
                 return None;
             }
         }

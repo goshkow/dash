@@ -222,18 +222,17 @@ pub fn watch(cx: &mut Cx) -> Updater {
                         use library::downloads::Phase;
                         let reason = if !a.rt.playing.is_empty()
                             || !a.rt.starting.is_empty()
-                            || !a.rt.external_epic.is_empty()
+                            || !a.rt.external_games.is_empty()
                             || a.rt.steam_game != 0
+                            || a.rt.background_games.active()
                         {
                             Some("Игра запущена")
-                        } else if a.rt.transfer_busy
-                            || a.rt.transfers.iter().any(|t| {
-                                matches!(
-                                    t.phase,
-                                    Phase::Downloading | Phase::Staging | Phase::Verifying
-                                )
-                            })
-                        {
+                        } else if a.rt.transfers.iter().any(|t| {
+                            matches!(
+                                t.phase,
+                                Phase::Downloading | Phase::Staging | Phase::Verifying
+                            )
+                        }) {
                             Some("Идёт загрузка игры")
                         } else if a.rt.loading {
                             Some("Обновляется библиотека")

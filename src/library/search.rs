@@ -1,5 +1,6 @@
 //! Public catalogue lookups only. No account IDs or credentials are sent.
 use super::*;
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Default, Debug, Clone)]
@@ -7,6 +8,8 @@ pub struct Match {
     pub title: String,
     pub steam: Option<(u32, String)>,
     pub epic: bool,
+    pub epic_slug: String,
+    pub ambiguous: bool,
     pub image: String,
 }
 #[derive(Default, Clone)]
@@ -15,11 +18,17 @@ pub struct Results {
     pub steam_ok: bool,
     pub epic_ok: bool,
 }
+// Keep word boundaries: "red dead" and "reddead" can produce different hits.
+pub(crate) fn cache_key(query: &str) -> String {
+    query.trim().to_lowercase()
+}
 fn encoded(q: &str) -> String {
     url::form_urlencoded::byte_serialize(q.as_bytes()).collect()
 }
 pub fn epic_uri(title: &str, slug: &str) -> String {
+    let slug = slug.trim_end_matches("/home");
     let slug = match crate::model::normalize(title).as_str() {
+        _ if !slug.is_empty() => slug,
         "deadbydaylight" => "dead-by-daylight",
         "thewitcher3wildhunt" | "thewitcher3" => "the-witcher-3-wild-hunt",
         "alanwake2" => "alan-wake-2",
@@ -27,12 +36,12 @@ pub fn epic_uri(title: &str, slug: &str) -> String {
         "cyberpunk2077" => "cyberpunk-2077",
         "reddeadredemption2" => "red-dead-redemption-2",
         "alanwake" => "alan-wake",
-        _ => slug.trim_end_matches("/home"),
+        _ => slug,
     };
     if !slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-        format!("com.epicgames.launcher://store/product/{slug}")
+        format!("https://store.epicgames.com/ru/p/{slug}")
     } else {
-        format!("com.epicgames.launcher://store/browse?q={}", encoded(title))
+        format!("https://store.epicgames.com/ru/browse?q={}", encoded(title))
     }
 }
 struct Product {
@@ -92,21 +101,55 @@ fn epic_index() -> Option<Vec<Product>> {
 }
 #[derive(Default)]
 struct Index {
-    keys: std::sync::Arc<std::collections::HashSet<String>>,
+    keys: std::sync::Arc<HashSet<String>>,
     items: Option<Vec<Product>>,
     loaded: Option<std::time::Instant>,
+    retry_at: Option<std::time::Instant>,
 }
+
+// Exclude names shared by several product pages even if only one of them
+// makes the first page of search results.
+fn unique_keys(items: &[Product]) -> HashSet<String> {
+    let mut pages = HashMap::new();
+    let mut conflicts = HashSet::new();
+    for product in items {
+        if !product.slug.is_empty()
+            && pages
+                .insert(&product.key, &product.slug)
+                .is_some_and(|old| !old.eq_ignore_ascii_case(&product.slug))
+        {
+            conflicts.insert(&product.key);
+        }
+    }
+    items
+        .iter()
+        .filter(|p| !conflicts.contains(&p.key))
+        .map(|p| p.key.clone())
+        .collect()
+}
+
 static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
 fn products() -> Option<std::sync::MutexGuard<'static, Index>> {
     let mut index = INDEX.get_or_init(Default::default).lock().ok()?;
+    if index
+        .retry_at
+        .is_some_and(|t| t > std::time::Instant::now())
+    {
+        return Some(index);
+    }
     if index
         .loaded
         .is_none_or(|stamp| stamp.elapsed().as_secs() >= 86400)
     {
         if let Some(items) = epic_index() {
-            index.keys = std::sync::Arc::new(items.iter().map(|p| p.key.clone()).collect());
+            index.keys = std::sync::Arc::new(unique_keys(&items));
             index.items = Some(items);
             index.loaded = Some(std::time::Instant::now());
+            index.retry_at = None;
+        } else {
+            // Different rows share the same optional index. Back off as a
+            // group if the community mirror is offline.
+            index.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
         }
     }
     Some(index)
@@ -116,21 +159,33 @@ pub fn catalog_keys() -> std::sync::Arc<std::collections::HashSet<String>> {
         .map(|index| index.keys.clone())
         .unwrap_or_default()
 }
-fn epic(q: &str) -> Option<Vec<Match>> {
-    let index = products()?;
-    let mut rows: Vec<_> = index
-        .items
-        .as_ref()?
-        .iter()
-        .filter(|row| row.key.contains(q))
+fn epic_hits<'a>(items: &'a [Product], text: &str, key: &str) -> Vec<&'a Product> {
+    // Keep the original contiguous match first. Incomplete titles can have
+    // words missing in the middle or the series and subtitle in reverse.
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(crate::model::normalize)
+        .filter(|s| !s.is_empty())
         .collect();
-    rows.sort_by_key(|row| (!row.key.starts_with(q), row.key.len()));
+    let loose = words.len() > 1 && words.iter().any(|s| s.chars().count() > 1);
+    let mut rows: Vec<_> = items
+        .iter()
+        .filter(|p| p.key.contains(key) || loose && words.iter().all(|w| p.key.contains(w)))
+        .collect();
+    rows.sort_by_cached_key(|p| (!p.key.starts_with(key), !p.key.contains(key), p.key.len()));
+    rows
+}
+fn epic(text: &str, key: &str) -> Option<Vec<Match>> {
+    let index = products()?;
+    let rows = epic_hits(index.items.as_ref()?, text, key);
     Some(
         rows.into_iter()
             .take(32)
             .map(|p| Match {
                 title: p.title.clone(),
                 epic: true,
+                epic_slug: p.slug.clone(),
+                ambiguous: !index.keys.contains(&p.key),
                 image: p.image.clone(),
                 steam: None,
             })
@@ -138,9 +193,16 @@ fn epic(q: &str) -> Option<Vec<Match>> {
     )
 }
 fn steam(q: &str, cc: &str) -> Option<Vec<Match>> {
+    steam_search(q, cc, false)
+}
+
+fn steam_search(q: &str, cc: &str, catalog_title: bool) -> Option<Vec<Match>> {
     let path = format!("/api/storesearch/?term={}&cc={cc}&l=russian", encoded(q));
-    let data: Value =
-        serde_json::from_slice(&native::fetch("store.steampowered.com", &path, false)?).ok()?;
+    let data: Value = if catalog_title {
+        network::storefront_get("store.steampowered.com", &path)?
+    } else {
+        serde_json::from_slice(&native::fetch("store.steampowered.com", &path, false)?).ok()?
+    };
     Some(
         data["items"]
             .as_array()?
@@ -168,8 +230,8 @@ fn steam(q: &str, cc: &str) -> Option<Vec<Match>> {
                 Some(Match {
                     title,
                     steam: Some((id, cost)),
-                    epic: false,
                     image,
+                    ..Default::default()
                 })
             })
             .collect(),
@@ -177,21 +239,30 @@ fn steam(q: &str, cc: &str) -> Option<Vec<Match>> {
 }
 pub fn counterpart(title: &str, steam_id: u32, region: Region) -> (u32, String) {
     let key = crate::model::normalize(title);
-    let id = if steam_id != 0 {
+    let id = if !region.includes(Store::Steam) {
+        0
+    } else if steam_id != 0 {
         steam_id
     } else {
-        steam(title, region.steam())
-            .into_iter()
-            .flatten()
-            .find(|r| crate::model::normalize(&r.title) == key)
+        steam_by_title(title, region.steam(), &key)
             .and_then(|r| r.steam)
             .map_or(0, |p| p.0)
     };
-    (id, slug(title).unwrap_or_default())
+    (
+        id,
+        if region.includes(Store::Epic) {
+            slug(title).unwrap_or_default()
+        } else {
+            String::new()
+        },
+    )
 }
 pub fn slug(title: &str) -> Option<String> {
     let key = crate::model::normalize(title);
     let index = products()?;
+    if !index.keys.contains(&key) {
+        return None;
+    }
     index
         .items
         .as_ref()?
@@ -199,56 +270,114 @@ pub fn slug(title: &str) -> Option<String> {
         .find(|p| p.key == key && !p.slug.is_empty())
         .map(|p| p.slug.clone())
 }
+// Dedupe within each provider as well as across the two searches. The Steam
+// entry carries the app id and price, Epic can supply missing capsule art.
+fn combine(
+    steam: Option<Vec<Match>>,
+    epic: Option<Vec<Match>>,
+    epic_keys: &HashSet<String>,
+) -> Results {
+    let mut result = Results {
+        steam_ok: steam.is_some(),
+        epic_ok: epic.is_some(),
+        rows: Vec::new(),
+    };
+    let rows = steam
+        .into_iter()
+        .flatten()
+        .chain(epic.into_iter().flatten())
+        .map(|item| (crate::model::normalize(&item.title), item))
+        .filter(|(key, _)| !key.is_empty())
+        .collect::<Vec<_>>();
+    // Merge a name only when it maps to at most one product per store.
+    // Otherwise keep the explicit IDs and never infer a checkout counterpart.
+    let mut ambiguous = HashSet::new();
+    let mut apps = HashMap::new();
+    let mut pages = HashMap::new();
+    for (key, item) in &rows {
+        if item.ambiguous
+            || item
+                .steam
+                .as_ref()
+                .is_some_and(|(id, _)| apps.insert(key, *id).is_some_and(|old| old != *id))
+            || (!item.epic_slug.is_empty()
+                && pages
+                    .insert(key, &item.epic_slug)
+                    .is_some_and(|old| !old.eq_ignore_ascii_case(&item.epic_slug)))
+        {
+            ambiguous.insert(key.clone());
+        }
+    }
+    let mut seen = HashMap::<_, usize>::new();
+    for (key, mut item) in rows {
+        item.ambiguous = ambiguous.contains(&key);
+        item.epic |= !item.ambiguous && epic_keys.contains(&key);
+        let edition = item.ambiguous.then(|| {
+            (
+                item.steam.as_ref().map(|p| p.0),
+                item.epic_slug.to_ascii_lowercase(),
+            )
+        });
+        let identity = (key, edition);
+        if let Some(&n) = seen.get(&identity) {
+            let existing = &mut result.rows[n];
+            existing.epic |= item.epic;
+            if existing.epic_slug.is_empty() {
+                existing.epic_slug = item.epic_slug;
+            }
+            if existing.image.is_empty() {
+                existing.image = item.image;
+            }
+        } else {
+            seen.insert(identity, result.rows.len());
+            result.rows.push(item);
+        }
+    }
+    result
+}
 #[cfg(test)]
 pub fn find(text: &str, region: Region) -> Results {
     find_stream(text, region, |_| {})
 }
 pub fn find_stream(text: &str, region: Region, publish: impl Fn(&Results)) -> Results {
-    let cc = region.steam();
+    let use_steam = region.includes(Store::Steam);
+    let use_epic = region.includes(Store::Epic);
     let key = crate::model::normalize(text);
     if key.is_empty() {
         return Results::default();
     }
     let (steam, epic) = std::thread::scope(|s| {
-        let a = s.spawn(|| steam(text, cc));
-        let e = epic(&key);
+        let a = s.spawn(|| {
+            if use_steam {
+                steam(text, region.steam())
+            } else {
+                Some(vec![])
+            }
+        });
+        let e = if use_epic {
+            epic(text, &key)
+        } else {
+            Some(vec![])
+        };
         (a.join().unwrap_or(None), e)
     });
-    let mut out = Results {
-        steam_ok: steam.is_some(),
-        epic_ok: epic.is_some(),
-        rows: steam.unwrap_or_default(),
+    let epic_keys = if use_epic && use_steam {
+        catalog_keys()
+    } else {
+        Default::default()
     };
-    let epic_keys = catalog_keys();
-    for r in &mut out.rows {
-        r.epic |= epic_keys.contains(&crate::model::normalize(&r.title));
-    }
-    for row in epic.unwrap_or_default() {
-        if let Some(both) = out
-            .rows
-            .iter_mut()
-            .find(|r| crate::model::normalize(&r.title) == crate::model::normalize(&row.title))
-        {
-            both.epic = true;
-            if both.image.is_empty() {
-                both.image = row.image;
-            }
-        } else {
-            out.rows.push(row)
-        }
-    }
+    let mut out = combine(steam, epic, &epic_keys);
     // Prefer a complete title when Steam's substring query returned only DLC.
-    if !out
-        .rows
-        .iter()
-        .any(|r| r.steam.is_some() && crate::model::normalize(&r.title) == key)
-    {
-        if let Some(exact) = out
+    if use_steam
+        && !out
             .rows
-            .iter_mut()
-            .find(|r| r.epic && crate::model::normalize(&r.title) == key && r.title != text)
-        {
-            if let Some(steam_hit) = steam_by_title(&exact.title, cc, &key) {
+            .iter()
+            .any(|r| r.steam.is_some() && crate::model::normalize(&r.title) == key)
+    {
+        if let Some(exact) = out.rows.iter_mut().find(|r| {
+            r.epic && !r.ambiguous && crate::model::normalize(&r.title) == key && r.title != text
+        }) {
+            if let Some(steam_hit) = steam_by_title(&exact.title, region.steam(), &key) {
                 exact.steam = steam_hit.steam;
                 if !steam_hit.image.is_empty() {
                     exact.image = steam_hit.image;
@@ -256,7 +385,7 @@ pub fn find_stream(text: &str, region: Region, publish: impl Fn(&Results)) -> Re
             }
         }
     }
-    out.rows.sort_by_key(|p| {
+    out.rows.sort_by_cached_key(|p| {
         let v = crate::model::normalize(&p.title);
         (v != key, !v.starts_with(&key), !v.contains(&key), v.len())
     });
@@ -266,7 +395,10 @@ pub fn find_stream(text: &str, region: Region, publish: impl Fn(&Results)) -> Re
         .iter()
         .filter_map(|r| r.steam.as_ref().map(|s| s.0))
         .collect();
-    for item in network::browse_items(&ids, cc) {
+    if ids.is_empty() {
+        return out;
+    }
+    for item in network::browse_items(&ids, region.steam()) {
         if let Some(r) = out
             .rows
             .iter_mut()
@@ -281,7 +413,132 @@ pub fn find_stream(text: &str, region: Region, publish: impl Fn(&Results)) -> Re
 }
 
 pub(super) fn steam_by_title(title: &str, cc: &str, key: &str) -> Option<Match> {
-    steam(title, cc)?
+    let mut hits = steam_search(title, cc, true)?
         .into_iter()
-        .find(|hit| crate::model::normalize(&hit.title) == key)
+        .filter(|hit| crate::model::normalize(&hit.title) == key);
+    let first = hits.next()?;
+    let id = first.steam.as_ref()?.0;
+    hits.all(|hit| hit.steam.is_some_and(|p| p.0 == id))
+        .then_some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn epic_words_can_skip_a_subtitle_without_changing_title_identity() {
+        let items =
+            ["Wild — The Hunt", "Wild", "Wild Hunt Deluxe", "Wild Hunt"].map(|title| Product {
+                slug: String::new(),
+                key: crate::model::normalize(title),
+                title: title.into(),
+                image: String::new(),
+            });
+        let titles = |q| {
+            epic_hits(&items, q, &crate::model::normalize(q))
+                .into_iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles("wild HUNT"),
+            ["Wild Hunt", "Wild Hunt Deluxe", "Wild — The Hunt"]
+        );
+        assert_eq!(titles("hunt wild").len(), 3);
+        assert_eq!(titles("wildhunt").len(), 2);
+        assert_ne!(cache_key("wild hunt"), cache_key("wildhunt"));
+        assert_eq!(cache_key("  Wild Hunt "), cache_key("wild hunt"));
+        assert!(titles("wild wolf").is_empty());
+    }
+
+    #[test]
+    fn search_coalesces_normalized_hits_without_losing_source() {
+        let one = Match {
+            title: "Game® II".into(),
+            steam: Some((107, "195 ₴".into())),
+            ..Default::default()
+        };
+        let two = Match {
+            title: "Game II Standard Edition".into(),
+            image: "cover".into(),
+            epic: true,
+            epic_slug: "game-ii".into(),
+            ..Default::default()
+        };
+        let result = combine(
+            Some(vec![one.clone(), one]),
+            Some(vec![two.clone(), two]),
+            &Default::default(),
+        );
+        assert_eq!(result.rows.len(), 1);
+        assert!(result.rows[0].epic);
+        assert_eq!(result.rows[0].steam, Some((107, "195 ₴".into())));
+        assert_eq!(result.rows[0].image, "cover");
+        assert_eq!(result.rows[0].epic_slug, "game-ii");
+        assert!(!result.rows[0].ambiguous);
+    }
+
+    #[test]
+    fn same_title_keeps_distinct_checkout_pages_and_steam_ids() {
+        let steam = |id| Match {
+            title: "Orbit".into(),
+            steam: Some((id, "10 EUR".into())),
+            ..Default::default()
+        };
+        let epic = |slug: &str| Match {
+            title: "Orbit".into(),
+            epic: true,
+            epic_slug: slug.to_owned(),
+            ..Default::default()
+        };
+        let result = combine(
+            Some(vec![steam(101), steam(101), steam(102)]),
+            Some(vec![epic("base"), epic("complete"), epic("base")]),
+            &HashSet::from(["orbit".into()]),
+        );
+        assert_eq!(result.rows.len(), 4);
+        assert!(result
+            .rows
+            .iter()
+            .all(|row| row.ambiguous && row.epic != row.steam.is_some()));
+        assert_eq!(result.rows[2].epic_slug, "base");
+        assert_eq!(result.rows[3].epic_slug, "complete");
+        let result = combine(
+            Some(vec![steam(101)]),
+            Some(vec![epic("complete"), epic("base")]),
+            &Default::default(),
+        );
+        assert_eq!(result.rows.len(), 3);
+        assert!(!result.rows[0].epic);
+        assert_eq!(result.rows[1].epic_slug, "complete");
+        assert_eq!(result.rows[2].epic_slug, "base");
+    }
+
+    #[test]
+    fn ambiguity_is_detected_before_truncating_the_epic_results() {
+        let product = |key: &str, slug: &str| Product {
+            slug: slug.into(),
+            key: key.into(),
+            title: key.into(),
+            image: String::new(),
+        };
+        let keys = unique_keys(&[
+            product("orbit", "orbit-classic"),
+            product("orbit", "orbit-remake"),
+            product("terra", "terra"),
+            product("terra", "TERRA"),
+        ]);
+        assert_eq!(keys, HashSet::from(["terra".into()]));
+    }
+    #[test]
+    fn missing_provider_does_not_drop_the_other() {
+        let item = Match {
+            title: "Terrarium".into(),
+            epic: true,
+            ..Default::default()
+        };
+        let result = combine(None, Some(vec![item]), &Default::default());
+        assert!(!result.steam_ok && result.epic_ok && result.rows.len() == 1);
+        assert!(result.rows[0].steam.is_none());
+    }
 }

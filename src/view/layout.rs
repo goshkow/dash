@@ -1,49 +1,151 @@
 use super::*;
+
+// Keep absolute row indices: the scrollbar, click origins and return flights
+// all use the complete list even when only a short window is materialized.
+fn browser_rows(
+    studio: &mut Studio,
+    games: &[Game],
+    groups: Vec<Vec<usize>>,
+    h: f32,
+) -> (f32, Vec<(usize, usize, Option<usize>, usize)>) {
+    let mut total = 0;
+    for (n, items) in groups.iter().enumerate() {
+        if !items.is_empty() {
+            total += 1;
+            if !studio.browser_folded.contains(&n) {
+                total += items.len();
+            }
+        }
+    }
+    let full = total as f32 * 36. + 14.;
+    let limit = (full - h).max(0.);
+    studio.browser_target = studio.browser_target.clamp(0., limit);
+    studio.browser_scroll = studio.browser_scroll.clamp(0., limit);
+    let first = ((studio.browser_scroll / 36.) as usize).saturating_sub(2);
+    let end = ((studio.browser_scroll + h) / 36.) as usize + 1;
+    studio
+        .browser_order
+        .resize_with(groups.len(), BrowserOrder::default);
+    let mut rows = Vec::new();
+    let mut next = 0;
+    for (n, items) in groups.into_iter().enumerate() {
+        if next >= end {
+            break;
+        }
+        if items.is_empty() {
+            continue;
+        }
+        if next >= first {
+            rows.push((next, n, None, items.len()));
+        }
+        next += 1;
+        if studio.browser_folded.contains(&n) {
+            continue;
+        }
+        let start = next;
+        next += items.len();
+        if next <= first || start >= end {
+            continue;
+        }
+        let sorted = studio.browser_order[n].alphabetical(items, games);
+        for k in first.max(start)..end.min(next) {
+            rows.push((k, n, Some(sorted[k - start]), 0));
+        }
+    }
+    (full, rows)
+}
+
 impl Launcher {
     pub fn top_navigation(&self, w: f32, cx: &mut Cx) -> Div {
-        let compact = w < 1110.;
-        let left = if compact { 99. } else { 146. };
+        use library::downloads::{percent, Phase};
+        const TRANSFER_WIDTH: f32 = 106.;
+        let transfer = self.navigation_transfer();
+        let update = self.rt.updater.badge();
+        // Reserve both shortcuts and their gaps before sizing the account and navigation.
+        let room =
+            w - if transfer.is_some() {
+                TRANSFER_WIDTH + 3.
+            } else {
+                0.
+            } - if update.is_some() { 35. } else { 0. };
+        let compact = room < 1170.;
+        let tight = room < 910.;
+        let padding = if tight {
+            5.
+        } else if compact {
+            9.
+        } else {
+            16.
+        };
         let mut d = rect(0., 0., w, TOP_NAV)
             .occlude()
+            // D3D11 blends the blurred scene into this fill. Lowering its
+            // alpha would also expose the sharp image behind the menu.
             .bg(hsla(0.71875, 0., 0.084, 0.997))
-            .child(rect(0., 0., w, TOP_NAV - 1.).bg(rgba(0x17171766)))
-            .border_b_1()
-            .border_color(rgba(0xffffff12))
+            // GPUI splits bordered fills into strips. Put the border on the
+            // tint so the renderer captures the backdrop only once.
+            .child(
+                rect(0., 0., w, TOP_NAV)
+                    .bg(rgba(0x17171766))
+                    .border_b_1()
+                    .border_color(rgba(0xffffff12)),
+            )
             .flex()
             .items_center()
             .gap(px(3.));
+        // Keep the 116 × 30 wordmark until the other controls need the space.
         d = d.child(
             div()
                 .relative()
-                .flex_none()
-                .w(px(left))
+                .flex_initial()
+                .w(px(146.))
+                .min_w(px(90.))
+                .px(px(15.))
                 .h_full()
                 .flex()
-                .justify_center()
                 .items_center()
                 .window_control_area(WindowControlArea::Drag)
                 .child(
                     svg()
+                        .debug_selector(|| "upper-dash".into())
                         .path("dash-srez.svg")
-                        .w(px(left - 30.))
+                        .w_full()
                         .h(px(30.))
                         .text_color(rgb(WHITE)),
                 ),
         );
-        for (n, (page, name)) in LANDING.iter().copied().take(5).enumerate() {
+        for (n, (page, name)) in NAVIGATION.iter().copied().enumerate() {
             let t = motion::smooth(self.studio.nav[n]);
+            let size = if compact { 16. } else { 18. };
+            let unread = if page == P::Friends {
+                self.rt.messenger.total_unread()
+            } else {
+                0
+            };
+            // The 99+ pill extends past the icon slot. Reserve its clearance
+            // even with zero unread so an incoming message never moves a tab.
+            let gap = if compact { 5. } else { 8. };
+            let gap = if page == P::Friends {
+                gap + size * 0.25
+            } else {
+                gap
+            };
             let item = div()
                 .relative()
                 .flex_none()
                 .h(px(38.))
-                .px(px(if compact { 9. } else { 16. }))
+                .px(px(padding))
                 .rounded(px(11.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(if compact { 5. } else { 8. }))
+                .gap(px(gap))
                 .bg(rgba(0xffffff00 | (t * 38.) as u32))
-                .child(self.nav_symbol(n, if compact { 16. } else { 18. }))
+                .child(if unread > 0 {
+                    social::nav_unread(unread, size)
+                } else {
+                    self.nav_symbol(n, size)
+                })
                 .child(
                     font(name, if compact { 13. } else { 14.5 }, MED, WHITE)
                         .opacity(0.82 + t * 0.18),
@@ -77,7 +179,7 @@ impl Launcher {
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
-        .when_some(self.rt.updater.badge(), |bar, status| {
+        .when_some(update, |bar, status| {
             let item = div()
                 .flex_none()
                 .flex()
@@ -87,60 +189,53 @@ impl Launcher {
                 .gap(px(6.))
                 .rounded(px(9.))
                 .bg(rgba(0x74bcff20))
-                .child(icon("download", 16., 0x74bcff))
-                .when(w >= 1300., |item| item.child(font(status, 13., MED, WHITE)));
+                .child(icon("refresh", 16., 0x74bcff))
+                .when(room >= 1300., |item| {
+                    item.child(font(status, 13., MED, WHITE))
+                });
             bar.child(
                 click("upper-update", item, A::Go(P::Downloads), cx).hover(|s| s.bg(rgb(HOVER))),
             )
         })
-        .when_some(
-            self.rt.transfers.iter().find(|t| {
-                self.show_download(t)
-                    && (self.transfer_pending(t)
-                        || matches!(
-                            t.phase,
-                            library::downloads::Phase::Waiting
-                                | library::downloads::Phase::Downloading
-                                | library::downloads::Phase::Staging
-                                | library::downloads::Phase::Verifying
-                        ))
-            }),
-            |bar, t| {
-                let detail = w >= 1210.;
-                let mut item = div()
-                    .flex_none()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(9.))
-                    .h(px(36.))
-                    .px(px(8.))
-                    .gap(px(7.))
-                    .child(icon("download", 16., 0x74bcff));
-                if detail {
-                    let status = t
-                        .progress()
-                        .filter(|_| !self.transfer_pending(t))
-                        .map_or_else(
-                            || {
-                                if self.transfer_pending(t) {
-                                    "Запрос…"
-                                } else {
-                                    t.phase.label()
-                                }
-                                .to_owned()
-                            },
-                            |p| format!("{:.0}%", p * 100.),
-                        );
-                    item = item.child(font(status, 13., MED, WHITE));
-                }
-                bar.child(
-                    click("upper-download", item, A::Go(P::Downloads), cx)
-                        .hover(|s| s.bg(rgb(HOVER))),
-                )
-            },
-        )
+        .when_some(transfer, |bar, t| {
+            let (phase, progress) = self.navigation_status(t);
+            let symbol = match t.phase {
+                Phase::Paused => "pause",
+                Phase::Waiting | Phase::Queued => "clock",
+                Phase::Staging | Phase::Verifying => "disk",
+                _ => "download",
+            };
+            let status = progress.map_or_else(|| phase.to_owned(), percent);
+            let item = div()
+                .flex_none()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.))
+                .w(px(TRANSFER_WIDTH))
+                .h(px(36.))
+                .px(px(6.))
+                .gap(px(5.))
+                .child(icon(symbol, 16., 0x74bcff))
+                .child(if t.applying_changes() && progress.is_none() {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(font("Применение", 11., MED, WHITE))
+                        .child(font("изменений", 11., MED, WHITE))
+                } else {
+                    font(status, 12., MED, WHITE).truncate()
+                })
+                .when_some(progress, |item, p| {
+                    item.pb(px(5.))
+                        .child(navigation_meter(9., 29., TRANSFER_WIDTH - 18., p))
+                });
+            bar.child(
+                click("upper-download", item, A::Go(P::Downloads), cx).hover(|s| s.bg(rgb(HOVER))),
+            )
+        })
         .child(
             click(
                 "upper-profile",
@@ -156,11 +251,13 @@ impl Launcher {
                     .items_center()
                     .gap(px(7.))
                     .child(photo)
-                    .child(
-                        font(self.name(), 14., MED, WHITE)
-                            .max_w(px(if compact { 67. } else { 152. }))
-                            .truncate(),
-                    )
+                    .when(!tight, |account| {
+                        account.child(
+                            font(self.name(), 14., MED, WHITE)
+                                .max_w(px(if compact { 67. } else { 152. }))
+                                .truncate(),
+                        )
+                    })
                     .child(icon("down", 13., MUTED)),
                 A::Show(D::Account),
                 cx,
@@ -179,7 +276,7 @@ impl Launcher {
                 glyph(
                     0.,
                     size / 2.,
-                    ["home", "library", "bag", "people", "disk"][n],
+                    ["home", "library", "bag", "people", "person"][n],
                     size,
                     MUTED,
                 )
@@ -194,7 +291,7 @@ impl Launcher {
                         "books-solid",
                         "bag-solid",
                         "people-solid",
-                        "disk-solid",
+                        "person-solid",
                     ][n],
                     size,
                     WHITE,
@@ -202,47 +299,22 @@ impl Launcher {
                 .opacity(t),
             )
     }
-    pub fn library_browser(&mut self, side: f32, h: f32, cx: &mut Cx) -> Div {
+    pub(super) fn library_browser(
+        &mut self,
+        side: f32,
+        h: f32,
+        library: shelves::LibraryRows,
+        cx: &mut Cx,
+    ) -> Div {
         let mut list = rect(0., TOP_NAV, side, h)
             .bg(rgb(SIDE))
             .overflow_hidden()
             .border_r_1()
             .border_color(rgba(0xffffff12));
-        let allowed = self
-            .results()
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
-        let mut rows = Vec::new();
-        for (n, s) in self.studio.shelves.iter().enumerate() {
-            let mut items = s
-                .items
-                .iter()
-                .copied()
-                .filter(|i| {
-                    allowed.contains(i)
-                        && match s.special {
-                            1 => self.games[*i].favorite,
-                            3 => self.games[*i].installed(),
-                            _ => true,
-                        }
-                })
-                .collect::<Vec<_>>();
-            if items.is_empty() {
-                continue;
-            }
-            items.sort_by_cached_key(|&i| self.games[i].title.to_lowercase());
-            rows.push((n, None, items.len()));
-            if !self.studio.browser_folded.contains(&n) {
-                rows.extend(items.into_iter().map(|i| (n, Some(i), 0)));
-            }
-        }
-        let full = rows.len() as f32 * 36. + 14.;
+        let (full, rows) = browser_rows(&mut self.studio, &self.games, library.groups, h);
         let limit = (full - h).max(0.);
-        let st = &mut self.studio;
-        st.browser_target = st.browser_target.clamp(0., limit);
-        st.browser_scroll = st.browser_scroll.clamp(0., limit);
-        let pos = st.browser_scroll;
-        for (k, (n, index, count)) in rows.into_iter().enumerate() {
+        let pos = self.studio.browser_scroll;
+        for (k, n, index, count) in rows {
             let y = 7. + 36. * k as f32 - pos;
             if y < -36. || y > h {
                 continue;
@@ -285,37 +357,65 @@ impl Launcher {
                 continue;
             };
             let g = &self.games[i];
-            let row = self.transfer_for(g).and_then(|j| self.rt.transfers.get(j));
+            let row = self.display_transfer(g);
+            let mut icon = art::Kind::AppIcon(g.steam);
+            // Local shortcuts without publisher art can still have a cover
+            // or banner selected in DASH. Keep explicit icons first.
+            if g.steam == 0 && g.library_art(icon) == "custom" {
+                if let Some(kind) = [art::Kind::Cover, art::Kind::Small]
+                    .into_iter()
+                    .find(|&kind| g.custom_art(kind))
+                {
+                    icon = kind;
+                }
+            }
+            let icon_key = g.library_art(icon);
             let mid = if row.is_some() { 10. } else { 18. };
             let origin = [12. - side - self.studio.pad, y + 8., 20., 20.];
-            let moving = self.studio.flight.is_some_and(|f| {
+            // A game can appear in several groups. Remember the clicked
+            // group, then follow that row if the list scrolls or reorders.
+            let pickup = self.studio.flight.filter(|f| {
                 f.old == P::Games
                     && f.game == i
+                    && f.from[0] < 0.
                     && f.from[2] == 20.
-                    && (f.from[1] - origin[1]).abs() < 0.5
+                    && self
+                        .studio
+                        .picked_shelf
+                        .get()
+                        .map_or_else(|| (f.from[1] - origin[1]).abs() < 0.5, |picked| picked == n)
             });
+            if let Some(f) = pickup {
+                self.studio.picked_shelf.set(Some(n));
+                self.studio
+                    .landing
+                    .set(Some([origin[0], origin[1] + f.offset, 20., 20.]));
+            }
             let mut entry = rect(0., y, side - 7., 36.)
+                .rounded(px(7.))
                 .child(
                     rect(12., 8., 20., 20.)
-                        .opacity(if moving { 0. } else { 1. })
+                        .opacity(if pickup.is_some() { 0. } else { 1. })
                         .rounded(px(4.))
                         .bg(rgb(HOVER))
                         .overflow_hidden()
-                        .child(
-                            label(
-                                0.,
-                                10.,
-                                20.,
-                                g.title.chars().take(1).collect::<String>(),
-                                12.,
-                                MED,
-                                SOFT,
-                            )
-                            .text_align(TextAlign::Center),
-                        )
-                        .when(g.key != "custom" || g.steam > 0, |d| {
+                        .when(!g.custom_art(icon), |d| {
                             d.child(
-                                picture(g.key, art::Kind::AppIcon(g.steam), 20., 20., 4.)
+                                label(
+                                    0.,
+                                    10.,
+                                    20.,
+                                    g.title.chars().take(1).collect::<String>(),
+                                    12.,
+                                    MED,
+                                    SOFT,
+                                )
+                                .text_align(TextAlign::Center),
+                            )
+                        })
+                        .when(icon_key != "custom" || g.steam > 0, |d| {
+                            d.child(
+                                picture(icon_key, icon, 20., 20., 4.)
                                     .absolute()
                                     .left_0()
                                     .top_0(),
@@ -338,10 +438,19 @@ impl Launcher {
                     },
                 ));
             if let Some(row) = row {
-                let status = row.progress().filter(|p| *p > 0.).map_or_else(
-                    || row.phase.label().to_string(),
-                    |p| format!("{} · {:.0}%", row.phase.label(), p * 100.),
-                );
+                let (phase, progress) = self.navigation_status(row);
+                let status = match progress {
+                    Some(p) if row.applying_changes() => {
+                        format!("Применение · {}", library::downloads::percent(p))
+                    }
+                    Some(p) => format!("{phase} · {}", library::downloads::percent(p)),
+                    None => phase.to_owned(),
+                };
+                let status = if g.sources.len() > 1 && !row.applying_changes() {
+                    format!("{} · {}", row.target.store().label(), status)
+                } else {
+                    status
+                };
                 entry = entry.child(label(40., 26., side - 53., status, 11., MED, 0x79c6ff));
             }
             list = list.child(
@@ -360,6 +469,7 @@ impl Launcher {
             list = list.child(
                 rect(side - 11., 8. + pos / limit * travel, 11., thumb)
                     .id("library-thumb")
+                    .rounded_full()
                     .child(rect(3., 0., 4., thumb).rounded_full().bg(rgba(0xffffff58)))
                     .hover(|s| s.bg(rgba(0xffffff15)))
                     .on_mouse_down(
@@ -385,16 +495,33 @@ impl Launcher {
     pub(super) fn account_menu(&self, w: f32, h: f32, cx: &mut Cx) -> Div {
         let rows = [
             ("Мой профиль", "person", A::Go(P::Showcase)),
+            ("Кто играет?", "shuffle", A::Show(D::Players)),
+            ("Баланс", "bag", A::Show(D::Balances)),
+            (
+                "Инвентарь Steam",
+                "grid",
+                A::Ui(Cmd::Inventory(crate::inventory::Action::Open)),
+            ),
             ("Друзья", "people", A::Go(P::Friends)),
             ("Загрузки", "download", A::Go(P::Downloads)),
+            ("Big Picture", "expand", A::Ui(Cmd::Couch)),
             ("Настройки", "gear", A::Show(D::Settings)),
         ];
-        let mut menu = panel(w - WINDOW_CONTROLS - 224., TOP_NAV + 4., 214., 164., 14.)
+        let rows = rows.into_iter().filter(|(_, _, action)| {
+            !matches!(action, A::Ui(Cmd::Inventory(_))) || self.region.includes(Store::Steam)
+        });
+        let height = 12. + rows.clone().count() as f32 * 38.;
+        let (x, y) = if self.rt.prefs.top_nav {
+            (w - WINDOW_CONTROLS - 224., TOP_NAV + 4.)
+        } else {
+            (12., h - height - 84.)
+        };
+        let mut menu = panel(x, y, 214., height, 14.)
             .occlude()
             .bg(rgb(0x252525))
             .border_color(rgba(0xffffff16))
             .shadow_lg();
-        for (n, (title, symbol, action)) in rows.into_iter().enumerate() {
+        for (n, (title, symbol, action)) in rows.enumerate() {
             menu = menu.child(
                 click(
                     format!("account-{n}"),
@@ -420,170 +547,60 @@ impl Launcher {
             )
             .child(menu)
     }
-    pub(super) fn settings_page(&self, mut d: Div, w: f32, cx: &mut Cx) -> (Div, f32) {
-        let ready = epic_social::ready();
-        let linked = self.games.iter().any(|g| g.owned && g.store == Store::Epic);
-        let sections = [
-            (
-                "Интерфейс",
-                vec![
-                    (
-                        "Навигация",
-                        if self.rt.prefs.top_nav {
-                            "Сверху"
-                        } else {
-                            "Слева"
-                        },
-                        A::TopNav,
-                    ),
-                    (
-                        "Список игр слева при верхней навигации",
-                        if self.rt.prefs.hide_browser {
-                            "Скрыт"
-                        } else {
-                            "Виден"
-                        },
-                        A::ToggleBrowser,
-                    ),
-                    (
-                        "Что нового в библиотеке",
-                        if self.rt.prefs.hide_library_news {
-                            "Скрыто"
-                        } else {
-                            "Видно"
-                        },
-                        A::ToggleLibraryNews,
-                    ),
-                    (
-                        "Анимации",
-                        if self.motion {
-                            "Включены"
-                        } else {
-                            "Выключены"
-                        },
-                        A::ToggleMotion,
-                    ),
-                    (
-                        "Подсветка в цвет игры",
-                        if self.tint {
-                            "Включена"
-                        } else {
-                            "Выключена"
-                        },
-                        A::ToggleTint,
-                    ),
-                    (
-                        "Стартовая страница",
-                        LANDING
-                            .get(self.rt.prefs.start_page)
-                            .unwrap_or(&LANDING[0])
-                            .1,
-                        A::Ui(Cmd::StartPage),
-                    ),
-                ],
-            ),
-            (
-                "Библиотека и подключения",
-                vec![
-                    ("Скрытые игры", "Управление", A::Show(D::Hidden)),
-                    ("Steam и Epic Games", "Обновить игры", A::Ui(Cmd::Sync)),
-                    (
-                        if self.rt.epic_live {
-                            "Друзья Epic Games"
-                        } else if ready {
-                            "Аккаунт Epic Games"
-                        } else if linked {
-                            "Epic Games · игры подключены"
-                        } else {
-                            "Epic Games · локальные игры"
-                        },
-                        if self.rt.epic_live {
-                            "Открыть"
-                        } else if ready {
-                            "Войти через Epic"
-                        } else {
-                            "Синхронизировать"
-                        },
-                        if self.rt.epic_live {
-                            A::Go(P::Friends)
-                        } else if ready {
-                            A::Ui(Cmd::ConnectEpic)
-                        } else {
-                            A::Ui(Cmd::Sync)
-                        },
-                    ),
-                    (
-                        "Команды установки Steam (клиент может появиться)",
-                        if self.rt.prefs.steam_commands {
-                            "Включены"
-                        } else {
-                            "Выключены"
-                        },
-                        A::ToggleSteamCommands,
-                    ),
-                    (
-                        "Загрузки и обновления",
-                        "Открыть очередь",
-                        A::Go(P::Downloads),
-                    ),
-                ],
-            ),
-        ];
-        let mut y = 126.;
-        let width = w.min(950.);
-        if self.rt.updater.state != crate::update::State::Off {
-            d = d.child(self.app_update_panel(y, width, cx));
-            y += 82.;
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn browser_keeps_absolute_indices_and_clamps_after_folding() {
+        let mut studio = Studio::default();
+        let mut games = vec![crate::fixtures::library().remove(0); 2000];
+        for (i, game) in games.iter_mut().enumerate() {
+            game.title = format!("{i:04}");
         }
-        for (title, rows) in sections {
-            d = d.child(label(0., y, width, title, 20., MED, SOFT));
-            y += 28.;
-            for (name, value, act) in rows {
-                d = d.child(
-                    panel(0., y, width, 59., 12.)
-                        .child(label(20., 29., width - 238., name, 16., MED, WHITE))
-                        .child(chip(
-                            format!("preference-{y}"),
-                            width - 205.,
-                            11.,
-                            192.,
-                            value,
-                            false,
-                            act,
-                            cx,
-                        )),
-                );
-                y += 65.;
-            }
-            y += 38.;
+        let groups = || vec![vec![], vec![1], (0..2000).rev().collect()];
+        studio.browser_folded.insert(1);
+        for offset in [0., 43., 8234.25, 50_000., 100_000.] {
+            studio.browser_scroll = offset;
+            studio.browser_target = offset;
+            let (full, rows) = browser_rows(&mut studio, &games, groups(), 252.);
+            assert_eq!(full, 2002. * 36. + 14.);
+            assert!(rows.len() <= 10);
+            let visible = |k: usize| {
+                let y = 7. + 36. * k as f32 - studio.browser_scroll;
+                (-36.0..=252.0).contains(&y)
+            };
+            let actual: Vec<_> = rows.into_iter().filter(|r| visible(r.0)).collect();
+            let expected: Vec<_> = (0..2002)
+                .filter(|&k| visible(k))
+                .map(|k| match k {
+                    0 => (0, 1, None, 1),
+                    1 => (1, 2, None, 2000),
+                    _ => (k, 2, Some(k - 2), 0),
+                })
+                .collect();
+            assert_eq!(actual, expected);
         }
-        if !ready {
-            d=d.child(label(0.,y-12.,width,"Друзья Epic недоступны в этой сборке. Установленные игры добавляются автоматически.",14.,REG,MUTED));
-        }
-        d = d.child(label(
-            0.,
-            y + 23.,
-            width,
-            "Курсы валют · ExchangeRate-API · www.exchangerate-api.com",
-            13.,
-            REG,
-            MUTED,
-        ));
-        d = d
-            .child(rect(0., y + 65., width, 1.).bg(rgba(0xffffff12)))
-            .child(
-                rect(0., y + 94., width, 29.).flex().justify_center().child(
-                    svg()
-                        .path("dash-srez.svg")
-                        .w(px(118.))
-                        .h(px(29.))
-                        .text_color(rgb(WHITE)),
-                ),
-            )
-            .child(
-                label(0., y + 140., width, "by goshkow", 13., REG, MUTED)
-                    .text_align(TextAlign::Center),
-            );
-        (d, y + 187.)
+        studio.browser_folded.insert(2);
+        let (full, rows) = browser_rows(&mut studio, &games, groups(), 252.);
+        assert_eq!(full, 86.);
+        assert_eq!((studio.browser_scroll, studio.browser_target), (0., 0.));
+        assert_eq!(rows, vec![(0, 1, None, 1), (1, 2, None, 2000)]);
+    }
+
+    #[test]
+    fn browser_order_tracks_title_edits_and_reordered_equal_titles() {
+        let mut order = BrowserOrder::default();
+        let mut games = crate::fixtures::library();
+        games[0].title = "Я".into();
+        games[1].title = "А".into();
+        assert_eq!(order.alphabetical(vec![0, 1], &games), &[1, 0]);
+        games[0].title = "а".into();
+        assert_eq!(order.alphabetical(vec![0, 1], &games), &[0, 1]);
+        assert_eq!(order.alphabetical(vec![1, 0], &games), &[1, 0]);
+        assert_eq!(order.alphabetical(vec![0], &games), &[0]);
     }
 }
