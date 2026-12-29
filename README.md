@@ -2,8 +2,6 @@
 
 DASH объединяет библиотеку, магазин, друзей и раздачи Steam и Epic Games. Лаунчер написан на Rust и GPUI для Windows x64.
 
-**2.0.0 в разработке.** Этот файл описывает локальную сборку. На GitHub доступна [предыдущая стабильная версия](https://github.com/goshkow/dash/releases/latest).
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/home-dark.jpg">
   <img src="docs/home-light.jpg" width="100%" alt="Главная DASH с последними играми">
