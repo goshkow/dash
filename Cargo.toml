@@ -71,4 +71,5 @@ steam-cm-protocol = { path = "vendor/steam-cm-protocol" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 [dev-dependencies]
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }

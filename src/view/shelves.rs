@@ -1027,7 +1027,6 @@ mod library_tests {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             let mut a = Launcher::new(focus, Instant::now());
-            a.snapshot = None;
             a.motion = false;
             a.goto(P::Games);
             a.list = true;

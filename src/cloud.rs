@@ -296,7 +296,10 @@ pub enum Access {
 }
 impl Access {
     fn for_user(account: &accounts::Steam) -> Self {
-        if account.connected() && (account.cloud.is_some() || cfg!(feature = "previews")) {
+        let has_cloud = account.cloud.is_some();
+        #[cfg(any(test, feature = "previews"))]
+        let has_cloud = has_cloud || account.sample_cloud;
+        if account.connected() && has_cloud {
             Self::Ready
         } else if account.busy || account.session.is_some() {
             Self::Waiting
@@ -1257,6 +1260,19 @@ mod tests {
             assert!(!a.rt.cloud.is_epic());
         });
     }
+    #[gpui::test]
+    fn a_connected_account_without_a_cloud_handle_still_waits(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        app.update(cx, |a, cx| {
+            a.sample_players(a.index("cyberpunk"), false, cx);
+            let user = &mut a.rt.steam;
+            assert!(matches!(Access::for_user(user), Access::Ready));
+            user.sample_cloud = false;
+            assert!(user.connected());
+            assert!(matches!(Access::for_user(user), Access::Waiting));
+        });
+    }
+
     #[gpui::test]
     fn account_losing_its_license_returns_to_the_remaining_owner(cx: &mut gpui::TestAppContext) {
         let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));

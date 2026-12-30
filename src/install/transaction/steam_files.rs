@@ -14,10 +14,10 @@ use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
         FileIdBothDirectoryInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES,
+        GetFinalPathNameByHandleW, GetLongPathNameW, GetVolumeInformationByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     },
 };
 
@@ -31,6 +31,7 @@ type Directory = HashMap<OsString, Entry>;
 #[derive(Default)]
 pub(super) struct Snapshot {
     root: Option<PathBuf>,
+    long_root: PathBuf,
     dirs: HashMap<PathBuf, Option<Directory>>,
 }
 
@@ -46,9 +47,15 @@ impl Snapshot {
         }
         if self.root.as_deref() != Some(root) {
             storage::check_root(root).ok()?;
+            let long = long_directory_name(root)?;
+            if long != root {
+                storage::check_root(&long).ok()?;
+            }
             self.dirs.clear();
             self.root = Some(root.to_owned());
+            self.long_root = long;
         }
+        let root = self.long_root.as_path();
         let parent = rel.parent()?;
         if !self.dirs.contains_key(parent) {
             for path in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -77,6 +84,21 @@ impl Snapshot {
             _ => None,
         }
     }
+}
+
+// Windows can supply an 8.3 alias for a library or TEMP. Expand only the
+// validated root once, without resolving junctions as canonicalize would.
+// Relative names still have to match the parent listing exactly.
+fn long_directory_name(path: &Path) -> Option<PathBuf> {
+    let input: Vec<u16> = path.to_str()?.encode_utf16().chain([0]).collect();
+    let mut expanded = [0u16; 1024];
+    let n =
+        unsafe { GetLongPathNameW(input.as_ptr(), expanded.as_mut_ptr(), expanded.len() as u32) }
+            as usize;
+    if n == 0 || n >= expanded.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&expanded[..n])))
 }
 
 fn ntfs(file: &fs::File) -> bool {
@@ -162,6 +184,41 @@ fn list(path: &Path, expected: Option<FileId>) -> Option<Directory> {
 mod tests {
     use super::super::Locked;
     use super::*;
+
+    #[test]
+    fn snapshot_accepts_a_short_root_but_not_short_or_mismatched_asset_names() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Steam Library With Spaces");
+        fs::create_dir(&root).unwrap();
+        let rel = Path::new("Long Asset Name.bundle");
+        fs::write(root.join(rel), b"DATA").unwrap();
+        let locked = Locked::open(&root.join(rel), None, false).unwrap();
+        if !ntfs(&locked.file) {
+            return;
+        }
+        let short = |path: &Path| {
+            let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+            let mut out = [0u16; 1024];
+            let len =
+                unsafe { GetShortPathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) }
+                    as usize;
+            assert!(len > 0 && len < out.len());
+            PathBuf::from(OsString::from_wide(&out[..len]))
+        };
+        // On volumes without 8.3 names Windows returns the original spelling.
+        let alias = short(&root);
+        let mut snapshot = Snapshot::default();
+        assert_eq!(snapshot.take(&alias, rel, 4).unwrap().0, locked.id);
+        let short_file = short(&root.join(rel));
+        let name = Path::new(short_file.file_name().unwrap());
+        if name != rel {
+            assert!(snapshot.take(&alias, name, 4).is_none());
+        }
+        assert!(snapshot
+            .take(&alias, Path::new("long asset name.bundle"), 4)
+            .is_none());
+    }
 
     #[test]
     fn steam_snapshot_matches_locked_ntfs_metadata_and_exact_paths() {

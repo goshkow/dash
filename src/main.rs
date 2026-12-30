@@ -343,7 +343,10 @@ impl Launcher {
             timing: std::env::args().any(|a| a == "--measure"),
             first: true,
             ready: false,
-            #[cfg(feature = "previews")]
+            // A test filter is not a request to render a preview scene.
+            #[cfg(all(feature = "previews", test))]
+            snapshot: None,
+            #[cfg(all(feature = "previews", not(test)))]
             snapshot: std::env::args().nth(1).filter(|s| {
                 matches!(
                     s.as_str(),

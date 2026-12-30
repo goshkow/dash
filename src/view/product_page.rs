@@ -1992,7 +1992,6 @@ mod tests {
             let mut a = Launcher::new(focus, Instant::now());
             a.rt = Runtime::preview();
             a.motion = false;
-            a.snapshot = None;
             a.rt.prefs.top_nav = true;
             let i = a.index("cyberpunk");
             let data = Details {
@@ -2122,7 +2121,6 @@ mod tests {
             let mut a = Launcher::new(focus, Instant::now());
             a.rt = Runtime::preview();
             a.motion = false;
-            a.snapshot = None;
             a.rt.prefs.top_nav = true;
             let i = a.index("cyberpunk");
             let media = ["cyberpunk", "rdr2"]

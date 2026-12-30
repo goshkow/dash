@@ -472,7 +472,6 @@ mod tests {
             window.focus(&focus, cx);
             let mut a = Launcher::new(focus, Instant::now());
             a.motion = false;
-            a.snapshot = None;
             a.preview_components(0, "epic-components");
             a
         });
@@ -523,7 +522,6 @@ mod tests {
             window.focus(&focus, cx);
             let mut a = Launcher::new(focus, Instant::now());
             a.motion = false;
-            a.snapshot = None;
             a.preview_components(0, "epic-components-change");
             a
         });

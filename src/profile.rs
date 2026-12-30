@@ -149,10 +149,17 @@ pub struct Details {
 
 impl Profiles {
     #[cfg(test)]
-    pub(crate) fn set_test_portrait(&mut self, avatar: Artwork, frame: Artwork) {
-        let details = &mut self.cache.front_mut().unwrap().2;
-        details.animated_avatar = avatar;
-        details.frame = frame;
+    pub(crate) fn set_test_portrait(&mut self, id: u64, avatar: Artwork, frame: Artwork) {
+        self.cache.push_front((
+            id,
+            Instant::now(),
+            Details {
+                name: "Player".into(),
+                animated_avatar: avatar,
+                frame,
+                ..Default::default()
+            },
+        ));
     }
 
     pub(crate) fn close_editor(&mut self) {

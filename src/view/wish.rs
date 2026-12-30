@@ -417,7 +417,6 @@ mod tests {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 let mut a = Launcher::new(focus, std::time::Instant::now());
-                a.snapshot = None;
                 a.motion = false;
                 a.rt.prefs.top_nav = top;
                 a.rt.prefs.wishlist = vec![Saved {

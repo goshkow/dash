@@ -1196,8 +1196,9 @@ mod tests {
         let (app, ui) = cx.add_window_view(|_, cx| {
             let mut app = Launcher::new(cx.focus_handle(), Instant::now());
             app.rt = crate::runtime::Runtime::preview();
-            app.profile_preview();
-            app.rt.decorations.set_test_portrait(avatar, frame);
+            let id = 0x0110_0001_ffff_fffe;
+            app.rt.steam.id = Some(id);
+            app.rt.decorations.set_test_portrait(id, avatar, frame);
             app.page = P::SteamProfile;
             app.motion = true;
             app

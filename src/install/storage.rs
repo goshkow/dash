@@ -255,13 +255,10 @@ fn relocate(
             }
         }
         let from = checked(source, &path)?;
-        if !valid_file(&from, *size, hash, p)? {
-            if destination.is_some() {
+        if let Some(dir) = destination {
+            if !valid_file(&from, *size, hash, p)? {
                 return Err("Для переноса сначала восстановите изменённые или отсутствующие файлы");
             }
-            continue;
-        }
-        if let Some(dir) = destination {
             if checked(dir, &path)?.try_exists().map_err(|_| DISK_ERROR)? {
                 return Err(OCCUPIED);
             }
@@ -288,6 +285,8 @@ fn relocate(
                 output.sync_all().map_err(|_| DISK_ERROR)?;
                 // The journal verifies the locked copy immediately before publication.
             }
+        } else if !removal.verify_candidate(&from, *size, hash, p)? {
+            continue;
         }
         changes.push(transaction::Change {
             path,
@@ -989,6 +988,38 @@ mod tests {
         assert!(!dir.path().join("game.exe").exists());
         assert_eq!(fs::read(dir.path().join("save.dat")).unwrap(), b"player");
     }
+    #[test]
+    fn removal_without_snapshot_preserves_hard_links_and_rolls_back() {
+        let (dir, mut files) = fixture();
+        let source = dir.path();
+        let stamp = files[Path::new("game.exe")].clone();
+        for (name, data) in [("link.pak", b"abc"), ("changed.pak", b"mod")] {
+            fs::write(source.join(name), data).unwrap();
+            files.insert(name.into(), stamp.clone());
+        }
+        fs::hard_link(source.join("link.pak"), source.join("extra")).unwrap();
+        let p = super::super::tests::progress();
+        assert_eq!(
+            relocate(source, None, &files, &p, || {
+                assert!(!source.join("game.exe").exists());
+                assert!(source.join("link.pak").exists());
+                Err("commit failed")
+            }),
+            Err("commit failed")
+        );
+        assert_eq!(fs::read(source.join("game.exe")).unwrap(), b"abc");
+        assert!(p.backup_note.get().is_none());
+        let p = super::super::tests::progress();
+        relocate(source, None, &files, &p, || Ok(())).unwrap();
+        assert!(!source.join("game.exe").exists());
+        for name in ["link.pak", "extra"] {
+            assert_eq!(fs::read(source.join(name)).unwrap(), b"abc");
+        }
+        assert_eq!(fs::read(source.join("changed.pak")).unwrap(), b"mod");
+        assert_eq!(fs::read(source.join("save.dat")).unwrap(), b"player");
+        assert!(p.backup_note.get().is_some());
+    }
+
     #[test]
     fn fast_removal_skips_payloads_preserves_saves_and_waits_for_commit() {
         let root = tempfile::tempdir().unwrap();

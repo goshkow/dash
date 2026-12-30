@@ -137,6 +137,8 @@ pub struct Steam {
     pub(crate) persona: Option<dash_cm::persona::Editor>,
     pub(crate) wishlist: Option<dash_cm::wishlist::Wishlist>,
     pub(crate) cloud: Option<dash_cm::cloud::Cloud>,
+    #[cfg(any(test, feature = "previews"))]
+    pub(crate) sample_cloud: bool,
     pub(crate) discovery: Option<dash_cm::discovery::Discovery>,
     pub(crate) free_license: Option<dash_cm::free_license::FreeLicense>,
     pub(crate) econ: Option<dash_cm::econ::Econ>,

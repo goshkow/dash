@@ -1,5 +1,5 @@
-//! Remove only published inventory entries. Planning reads directory metadata,
-//! not payloads. Nothing queued here is deleted until the game record commits.
+//! Remove only published inventory entries. Deferred assets use directory
+//! metadata. Other candidates need a content check before entering the journal.
 //! Never replay an interrupted deletion against a future installation.
 use super::*;
 
@@ -14,9 +14,39 @@ struct Original {
 pub(in crate::install) struct Plan {
     snapshot: steam_files::Snapshot,
     originals: Vec<Original>,
+    shared: usize,
 }
 
 impl Plan {
+    // The reversible path also preserves shared files. Test the same handle
+    // we hash. Locked::open rechecks link count before any journaled rename.
+    pub(in crate::install) fn verify_candidate(
+        &mut self,
+        path: &Path,
+        size: u64,
+        hash: &str,
+        p: &Progress,
+    ) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let mut file = fs::File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| DISK_ERROR)?;
+        let info = file_info(&file).map_err(|_| DISK_ERROR)?;
+        if info.nNumberOfLinks != 1 {
+            self.shared += 1;
+            return Ok(false);
+        }
+        let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        if len != size {
+            return Ok(false);
+        }
+        matches_contents(&mut file, hash, Some(p))
+    }
+
     pub(in crate::install) fn defer(
         &mut self,
         root: &Path,
@@ -50,9 +80,10 @@ impl Plan {
         let Self {
             originals,
             snapshot,
+            shared,
         } = self;
         drop(snapshot);
-        if originals.is_empty() {
+        if originals.is_empty() && shared == 0 {
             return;
         }
         // Keep the publication lock until all handles are closed. There is no
@@ -60,7 +91,7 @@ impl Plan {
         let stride = originals.len().div_ceil(4).max(256);
         let retained = std::thread::scope(|scope| {
             let mut workers = Vec::new();
-            let mut retained = 0;
+            let mut retained = shared;
             for batch in originals.chunks(stride) {
                 let cleanup = move || {
                     let mut held = None;
@@ -92,7 +123,7 @@ impl Plan {
         });
         if retained != 0 {
             let _ = p.backup_note.set(format!(
-                "Изменённые или занятые файлы оставлены на диске · {retained}"
+                "Изменённые, занятые или общие файлы оставлены на диске · {retained}"
             ));
         }
         let mut parents = std::collections::BTreeSet::new();

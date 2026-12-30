@@ -13,6 +13,7 @@ impl Launcher {
             id: Some(0x0110_0001_0000_0000 + n),
             name: name.into(),
             session: Some(Arc::new("synthetic".into())),
+            sample_cloud: true,
             commands: Some(commands.clone()),
             games: Some(Arc::new(vec![ProtocolGame {
                 appid: id,
