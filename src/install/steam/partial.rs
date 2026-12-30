@@ -59,6 +59,12 @@ fn steamapps(game_dir: &Path) -> Option<&Path> {
     .then_some(apps)
 }
 
+// A custom DASH destination can also have a steamapps ancestor. Register
+// a library with the client only for an actual installed copy of this AppID.
+pub(super) fn installed_copy(game_dir: &Path, appid: u32) -> bool {
+    steamapps(game_dir).is_some() && super::library::installed_build(game_dir, appid).is_some()
+}
+
 fn find_with(
     game_dir: &Path,
     appid: u32,
@@ -120,6 +126,7 @@ fn declared(apps: &Path, appid: u32, name: Option<&str>) -> Option<PathBuf> {
     };
     let folder = field("installdir")?;
     if field("appid")? != id
+        || folder.contains(['/', '\\'])
         || relative(folder).ok()?.components().count() != 1
         || name.is_some_and(|n| !n.eq_ignore_ascii_case(folder))
     {
@@ -169,6 +176,29 @@ mod tests {
         fs::write(&manifest, ACF).unwrap();
         fs::write(dir.join("data/a.pak"), b"chunk").unwrap();
         (tmp, game, dir, manifest)
+    }
+
+    #[test]
+    fn steam_library_registration_requires_the_matching_installed_copy() {
+        let (tmp, game, _, manifest) = fixture();
+        assert!(!installed_copy(&game, 252490));
+        let installed = r#""AppState"
+        {
+            "appid" "252490"
+            "installdir" "Rust"
+            "StateFlags" "4"
+            "buildid" "123"
+        }"#;
+        fs::write(&manifest, installed).unwrap();
+        assert!(installed_copy(&game, 252490));
+        assert!(!installed_copy(&game, 42));
+        let unrelated = tmp.path().join("steamapps/common/Other");
+        let nested = unrelated.join("common/Rust");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(unrelated.join("appmanifest_252490.acf"), installed).unwrap();
+        assert!(!installed_copy(&nested, 252490));
+        fs::write(manifest, installed.replace("Rust", "Elsewhere")).unwrap();
+        assert!(!installed_copy(&game, 252490));
     }
 
     #[test]

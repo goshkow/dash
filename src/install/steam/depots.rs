@@ -187,6 +187,7 @@ pub(super) fn plan_with_owner(
         None => "",
     };
     let mut list = Vec::new();
+    let mut fallback_base = Vec::new();
     let mut other_languages = Vec::new();
     let mut empty_reason = NO_WINDOWS;
     for (name, values) in &root.0 {
@@ -272,7 +273,8 @@ pub(super) fn plan_with_owner(
                 other_languages.push((app, id, arch, lang));
             }
         }
-        if !(lang.is_empty() || lang == language || lang == "english") {
+        let fallback = !(lang.is_empty() || lang == language || lang == "english");
+        if fallback && (dlc.is_some() || !matches!(manifest, Ok(Some(_)))) {
             continue;
         }
         let manifest = manifest.map_err(|_| {
@@ -292,14 +294,19 @@ pub(super) fn plan_with_owner(
             if !s.as_bytes().as_ptr_range().contains(&key.as_ptr()) {
                 return Err(INVALID_DEPOT);
             }
-            list.push(Depot {
+            let entry = Depot {
                 id,
                 position: key.as_ptr() as usize - s.as_ptr() as usize,
                 dlc,
                 manifest,
                 lang,
                 arch,
-            });
+            };
+            if fallback {
+                fallback_base.push(entry);
+            } else {
+                list.push(entry);
+            }
         } else if dlc.is_none() {
             empty_reason = NO_PUBLIC;
         }
@@ -313,14 +320,33 @@ pub(super) fn plan_with_owner(
     } else {
         ["64", "32"]
     };
-    let architecture = preference
-        .into_iter()
-        .find(|arch| list.iter().any(|d| d.dlc.is_none() && d.arch == *arch));
+    // A foreign language must never redirect an otherwise usable
+    // architecture-neutral base game to another executable.
+    let candidates = if list.iter().any(|d| d.dlc.is_none()) {
+        &list
+    } else {
+        &fallback_base
+    };
+    let architecture = preference.into_iter().find(|arch| {
+        candidates
+            .iter()
+            .any(|d| d.dlc.is_none() && d.arch == *arch)
+    });
     let selected_arch = architecture.unwrap_or(preference[0]);
     list.retain(|d| d.arch.is_empty() || d.arch == selected_arch);
     // Deterministic fallback: if a game has language-tagged base depots and
     // neither the preferred language nor English exists, keep the first
-    // publisher-ordered Windows language depot instead of dropping all of them.
+    // publisher-ordered Windows language, including all its component depots.
+    if !list.iter().any(|d| d.dlc.is_none() && !d.lang.is_empty()) {
+        fallback_base.retain(|d| d.arch.is_empty() || d.arch == selected_arch);
+        if let Some(first) = fallback_base
+            .iter()
+            .min_by_key(|d| d.position)
+            .map(|d| d.lang)
+        {
+            list.extend(fallback_base.into_iter().filter(|d| d.lang == first));
+        }
+    }
     let localized = list
         .iter()
         .filter(|d| d.lang == language)
@@ -474,6 +500,43 @@ mod tests {
         assert_eq!(owned.dlc, [(20, 13)]);
         let fallback = plan(data.as_bytes(), "japanese", 7, &[20]).unwrap();
         assert_eq!(fallback.depots, [(10, 100), (11, 110)]);
+    }
+
+    #[test]
+    fn steam_fallback_keeps_the_first_available_base_language_without_adding_foreign_dlc() {
+        let data = game(
+            r#"
+            "99" { "config" {"language" "german" "oslist" "linux"} "manifests" {"public" "990"} }
+            "98" { "config" {"language" "french"} "manifests" {"public" "980"} }
+            "11" { "config" {"language" "german"} "manifests" {"public" "110"} }
+            "12" { "config" {"language" "french"} "manifests" {"public" "120"} }
+            "13" { "dlcappid" "20" "config" {"language" "french"} "manifests" {"public" "130"} }
+        "#,
+        );
+        let p = plan(data.as_bytes(), "russian", 7, &[20]).unwrap();
+        assert_eq!(p.depots, [(10, 100), (98, 980), (12, 120)]);
+        assert!(p.dlc.is_empty());
+        let p = plan(data.as_bytes(), "german", 7, &[20]).unwrap();
+        assert_eq!(p.depots, [(10, 100), (11, 110)]);
+    }
+
+    #[test]
+    fn steam_fallback_never_switches_a_working_base_to_another_architecture() {
+        let data = game(
+            r#"
+            "11" { "config" {"language" "french" "osarch" "32"} "manifests" {"public" "110"} }
+            "12" { "config" {"language" "english"} "manifests" {"public" "120"} }
+        "#,
+        );
+        let p = plan(data.as_bytes(), "russian", 7, &[]).unwrap();
+        assert_eq!(p.architecture, None);
+        assert_eq!(p.depots, [(10, 100), (12, 120)]);
+        let only = r#""appinfo" { "depots" {
+            "11" { "config" {"language" "french" "osarch" "32"} "manifests" {"public" "110"} }
+        } }"#;
+        let p = plan(only.as_bytes(), "russian", 7, &[]).unwrap();
+        assert_eq!(p.architecture, Some("32"));
+        assert_eq!(p.depots, [(11, 110)]);
     }
 
     #[test]

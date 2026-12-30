@@ -58,6 +58,11 @@ fn native_overlay_target_and_bounds() {
         // fixture deliberately has WS_EX_TOOLWINDOW, like an auxiliary panel.
         let playable = env::var_os(DESKTOP_VAR).is_some();
         assert_eq!(surface.game_surface(), playable);
+        assert_eq!(surface.launch_target(&candidate, candidates), playable);
+        if playable {
+            assert!(Surface::launch_window(&candidate, candidates) == Some(surface));
+            assert!(!surface.activate_from(Surface::PREVIEW));
+        }
         assert_eq!(
             surface.verified_window(&candidate.session, candidates),
             playable

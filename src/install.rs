@@ -918,23 +918,7 @@ pub(crate) fn purge_stage_dir(stage: &Path) {
                 walk(&path);
                 let _ = fs::remove_dir(&path);
             } else if m.is_file() {
-                let mut perms = m.permissions();
-                if perms.readonly() {
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&path, perms);
-                }
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-                if let Ok(file) = fs::File::options()
-                    .read(true)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&path)
-                {
-                    if file_info(&file).is_ok_and(|info| info.nNumberOfLinks == 1) {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                    }
-                }
+                let _ = discard_partial(&path);
             }
         }
     }
@@ -976,30 +960,57 @@ pub(crate) fn file_info(
     Ok(info)
 }
 
+// Read-only attributes belong to the file, including all its hard links.
+// Validate the same handle used to change attributes or delete a partial.
+fn partial_attributes(path: &Path, delete: bool) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_WRITE_ATTRIBUTES,
+    };
+    let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | if delete { DELETE } else { 0 };
+    let file = fs::File::options()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| DISK_ERROR)?;
+    if file_info(&file).map_err(|_| DISK_ERROR)?.nNumberOfLinks != 1 {
+        return Err(PATH_ERROR);
+    }
+    Ok(file)
+}
+
+pub(crate) fn discard_partial(path: &Path) -> Result<()> {
+    discard_open(&partial_attributes(path, true)?)
+}
+
+pub(crate) fn clear_partial_readonly(path: &Path) -> Result<()> {
+    let file = partial_attributes(path, false)?;
+    transaction::clear_readonly_handle(&file);
+    if file.metadata().map_err(|_| DISK_ERROR)?.permissions().readonly() {
+        return Err(DISK_ERROR);
+    }
+    Ok(())
+}
+
 // A partial file may be updated in place. Never modify a shared hard link,
 // junction or symbolic link while reusing downloaded chunks.
 fn partial_file(path: &Path, writable: bool) -> Result<Option<fs::File>> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    if writable {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.is_file() && (meta.file_attributes() & 0x400) == 0 {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(path, perms);
-                }
-            }
-        }
-    }
-    let file = match fs::OpenOptions::new()
+    let mut options = fs::OpenOptions::new();
+    options
         .read(true)
         .write(writable)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    {
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if writable && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_partial_readonly(path)?;
+            options.open(path).map_err(|_| DISK_ERROR)?
+        }
         Err(_) => return Err(DISK_ERROR),
     };
     if file_info(&file).map_err(|_| DISK_ERROR)?.nNumberOfLinks != 1 {
@@ -1899,6 +1910,44 @@ mod tests {
         assert!(partial_file(&partial, false).is_err());
         assert_eq!(fs::read(live).unwrap(), b"save");
     }
+
+    #[test]
+    fn readonly_partial_preserves_shared_attributes_on_resume_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let live = dir.path().join("save.dat");
+        let partial = stage.join("file");
+        fs::write(&live, b"save").unwrap();
+        fs::hard_link(&live, &partial).unwrap();
+        let mut permissions = fs::metadata(&live).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&live, permissions.clone()).unwrap();
+
+        assert!(partial_file(&partial, true).is_err());
+        assert!(fs::metadata(&live).unwrap().permissions().readonly());
+        assert!(discard_partial(&partial).is_err());
+        purge_stage_dir(&stage);
+        assert!(fs::metadata(&live).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&partial).unwrap(), b"save");
+
+        permissions.set_readonly(false);
+        fs::set_permissions(&live, permissions.clone()).unwrap();
+        fs::remove_file(&partial).unwrap();
+        fs::write(&partial, b"data").unwrap();
+        permissions.set_readonly(true);
+        fs::set_permissions(&partial, permissions).unwrap();
+        partial_file(&partial, true)
+            .unwrap()
+            .unwrap()
+            .write_all(b"game")
+            .unwrap();
+        assert_eq!(fs::read(&partial).unwrap(), b"game");
+        purge_stage_dir(&stage);
+        assert!(!stage.exists());
+        assert_eq!(fs::read(&live).unwrap(), b"save");
+    }
+
     #[test]
     fn manifest_paths_are_contained() {
         for value in [

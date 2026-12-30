@@ -20,6 +20,7 @@ mod photos;
 mod preferences;
 mod prompts;
 mod shelf;
+mod splash;
 mod storefront;
 mod trailer;
 mod transfer;
@@ -278,7 +279,7 @@ fn control(id: impl Into<SharedString>, node: Div, press: Press, cx: &mut Cx) ->
         .active(|style| style.opacity(0.72))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
-            if !app.rt.couch.active {
+            if !app.rt.couch.active || app.couch_splash_uid().is_some() {
                 return;
             }
             let key = match &press {
@@ -581,6 +582,10 @@ impl Launcher {
     }
 
     pub(crate) fn couch_view(&mut self, w: f32, h: f32, cx: &mut Cx) -> Div {
+        self.rt.couch.painted_tile.set(None);
+        if self.couch_splash_uid().is_some() {
+            return self.couch_splash_view(Layout::new(w, h, self.rt.couch.tab), cx);
+        }
         if self.quick_open() {
             // Keep the artwork, without a second set of controls behind the dock.
             let surface = self.couch_shelf_background(Layout::new(w, h, self.rt.couch.tab));

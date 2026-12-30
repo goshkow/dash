@@ -45,7 +45,7 @@ fn reserved(path: &Path, root: bool) -> bool {
         {
             return true;
         }
-        if part.eq_ignore_ascii_case("steam-runtime") {
+        if part.eq_ignore_ascii_case("steam-runtime") || part.eq_ignore_ascii_case("steam-runtime-repair") {
             return true;
         }
         if part.eq_ignore_ascii_case("steamapps")
@@ -96,7 +96,8 @@ impl Guard {
     pub(super) fn new(source: &Path, destination: Option<&Path>) -> Result<Self> {
         let mut protected = vec![
             (crate::library::local().join("Steam"), false),
-            (crate::native::steam_runtime::managed_root(), false),
+            (crate::library::data_path().join("steam-runtime"), false),
+            (crate::library::data_path().join("steam-runtime-repair"), false),
         ];
         if let Some(windows) = std::env::var_os("SystemRoot") {
             protected.push((PathBuf::from(windows), false));

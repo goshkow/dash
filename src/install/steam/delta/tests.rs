@@ -343,6 +343,32 @@ fn steam_delta_fresh_install_knows_unique_compressed_bytes_before_first_request(
 }
 
 #[test]
+fn steam_delta_later_duplicate_supplies_the_only_known_download_size() {
+    let stage = tempfile::tempdir().unwrap();
+    let p = progress();
+    let mut batch = Batch::default();
+    plan_file(
+        stage.path(),
+        Path::new("base"),
+        None,
+        8,
+        parts(&[(b"same", 0), (b"same", 3)]),
+        &p,
+        &mut batch,
+    )
+    .unwrap();
+    assert_eq!(batch.pending.len(), 1);
+    run(transfer(stage.path(), batch, &p, |block| {
+        assert_eq!(p.payload(), Some((0, 3)));
+        std::future::ready(Ok(block.to_vec()))
+    }))
+    .unwrap();
+    assert_eq!(p.payload(), Some((3, 3)));
+    assert_eq!(p.done.load(Ordering::Relaxed), 8);
+    assert_eq!(fs::read(stage.path().join("base")).unwrap(), b"samesame");
+}
+
+#[test]
 fn steam_delta_resume_finds_old_slot_under_a_saved_swap_and_seeds_another_file() {
     let stage = tempfile::tempdir().unwrap();
     let game = tempfile::tempdir().unwrap();

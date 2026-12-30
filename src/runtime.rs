@@ -13,6 +13,7 @@ mod queued_play;
 mod steam_progress;
 mod steam_start;
 mod direct_handoff;
+pub(crate) use direct_handoff::is_loader;
 
 const REPAIR_REQUIRED: &str = "Файл запуска не найден. В меню игры выберите «Проверить файлы».";
 
@@ -4280,7 +4281,7 @@ impl Launcher {
         self.rt.playing.insert(uid.clone());
         self.rt.launch_sources.insert(uid.clone(), native::activity_index::Source::new(&uid, &source));
         let background_game = self.rt.background_games.begin();
-        self.mark_couch_launch(&uid);
+        self.mark_couch_launch(&uid, &source, cx);
         if let (Target::Steam(appid), Some(slot)) = (&source.target, launch_owner) {
             self.rt.steam_launches.insert(uid.clone(), (*appid, slot));
         } else {
@@ -4850,16 +4851,21 @@ impl Launcher {
         }
         #[cfg(not(test))]
         {
+            let epic_login = (uri == crate::accounts::epic::LOGIN)
+                .then_some(self.rt.egs.generation);
             let job = cx
                 .background_executor()
                 .spawn(async move { native::open(&uri) });
             cx.spawn(async move |weak, cx| {
                 if !job.await {
                     let _ = weak.update(cx, |app, cx| {
-                        if app.rt.login.active() && app.rt.egs.waiting {
-                            app.rt
-                                .login
-                                .epic_error(app.rt.egs.generation, "Не удалось открыть браузер.");
+                        if let Some(slot) = epic_login {
+                            if !app.rt.login.active() || !app.rt.egs.waiting
+                                || app.rt.egs.generation != slot
+                            {
+                                return;
+                            }
+                            app.rt.login.epic_error(slot, "Не удалось открыть браузер.");
                         } else {
                             app.notice("Не удалось открыть ссылку. Проверьте установку клиента.");
                         }

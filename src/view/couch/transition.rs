@@ -20,7 +20,7 @@ fn parallax(w: f32, h: f32, depth: f32) -> [f32; 4] {
     ]
 }
 
-fn expand(l: Layout, start: [f32; 5], t: f32) -> [f32; 5] {
+pub(super) fn expand(l: Layout, start: [f32; 5], t: f32) -> [f32; 5] {
     let [x, y, w, h, r] = start;
     let p = smooth(t);
     [

@@ -204,7 +204,117 @@ pub(super) struct Plan<'a> {
     observed: HashMap<[u8; 20], Span>,
 }
 
+#[derive(Default)]
+pub(super) struct Stage {
+    files: Vec<PathBuf>,
+    // Manifest index, staged index and final length for files needing writes.
+    changed: Vec<(usize, usize, u64)>,
+}
+
+impl Stage {
+    pub(super) fn finish(self, job: &Install) -> Result<Vec<PathBuf>> {
+        for (_, index, bytes) in self.changed {
+            job.progress.check()?;
+            let path = checked(&job.stage, &self.files[index])?;
+            let out = partial_file(&path, true)?.ok_or(DISK_ERROR)?;
+            out.set_len(bytes).map_err(|_| DISK_ERROR)?;
+        }
+        Ok(self.files)
+    }
+}
+
+fn complete_partial(
+    path: &Path,
+    bytes: u64,
+    expected: &str,
+    inspected: u64,
+    progress: &Progress,
+) -> Result<bool> {
+    let Some(mut input) = partial_file(path, false)? else {
+        return Ok(false);
+    };
+    if input.metadata().map_err(|_| DISK_ERROR)?.len() != bytes {
+        return Ok(false);
+    }
+    let start = progress.processed.load(Ordering::Relaxed);
+    matches_contents_while(&mut input, expected, Some(&progress.processed), || {
+        progress.check()?;
+        let read = progress
+            .processed
+            .load(Ordering::Relaxed)
+            .saturating_sub(start);
+        progress
+            .scanning
+            .fetch_max(inspected.saturating_add(read.min(bytes)), Ordering::Relaxed);
+        Ok(())
+    })
+}
+
 impl<'a> Plan<'a> {
+    // Check the entire disk budget before copying even the first local range.
+    // A verified, complete partial will only be renamed, including when its
+    // compressed or sparse allocation is smaller than its logical size.
+    pub(super) fn prepare(
+        &mut self,
+        job: &Install,
+        manifest: &'a DownloadManifest,
+        payload: &mut transaction::Payload,
+        mut reserve: impl FnMut(&Path, u64) -> Result<()>,
+    ) -> Result<Stage> {
+        let progress = &job.progress;
+        let mut stage = Stage::default();
+        let mut inspected = 0u64;
+        let mut pending = 0u64;
+        for (index, file) in manifest.file_manifest_list.iter().enumerate() {
+            progress.check()?;
+            let bytes = u64::try_from(file.size()).map_err(|_| PATH_ERROR)?;
+            let rel = relative(&file.filename)?;
+            let path = checked(&job.dir, &rel)?;
+            if payload.examine(&rel, &path, bytes, &file.file_hash, progress)? {
+                progress.verified(bytes);
+                self.verified(index, file, false, progress)?;
+            } else {
+                let partial = checked(&job.stage, &rel)?;
+                if complete_partial(&partial, bytes, &file.file_hash, inspected, progress)? {
+                    progress.verified(bytes);
+                    self.verified(index, file, true, progress)?;
+                } else {
+                    reserve(&rel, bytes)?;
+                    stage.changed.push((index, stage.files.len(), bytes));
+                    pending = pending.checked_add(bytes).ok_or(PATH_ERROR)?;
+                }
+                stage.files.push(rel);
+            }
+            inspected = inspected.checked_add(bytes).ok_or(PATH_ERROR)?;
+            progress.scanning.store(inspected, Ordering::Relaxed);
+        }
+
+        let mut scanned = 0;
+        for &(index, staged, bytes) in &stage.changed {
+            progress.check()?;
+            progress.check_position(LocalCheck::Blocks, scanned, pending);
+            let rel = &stage.files[staged];
+            let path = checked(&job.dir, rel)?;
+            let partial = checked(&job.stage, rel)?;
+            fs::create_dir_all(partial.parent().ok_or(PATH_ERROR)?).map_err(|_| DISK_ERROR)?;
+            let mut out = match partial_file(&partial, true)? {
+                Some(file) => file,
+                None => fs::File::create_new(&partial).map_err(|_| DISK_ERROR)?,
+            };
+            self.scan(
+                index,
+                &manifest.file_manifest_list[index],
+                manifest,
+                partial_file(&path, false)?,
+                &mut out,
+                progress,
+            )?;
+            scanned += bytes;
+        }
+        progress.check_position(LocalCheck::Blocks, scanned, pending);
+        Ok(stage)
+    }
+
     fn source(&mut self, guid: &'a str, staged: bool, span: Span) {
         if span.start == 0
             && self

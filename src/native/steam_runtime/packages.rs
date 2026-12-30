@@ -110,6 +110,91 @@ pub(super) fn verified_copy(
     Ok(source)
 }
 
+// Pin from the drive down so a directory swap cannot redirect a read or
+// publication through a junction. Attribute-only handles don't deny renames.
+fn pin_cache(dir: &Path) -> Option<Vec<File>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    };
+    if !crate::install::is_local_folder(dir) {
+        return None;
+    }
+    let mut guards = Vec::new();
+    for path in dir
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip(1)
+    {
+        let guard = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let meta = guard.metadata().ok()?;
+        if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 {
+            return None;
+        }
+        guards.push(guard);
+    }
+    Some(guards)
+}
+
+// Only the new manifest selects the transport bytes (zipvz/sha2vz for VZip).
+// Treat the old directory as read-only, even for an invalid or partial file.
+pub(super) fn reuse_archive(old_root: &Path, destination: &Path, pkg: &Package) -> Option<File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+    let dir = destination.parent()?;
+    if !wire::archive_name(&pkg.file)
+        || destination.file_name()? != std::ffi::OsStr::new(&pkg.file)
+        || !(1..=MAX_PACKAGE_BYTES).contains(&pkg.size)
+        || !matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let old = old_root.join("package");
+    let _old_dirs = pin_cache(&old)?;
+    let _new_dirs = pin_cache(dir)?;
+    if dir
+        .canonicalize()
+        .ok()?
+        .starts_with(old_root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let (_, mut source) = verified_copy(&old, &[pkg]).ok()??;
+    source.rewind().ok()?;
+    // Keep an exclusive handle and operate on it directly, even on failure.
+    // A concurrent partial download always wins the no-replace rename.
+    let mut copy = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .make_in(dir, |path| {
+            File::options()
+                .create_new(true)
+                .write(true)
+                .access_mode(FILE_GENERIC_WRITE | DELETE)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        })
+        .ok()?
+        .into_file();
+    if std::io::copy(&mut source, &mut copy).ok() != Some(pkg.size)
+        || copy.sync_all().is_err()
+        || crate::install::rename_open(&copy, destination).is_err()
+    {
+        let _ = crate::install::discard_open(&copy);
+        return None;
+    }
+    drop(copy);
+    // Recheck the published bytes under the read-only handle we return.
+    // Extraction opens the file by name while this handle blocks writers.
+    let (_, pinned) = verified_copy(dir, &[pkg]).ok()??;
+    Some(pinned)
+}
+
 // Hash the actual saved prefix. A full cached package can skip the network
 // only when it matches the current manifest, including after a crash.
 fn prefix(file: &mut File, pkg: &Package) -> Result<(u64, Sha256), &'static str> {
@@ -398,6 +483,73 @@ mod tests {
             size: bytes.len() as u64,
             sha256: hex_lower(&Sha256::digest(bytes)),
         }
+    }
+
+    #[test]
+    fn reuse_archive_pins_a_separate_copy_of_the_selected_vzip() {
+        let data = b"VZa selected transport bytes zv";
+        let manifest = format!(
+            r#""win64" {{ "version" "7" "steam_win64" {{ "steamrow" {{
+            "file" "steam.zip.{}" "size" "100" "sha2" "{}"
+            "zipvz" "steam.zip.vz.{}_{}" "sha2vz" "{}" }} }} }}"#,
+            "a".repeat(40),
+            "c".repeat(64),
+            "b".repeat(40),
+            data.len(),
+            hex_lower(&Sha256::digest(data))
+        );
+        let pkg = &wire::packages(&manifest).unwrap().1[0];
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        fs::create_dir(old.path().join("package")).unwrap();
+        let source = old.path().join("package").join(&pkg.file);
+        let dest = new.path().join(&pkg.file);
+        fs::write(&source, data).unwrap();
+        let mut pinned = reuse_archive(old.path(), &dest, pkg).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert!(pinned.write_all(b"tamper").is_err());
+        assert!(fs::write(&dest, b"tamper").is_err());
+        assert!(fs::remove_file(&dest).is_err());
+        assert_eq!(fs::read(&source).unwrap(), data);
+        assert_eq!(
+            crate::install::file_info(&pinned).unwrap().nNumberOfLinks,
+            1
+        );
+        drop(pinned);
+        fs::write(&dest, b"changed").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), data);
+    }
+
+    #[test]
+    fn reuse_archive_preserves_partial_downloads_and_rejects_bad_sources() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let cache = old.path().join("package");
+        fs::create_dir(&cache).unwrap();
+        let mut pkg = package(b"ready");
+        pkg.file = format!("test.zip.{}", "a".repeat(40));
+        let source = cache.join(&pkg.file);
+        let dest = new.path().join(&pkg.file);
+        for bytes in [b"wrong".as_slice(), b"shorter", b"r"] {
+            fs::write(&source, bytes).unwrap();
+            assert!(reuse_archive(old.path(), &dest, &pkg).is_none());
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+            assert!(!dest.exists());
+        }
+        fs::write(&source, b"ready").unwrap();
+        fs::write(&dest, b"re").unwrap();
+        assert!(reuse_archive(old.path(), &dest, &pkg).is_none());
+        assert_eq!(fs::read(&dest).unwrap(), b"re");
+        fs::remove_file(&dest).unwrap();
+        assert!(reuse_archive(old.path(), &dest.with_file_name("other"), &pkg).is_none());
+        let alias = new.path().join("alias");
+        if std::os::windows::fs::symlink_dir(old.path(), &alias).is_ok() {
+            assert!(reuse_archive(&alias, &dest, &pkg).is_none());
+        }
+        fs::hard_link(&source, old.path().join("shared")).unwrap();
+        assert!(reuse_archive(old.path(), &dest, &pkg).is_none());
+        assert_eq!(fs::read(&source).unwrap(), b"ready");
+        assert!(!dest.exists());
     }
 
     #[test]

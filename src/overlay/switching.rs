@@ -1,6 +1,7 @@
 //! Bind controller actions to an observed game window, never a game title or
 //! launcher PID. No process suspension or synthetic keypresses.
 use super::*;
+mod handoff;
 
 struct Tracked {
     session: Session,
@@ -15,6 +16,7 @@ pub(super) struct Windows {
     tracked: Vec<Tracked>,
     serial: u64,
     returning: Option<(u64, String)>,
+    handoff: Option<gpui::Task<()>>,
     #[cfg(test)]
     simulated: Option<(String, u64)>,
 }
@@ -68,13 +70,8 @@ impl Launcher {
         self.rt.overlay.switching.main = Surface::of(w);
     }
 
-    pub(crate) fn mark_couch_launch(&mut self, uid: &str) {
-        if self.rt.couch.active || self.couch_page_open() {
-            self.rt.overlay.switching.returning = Some((self.rt.profile_key, uid.into()));
-        }
-    }
-
     pub(crate) fn clear_couch_return(&mut self) {
+        self.rt.overlay.switching.handoff = None;
         self.rt.overlay.switching.returning = None;
     }
 

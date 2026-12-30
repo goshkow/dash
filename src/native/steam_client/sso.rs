@@ -2,10 +2,7 @@
 //! provisioning for DASH's internal `steam-runtime`.
 //! Preserves all unrelated sections and keys; aborts without overwriting when
 //! an existing VDF file cannot be parsed cleanly.
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum VdfValue {
@@ -468,59 +465,102 @@ pub(super) fn provision_account(
     Ok(())
 }
 
-/// Register a DASH game library folder in `<root>\config\libraryfolders.vdf`
-/// and `<root>\steamapps\libraryfolders.vdf` so managed Steam recognizes
-/// games installed outside its root (Cloud saves, Workshop, language).
-pub(crate) fn ensure_library_folder(root: &Path, game_dir: &Path) -> Result<(), &'static str> {
-    let Some(lib_root) = game_dir
-        .ancestors()
-        .find(|p| {
-            p.file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
-        })
-        .and_then(Path::parent)
-    else {
+const LIBRARY_ERROR: &str = "Не удалось обновить список библиотек встроенного Steam.";
+
+fn read_library(path: &Path) -> Result<Option<String>, &'static str> {
+    use std::{io::{ErrorKind, Read}, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let parent = path.parent().ok_or(LIBRARY_ERROR)?;
+    if !crate::install::is_local_folder(parent) {
+        return match fs::symlink_metadata(parent) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            _ => Err(LIBRARY_ERROR),
+        };
+    }
+    let file = match fs::File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(LIBRARY_ERROR),
+    };
+    if crate::install::file_info(&file).map_err(|_| LIBRARY_ERROR)?.nNumberOfLinks != 1 {
+        return Err(LIBRARY_ERROR);
+    }
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut raw = String::new();
+    file.take(LIMIT as u64 + 1).read_to_string(&mut raw).map_err(|_| LIBRARY_ERROR)?;
+    if raw.len() > LIMIT { return Err(LIBRARY_ERROR); }
+    Ok(Some(raw))
+}
+
+// Insert a single entry before the closing brace. Preserve the existing
+// document byte-for-byte, including comments and Valve's app assignments.
+fn add_library(raw: &str, library: &str) -> Result<Option<String>, &'static str> {
+    let mut parser = Parser {
+        bytes: raw.as_bytes(),
+        pos: raw.len() - raw.trim_start_matches('\u{feff}').len(),
+    };
+    let key = parser.next_token().map_err(|_| LIBRARY_ERROR)?.ok_or(LIBRARY_ERROR)?;
+    if !key.eq_ignore_ascii_case("libraryfolders")
+        || parser.next_token().map_err(|_| LIBRARY_ERROR)?.as_deref() != Some("{")
+    {
+        return Err(LIBRARY_ERROR);
+    }
+    let entries = parser.parse_obj(0).map_err(|_| LIBRARY_ERROR)?;
+    let close = parser.pos.checked_sub(1).ok_or(LIBRARY_ERROR)?;
+    if parser.bytes.get(close) != Some(&b'}') || parser.next_token().map_err(|_| LIBRARY_ERROR)?.is_some() {
+        return Err(LIBRARY_ERROR);
+    }
+    let mut max = 0u32;
+    for (key, value) in entries {
+        let Ok(index) = key.parse::<u32>() else { continue };
+        max = max.max(index);
+        let path = match &value {
+            VdfValue::Str(path) => Some(path.as_str()),
+            VdfValue::Obj(_) => value.get_str("path"),
+        };
+        if path.is_some_and(|p| super::isolation::same(Path::new(p), Path::new(library))) {
+            return Ok(None);
+        }
+    }
+    let slot = max.checked_add(1).ok_or(LIBRARY_ERROR)?.to_string();
+    let mut node = VdfValue::Obj(Vec::new());
+    node.set_str("path", library);
+    node.set_str("label", "DASH");
+    node.ensure_obj("apps");
+    let mut updated = raw[..close].to_owned();
+    if !updated.ends_with('\n') { updated.push('\n'); }
+    format_value(&mut updated, &slot, &node, 1);
+    updated.push_str(&raw[close..]);
+    Ok(Some(updated))
+}
+
+pub(super) fn ensure_library_folder(root: &Path, game_dir: &Path) -> Result<(), &'static str> {
+    let Some(common) = game_dir.parent().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common"))) else {
         return Ok(());
     };
-    let lib_str = lib_root.to_string_lossy().replace('/', "\\");
-    let lib_norm = lib_str.trim_end_matches('\\').to_ascii_lowercase();
-    for rel in [
-        PathBuf::from("config").join("libraryfolders.vdf"),
-        PathBuf::from("steamapps").join("libraryfolders.vdf"),
-    ] {
-        let path = root.join(rel);
-        let Ok(mut doc) = load_or_new(&path, "libraryfolders") else {
-            continue;
-        };
-        let mut already = false;
-        let mut max_idx = 0u32;
-        if let VdfValue::Obj(entries) = &doc.value {
-            for (k, v) in entries {
-                if let Ok(idx) = k.parse::<u32>() {
-                    max_idx = max_idx.max(idx);
-                }
-                if let Some(p) = v.get_str("path") {
-                    if p.replace('/', "\\")
-                        .trim_end_matches('\\')
-                        .to_ascii_lowercase()
-                        == lib_norm
-                    {
-                        already = true;
-                    }
-                }
+    let Some(apps) = common.parent().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))) else {
+        return Ok(());
+    };
+    if !crate::install::is_local_folder(root) || !crate::install::is_local_folder(game_dir) {
+        return Err(LIBRARY_ERROR);
+    }
+    let library = apps.parent().and_then(Path::to_str).ok_or(LIBRARY_ERROR)?.replace('/', "\\");
+    let paths = ["config", "steamapps"].map(|dir| root.join(dir).join("libraryfolders.vdf"));
+    let old = [read_library(&paths[0])?, read_library(&paths[1])?];
+    // Validate both files before publishing either. If one is missing, seed
+    // it from the sibling in this managed client, never from system Steam.
+    let prepare = |i: usize| -> Result<Option<String>, &'static str> {
+        let raw = old[i].as_deref().or(old[1 - i].as_deref()).unwrap_or("\"libraryfolders\"\n{\n}\n");
+        let update = add_library(raw, &library)?;
+        Ok(update.or_else(|| old[i].is_none().then(|| raw.to_owned())))
+    };
+    let updates = [prepare(0)?, prepare(1)?];
+    for (i, update) in updates.into_iter().enumerate() {
+        if let Some(raw) = update {
+            if read_library(&paths[i])? != old[i] {
+                return Err(LIBRARY_ERROR);
             }
-        }
-        if !already {
-            let next_key = (max_idx + 1).to_string();
-            let entry = doc.value.ensure_obj(&next_key);
-            let mut node = VdfValue::Obj(std::mem::take(entry));
-            node.set_str("path", &lib_str);
-            node.set_str("label", "DASH");
-            node.ensure_obj("apps");
-            if let VdfValue::Obj(v) = node {
-                *entry = v;
-            }
-            let _ = save_atomic(&path, &serialize_vdf(&doc));
+            save_atomic(&paths[i], &raw)?;
         }
     }
     Ok(())
@@ -630,6 +670,53 @@ pub(crate) fn install_steam_service(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_registration_inherits_config_only_index_and_preserves_apps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("managed");
+        let game = temp.path().join("Games/steamapps/common/Example");
+        let config = root.join("config/libraryfolders.vdf");
+        let apps = root.join("steamapps/libraryfolders.vdf");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        let old = r#""LibraryFolders" {
+    // original library
+    "7" { "path" "D:\\Old" "apps" { "123" "456" } }
+} // trailing comment"#;
+        fs::write(&config, old).unwrap();
+        ensure_library_folder(&root, &game).unwrap();
+        let first = fs::read_to_string(&config).unwrap();
+        assert!(first.contains(r#""apps" { "123" "456" }"#));
+        assert!(first.contains("// original library"));
+        assert!(first.ends_with("// trailing comment"));
+        let mut doc = parse_vdf(&first).unwrap();
+        let next = doc.value.get_obj_mut("8").unwrap();
+        assert!(next.iter().any(|(k, v)| k == "apps" && matches!(v, VdfValue::Obj(a) if a.is_empty())));
+        assert_eq!(fs::read_to_string(&apps).unwrap(), first);
+        ensure_library_folder(&root, &game).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), first);
+        assert_eq!(fs::read_to_string(&apps).unwrap(), first);
+    }
+
+    #[test]
+    fn library_registration_rejects_bad_roots_and_preserves_legacy_paths() {
+        for raw in [
+            r#""libraryfolders" "keep""#,
+            r#""other" {}"#,
+            r#""libraryfolders" { "4294967295" "D:\\Old" }"#,
+            r#""libraryfolders" {} "extra" {}"#,
+        ] {
+            assert!(add_library(raw, r"D:\Games").is_err());
+        }
+        let old = r#""LibraryFolders" { "1" "D:\\Games" }"#;
+        assert_eq!(add_library(old, "d:/games/"), Ok(None));
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("steamapps/other/common/Game");
+        fs::create_dir_all(&game).unwrap();
+        ensure_library_folder(temp.path(), &game).unwrap();
+        assert!(!temp.path().join("config").exists());
+    }
 
     #[test]
     fn vdf_roundtrip_preserves_unrelated_keys() {

@@ -386,11 +386,30 @@ impl Launcher {
     }
 
     #[cfg(feature = "previews")]
-    pub(crate) fn preview_couch_library(&mut self, cx: &mut Cx) {
+    pub(crate) fn preview_couch_library(&mut self, w: &mut Window, cx: &mut Cx) {
         self.toggle_couch(cx);
         self.couch_tab(Tab::Library, cx);
         let name = self.snapshot.as_deref().unwrap_or_default();
-        if name.ends_with("couch-sort") {
+        if name.starts_with("couch-splash") {
+            let local = name.ends_with("-local");
+            self.enter_folder(0);
+            self.rt.couch.select(1, false);
+            let Some(Entry::Game(i, uid)) = self.rt.couch.focused().cloned() else {
+                return;
+            };
+            if local {
+                self.games[i].store = Store::Local;
+                self.games[i].key = "custom";
+                self.games[i].artwork = [None; 4];
+            }
+            // Let GPUI paint the grid first. Asset requests need the view
+            // stack of a real render, which is not available during setup.
+            cx.on_next_frame(w, move |app, _, cx| {
+                app.rt.starting.insert(uid.clone());
+                app.begin_couch_splash(&uid);
+                cx.notify();
+            });
+        } else if name.ends_with("couch-sort") {
             self.couch_sort(None);
         } else if name.ends_with("couch-folder") {
             self.enter_folder(0);
@@ -439,6 +458,59 @@ mod tests {
                 _ => panic!("unexpected library row"),
             })
             .collect()
+    }
+
+    #[gpui::test]
+    fn couch_splash_starts_at_a_folder_tile_and_back_keeps_the_request(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            setup(a, cx);
+            a.enter_folder(0);
+            a.rt.couch.select(1, false);
+            let _ = a.couch_view(1280., 720., cx);
+            let (i, frame) = a.rt.couch.painted_tile.get().unwrap();
+            let uid = a.games[i].uid.clone();
+            a.rt.starting.insert(uid.clone());
+            a.begin_couch_splash(&uid);
+            assert!(a.sync_couch_splash());
+            assert_eq!(a.rt.couch.splash.as_ref().unwrap().origin, Some(frame));
+            a.couch_input(Pad::Left, cx);
+            a.couch_input(Pad::A, cx);
+            assert_eq!(a.rt.couch.index(), 1);
+            assert_eq!(a.couch_splash_uid(), Some(uid.as_str()));
+            a.couch_input(Pad::B, cx);
+            assert!(a.couch_splash_uid().is_none());
+            assert!(a.rt.couch.folders.opened.is_some());
+            assert!(a.rt.starting.remove(&uid));
+            a.rt.playing.insert(uid.clone());
+            a.begin_couch_splash(&uid);
+            assert!(!a.sync_couch_splash() && a.rt.playing.contains(&uid));
+        });
+    }
+
+    #[gpui::test]
+    fn couch_splash_tracks_its_game_and_drops_on_error_or_profile_change(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let uid = a.games[0].uid.clone();
+            a.begin_couch_splash(&uid);
+            assert!(a.rt.couch.splash.is_none());
+            setup(a, cx);
+            a.rt.starting.insert(uid.clone());
+            a.begin_couch_splash(&uid);
+            a.games.swap(0, 1);
+            assert!(a.sync_couch_splash());
+            assert_eq!(a.rt.couch.splash.as_ref().unwrap().index, 1);
+            assert!(!a.end_couch_splash("another-game"));
+            a.rt.starting.remove(&uid);
+            assert!(!a.sync_couch_splash() && a.rt.couch.splash.is_none());
+            a.rt.playing.insert(uid.clone());
+            a.begin_couch_splash(&uid);
+            assert!(a.end_couch_splash(&uid));
+            a.begin_couch_splash(&uid);
+            a.rt.profile_key = a.rt.profile_key.wrapping_add(1);
+            assert!(!a.sync_couch_splash() && a.rt.couch.splash.is_none());
+        });
     }
 
     #[gpui::test]

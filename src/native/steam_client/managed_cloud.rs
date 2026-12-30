@@ -140,35 +140,32 @@ impl Ledger {
             .is_some_and(|child| Some(child.pid) == pid && child.alive())
     }
 
+    pub(super) fn retiring_child(&self, pid: Option<u32>) -> Option<Arc<Spawned>> {
+        self.child.as_ref().filter(|child| Some(child.pid) == pid).cloned()
+    }
+
+    pub(super) fn child_exited(&self, pid: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+        self.child.as_ref().is_some_and(|child| {
+            child.pid == pid
+                && unsafe { WaitForSingleObject(child.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        })
+    }
+
     #[cfg(not(any(test, feature = "previews")))]
     pub(super) fn terminate_child(&self, pid: u32) -> bool {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-        };
+        use windows_sys::Win32::System::Threading::TerminateProcess;
         let Some(child) = &self.child else {
             return false;
         };
         if child.pid != pid || !child.alive() {
             return false;
         }
-        unsafe {
-            let _ = child.handle.as_raw_handle();
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let ok = TerminateProcess(handle, 0) != 0;
-            windows_sys::Win32::Foundation::CloseHandle(handle);
-            ok
-        }
-    }
-
-    /// Re-bind ownership to a verified successor `steam.exe` after a Valve
-    /// bootstrapper self-update/restart on `DASH_Steam_Hidden`.
-    #[cfg(not(any(test, feature = "previews")))]
-    pub(super) fn rebind_successor(&mut self, pid: u32, handle: std::os::windows::io::OwnedHandle) {
-        self.child = Some(Arc::new(Spawned { pid, handle }));
+        // Never reopen a numeric PID. The original process can exit between
+        // checking liveness and cancellation, and a successor is never ours.
+        unsafe { TerminateProcess(child.handle.as_raw_handle(), 0) != 0 }
     }
 
     // Called with the launch permit held, after the isolation and image checks.

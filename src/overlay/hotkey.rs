@@ -1,6 +1,7 @@
 //! The shortcut belongs to this thread's message queue. Never intercept keystrokes or
 //! load code into a game. Windows can deny access to an executable or the foreground.
 pub(super) mod frame;
+mod launch;
 
 use super::{Game, Launch, Session, Target};
 use gpui::{
@@ -264,7 +265,7 @@ impl Surface {
         Self::identify(raw.hwnd.get() as HWND)
     }
 
-    fn foreground() -> Option<Self> {
+    pub(super) fn foreground() -> Option<Self> {
         Self::identify(unsafe { GetForegroundWindow() })
     }
 

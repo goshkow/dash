@@ -80,6 +80,78 @@ fn contents(out: &mut fs::File) -> Vec<u8> {
 }
 
 #[test]
+fn epic_preflight_checks_all_space_before_reuse_and_keeps_complete_partials() {
+    let (_, mut manifest) = fixture(&["abc", "def", "ghi"]);
+    for (name, chunks) in [
+        ("installed", &["abc"][..]),
+        ("complete", &["ghi"][..]),
+        ("repair", &["abc", "def"][..]),
+        ("new", &["ghi"][..]),
+    ] {
+        let (mut file, _) = fixture(chunks);
+        file.filename = name.into();
+        file.file_hash = format!("{:x}", Sha1::digest(chunks.concat().as_bytes()));
+        manifest.file_manifest_list.push(file);
+    }
+
+    for outcome in [Err(DISK_ERROR), Err(STOP), Ok(())] {
+        let dir = tempfile::tempdir().unwrap();
+        let meter = progress();
+        let job = Install::new(
+            Target::Epic("studio:base:artifact".into()),
+            dir.path().to_owned(),
+            meter.clone(),
+        )
+        .unwrap();
+        fs::write(job.dir.join("installed"), b"abc").unwrap();
+        fs::write(job.dir.join("repair"), b"abcBAD").unwrap();
+        fs::write(job.stage.join("complete"), b"ghi").unwrap();
+        fs::write(job.stage.join("repair"), b"OLD").unwrap();
+        let mut plan = Plan::default();
+        let mut payload = transaction::Payload::default();
+        let mut reserved = Vec::new();
+        let stage = plan.prepare(&job, &manifest, &mut payload, |rel, bytes| {
+            reserved.push((rel.to_owned(), bytes));
+            if rel == Path::new("new") {
+                if outcome == Err(STOP) {
+                    meter.stop.store(true, Ordering::Release);
+                } else {
+                    return outcome;
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(
+            reserved,
+            [(PathBuf::from("repair"), 6), (PathBuf::from("new"), 3)]
+        );
+        assert_eq!(fs::read(job.dir.join("repair")).unwrap(), b"abcBAD");
+        assert_eq!(fs::read(job.stage.join("complete")).unwrap(), b"ghi");
+        if outcome.is_err() {
+            assert_eq!(stage.err(), outcome.err());
+            assert_eq!(fs::read(job.stage.join("repair")).unwrap(), b"OLD");
+            assert!(!job.stage.join("new").exists());
+            assert_eq!(meter.done.load(Ordering::Relaxed), 6);
+            continue;
+        }
+        let stage = stage.unwrap();
+        assert_eq!(meter.scanning.load(Ordering::Relaxed), 15);
+        let mut requests = Vec::new();
+        run(plan.transfer(&job, &manifest, |part, _| {
+            requests.push(part.guid.clone());
+            ready(Ok(part.guid.as_bytes().to_vec()))
+        }))
+        .unwrap();
+        assert_eq!(requests, ["def"]);
+        let paths = stage.finish(&job).unwrap();
+        assert_eq!(paths, ["complete", "repair", "new"].map(PathBuf::from));
+        assert_eq!(fs::read(job.stage.join("repair")).unwrap(), b"abcdef");
+        assert_eq!(fs::read(job.stage.join("new")).unwrap(), b"ghi");
+        assert_eq!(meter.done.load(Ordering::Relaxed), 15);
+    }
+}
+
+#[test]
 #[ignore = "requires DASH_EPIC_MANIFEST pointing to a local BuildPatch manifest"]
 fn local_epic_manifest_download_budget() {
     let path = PathBuf::from(std::env::var_os("DASH_EPIC_MANIFEST").unwrap());

@@ -4,7 +4,7 @@ use super::*;
 use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
 };
 
 pub(super) const OWNER: &str = "dash-steam-root.v1";
@@ -22,7 +22,7 @@ fn directory(dir: &Path) -> Result<(File, String), &'static str> {
         return Err(DISK_FAILED);
     }
     let handle = File::options()
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir)
@@ -125,11 +125,16 @@ fn only_packages(root: &Path) -> Result<(), &'static str> {
 #[cfg(any(test, not(feature = "previews")))]
 fn pending_temporary(name: &str) -> bool {
     // Exact lowercase, unpadded PID and Unix nanoseconds from transaction::nonce.
-    let Some((pid, nanos)) = name.strip_suffix(".writing").and_then(|s| s.split_once('-')) else {
+    let Some((pid, nanos)) = name
+        .strip_suffix(".writing")
+        .and_then(|s| s.split_once('-'))
+    else {
         return false;
     };
-    let (Ok(pid), Ok(nanos)) = (u32::from_str_radix(pid, 16), u128::from_str_radix(nanos, 16))
-    else {
+    let (Ok(pid), Ok(nanos)) = (
+        u32::from_str_radix(pid, 16),
+        u128::from_str_radix(nanos, 16),
+    ) else {
         return false;
     };
     pid != 0 && name == format!("{pid:x}-{nanos:x}.writing")
@@ -203,10 +208,76 @@ pub(super) fn check_destination(root: &Path) -> Result<(), &'static str> {
 }
 
 #[cfg(any(test, not(feature = "previews")))]
+pub(super) fn legacy_layout(root: &Path) -> bool {
+    let dir = root.join("package");
+    [OWNER, RECEIPT, INDEX].iter().all(|n| absent(&dir.join(n)))
+        && (absent(&dir.join(PENDING)) || pending_flag(&dir.join(PENDING)))
+        && [INSTALLED, MANIFEST]
+            .iter()
+            .all(|n| single_file(&dir.join(n)))
+        && CORE_IMAGES.iter().all(|n| single_file(&root.join(n)))
+        && [
+            "config",
+            "userdata",
+            "steamapps",
+            "logs",
+            "appcache",
+            "dumps",
+        ]
+        .iter()
+        .all(|n| absent(&root.join(n)) || crate::install::is_local_folder(&root.join(n)))
+}
+
+#[test]
+fn runtime_ownership_rejects_shared_targets_during_update_and_recovery() {
+    for recovering in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let mut initial = Setup::begin(&root).unwrap();
+        mark_pending(&root.join("package").join(PENDING)).unwrap();
+        initial.before_publication().unwrap();
+        drop(initial);
+        let setup = if recovering {
+            Setup::recover(&root, |_| true).unwrap()
+        } else {
+            Setup::begin(&root).unwrap()
+        };
+        let source = temp.path().join("staged");
+        let live = temp.path().join("outside");
+        let dest = root.join("steam.exe");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&live, b"old").unwrap();
+        fs::hard_link(&live, &dest).unwrap();
+        let mut permissions = fs::metadata(&live).unwrap().permissions();
+        for readonly in [false, true] {
+            permissions.set_readonly(readonly);
+            fs::set_permissions(&live, permissions.clone()).unwrap();
+            assert_eq!(setup.publish_file(&source, &dest), Err(FOREIGN));
+            assert_eq!(
+                fs::metadata(&live).unwrap().permissions().readonly(),
+                readonly
+            );
+            assert_eq!(fs::read(&source).unwrap(), b"new");
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+        }
+        permissions.set_readonly(false);
+        fs::set_permissions(&live, permissions.clone()).unwrap();
+        fs::remove_file(&dest).unwrap();
+        fs::write(&dest, b"replaceable").unwrap();
+        permissions.set_readonly(true);
+        fs::set_permissions(&dest, permissions).unwrap();
+        setup.publish_file(&source, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read(&live).unwrap(), b"old");
+    }
+}
+
+#[cfg(any(test, not(feature = "previews")))]
 pub(super) struct Setup<'a> {
     root: &'a Path,
     identity: String,
     existing: bool,
+    pub(super) recovering: bool,
     new_owner: Option<File>,
     _root: File,
     _package: File,
@@ -214,6 +285,26 @@ pub(super) struct Setup<'a> {
 
 #[cfg(any(test, not(feature = "previews")))]
 impl<'a> Setup<'a> {
+    pub(super) fn recover(
+        root: &'a Path,
+        allowed: impl Fn(&Path) -> bool,
+    ) -> Result<Self, &'static str> {
+        let (handle, identity) = directory(root)?;
+        let (package, _) = directory(&root.join("package"))?;
+        if !allowed(root) {
+            return Err(FOREIGN);
+        }
+        Ok(Self {
+            root,
+            identity,
+            existing: true,
+            recovering: true,
+            new_owner: None,
+            _root: handle,
+            _package: package,
+        })
+    }
+
     pub(super) fn begin(root: &'a Path) -> Result<Self, &'static str> {
         check_destination(root)?;
         if absent(root) {
@@ -235,6 +326,7 @@ impl<'a> Setup<'a> {
             root,
             identity,
             existing,
+            recovering: false,
             new_owner: None,
             _root: root_handle,
             _package: package,
@@ -276,30 +368,31 @@ impl<'a> Setup<'a> {
 
     pub(super) fn publish_file(&self, from: &Path, to: &Path) -> Result<(), &'static str> {
         if self.existing {
-            let mut last = None;
             for attempt in 0..10 {
+                // Recovery uses the same replacement path. Recheck every
+                // retry, including when a previously absent name appears.
+                let existing = !absent(to);
+                if existing && !single_file(to) {
+                    return Err(FOREIGN);
+                }
                 match fs::rename(from, to) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if let Ok(meta) = fs::symlink_metadata(to) {
-                            let mut perms = meta.permissions();
-                            if perms.readonly() {
-                                perms.set_readonly(false);
-                                let _ = fs::set_permissions(to, perms);
-                            }
-                        }
                         let raw = e.raw_os_error();
                         let transient = e.kind() == std::io::ErrorKind::PermissionDenied
                             || matches!(raw, Some(5 | 32 | 33));
-                        last = Some(e);
                         if !transient || attempt == 9 {
                             break;
+                        }
+                        if existing && e.kind() == std::io::ErrorKind::PermissionDenied {
+                            // Never change permissions by path after a failed
+                            // rename. The helper validates the handle again.
+                            let _ = crate::install::clear_partial_readonly(to);
                         }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                 }
             }
-            let _ = last;
             return Err(DISK_FAILED);
         }
         use windows_sys::Win32::Storage::FileSystem::DELETE;
@@ -309,7 +402,11 @@ impl<'a> Setup<'a> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(from)
             .map_err(|_| DISK_FAILED)?;
-        if crate::install::file_info(&file).map_err(|_| DISK_FAILED)?.nNumberOfLinks != 1 {
+        if crate::install::file_info(&file)
+            .map_err(|_| DISK_FAILED)?
+            .nNumberOfLinks
+            != 1
+        {
             return Err(DISK_FAILED);
         }
         crate::install::rename_open(&file, to).map_err(|_| self.publication_failed(to))
@@ -321,7 +418,14 @@ impl<'a> Setup<'a> {
             return Err(DISK_FAILED);
         }
         let owner = dir.join(OWNER);
-        if self.existing {
+        if self.recovering {
+            if !legacy_layout(self.root) {
+                return Err(FOREIGN);
+            }
+            // An interruption before the owner is committed still leaves a
+            // recoverable legacy layout, never a launchable partial install.
+            mark_pending(&dir.join(PENDING))?;
+        } else if self.existing {
             if !evidence(&dir, &self.identity) {
                 return Err(FOREIGN);
             }

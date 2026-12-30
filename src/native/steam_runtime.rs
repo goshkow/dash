@@ -14,6 +14,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 mod display;
 mod ownership;
+#[cfg(any(test, not(feature = "previews")))]
+mod recovery;
 pub(crate) use display::is_installed_for_display;
 #[cfg(any(test, not(feature = "previews")))]
 mod packages;
@@ -390,7 +392,13 @@ pub(crate) fn check_managed_update_needed() -> Option<String> {
 }
 
 pub(crate) fn managed_root() -> PathBuf {
-    crate::library::data_path().join("steam-runtime")
+    #[cfg(any(test, feature = "previews"))]
+    { crate::library::data_path().join("steam-runtime") }
+    #[cfg(not(any(test, feature = "previews")))]
+    {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| recovery::select(&crate::library::data_path(), recovery::usable_legacy)).clone()
+    }
 }
 
 // Hold across download and publication. A second DASH process (including
@@ -456,18 +464,19 @@ fn read_record(root: &Path, scope: Inventory) -> Option<Record> {
     let (version, packages) = parse_manifest(&raw).ok()?;
     let entries = read_inventory(&dir.join(RECEIPT), Some(&raw), scope)
         .or_else(|| read_inventory(&dir.join(INSTALLED), None, scope))?;
-    for name in CORE_IMAGES {
-        if !entries
-            .iter()
-            .any(|e| e.rel_path.eq_ignore_ascii_case(name) && e.size > 0)
-        {
-            return None;
-        }
+    if !lists_core_images(&entries) {
+        return None;
     }
     Some(Record {
         version,
         packages,
         entries,
+    })
+}
+
+fn lists_core_images(entries: &[ExtractedEntry]) -> bool {
+    CORE_IMAGES.iter().all(|name| {
+        entries.iter().any(|e| e.rel_path.eq_ignore_ascii_case(name) && e.size > 0)
     })
 }
 
@@ -1049,13 +1058,33 @@ fn install_with(
         &dyn Fn(usize, usize),
     ) -> Result<Vec<File>, &'static str>,
 ) -> Result<(), &'static str> {
+    install_from(root, manifest_raw, busy, progress, acquire, recovery::usable_legacy)
+}
+
+#[cfg(any(test, not(feature = "previews")))]
+fn install_from(
+    root: &Path,
+    manifest_raw: &str,
+    busy: impl Fn(&Path) -> bool,
+    progress: impl Fn(SetupProgress),
+    acquire: impl FnOnce(
+        &[(&Package, PathBuf)],
+        &dyn Fn() -> Result<(), &'static str>,
+        &dyn Fn(usize, usize),
+    ) -> Result<Vec<File>, &'static str>,
+    legacy: impl Fn(&Path) -> bool,
+) -> Result<(), &'static str> {
     let (version, packages) = parse_manifest(manifest_raw)?;
     let (_, wire) = wire::packages(manifest_raw)?;
     let dir = root.join("package");
     let pending = dir.join(PENDING);
     let idle = || if busy(root) { Err(BUSY) } else { Ok(()) };
     idle()?;
-    let mut setup = ownership::Setup::begin(root)?;
+    let mut setup = match ownership::Setup::begin(root) {
+        Ok(setup) => setup,
+        Err(_) if legacy(root) => ownership::Setup::recover(root, &legacy)?,
+        Err(err) => return Err(err),
+    };
     let previous = read_metadata(&dir.join(MANIFEST), MAX_MANIFEST_BYTES as u64);
     if previous
         .as_deref()
@@ -1064,11 +1093,19 @@ fn install_with(
     {
         return Err("Установлена более новая версия модуля Steam. Файлы не изменены.");
     }
-    let (old, entries) = published_record(root).unwrap_or_default();
+    // Never use an unrelated or Valve-replaced inventory to authorize
+    // skipping a verification, or to construct the list of files to remove.
+    let (old, entries) = previous.as_deref()
+        .filter(|_| !setup.recovering && publication_finished(root))
+        .and_then(|raw| {
+            let entries = read_inventory(&dir.join(RECEIPT), Some(raw), Inventory::All)?;
+            lists_core_images(&entries).then_some(())?;
+            let (_, packages) = parse_manifest(raw).ok()?;
+            Some((packages, entries))
+        })
+        .unwrap_or_default();
     let damaged = damaged_files(root, &entries);
-    if !old.is_empty() && damaged.is_empty() && previous.as_deref() == Some(manifest_raw) {
-        return Ok(());
-    }
+    let current = !old.is_empty() && damaged.is_empty() && previous.as_deref() == Some(manifest_raw);
     let mut plan = wire::Plan::new(
         &dir,
         previous.as_deref(),
@@ -1081,8 +1118,17 @@ fn install_with(
     let mut groups = Vec::new();
     let mut seen = std::collections::HashMap::new();
     let mut publication = Vec::new();
+    let mut archives = Vec::new();
     for (plain, pkg) in packages.iter().zip(&wire) {
-        if !plan.needed(plain) {
+        if current || !plan.needed(plain) {
+            // Maintenance checks what Steam kept. A missing optional cache
+            // entry is not a reason to redownload a healthy installation.
+            let path = dir.join(&pkg.file);
+            if path.try_exists().map_err(|_| DISK_FAILED)?
+                && packages::verified_copy(&dir, &[pkg])?.is_none()
+            {
+                archives.push((pkg, path));
+            }
             continue;
         }
         // Distinct names can identify one physical archive. Never give two
@@ -1106,42 +1152,50 @@ fn install_with(
             }
         }
     }
-    if old.is_empty() {
+    if old.is_empty() && !setup.recovering {
         // An incomplete installation must never be launched.
         ownership::mark_pending(&pending)?;
     }
     // Keep handles open without write or deletion sharing until extraction.
     // A verified copy counts once and never enters the downloader again.
-    let total = groups.len();
-    let mut sources = Vec::with_capacity(total);
+    let total = groups.len() + archives.len();
+    let mut sources = Vec::with_capacity(groups.len());
     let mut verified = Vec::new();
-    let mut archives = Vec::new();
     if total > 0 {
         progress(SetupProgress::Packages(0, total));
     }
     for names in groups {
-        if names.len() > 1 {
-            idle()?;
-            if let Some((source, file)) = packages::verified_copy(&dir, &names)? {
-                sources.push(source);
-                verified.push(file);
+        idle()?;
+        if let Some((source, file)) = packages::verified_copy(&dir, &names)? {
+            sources.push(source);
+            verified.push(file);
+            progress(SetupProgress::Packages(verified.len(), total));
+            continue;
+        }
+        let pkg = names[0];
+        let path = dir.join(&pkg.file);
+        if root.ends_with("steam-runtime-repair") {
+            if let Some(source) = root.parent()
+                .and_then(|base| packages::reuse_archive(&base.join("steam-runtime"), &path, pkg)) {
+                sources.push(path);
+                verified.push(source);
                 progress(SetupProgress::Packages(verified.len(), total));
                 continue;
             }
         }
-        let pkg = names[0];
-        let path = dir.join(&pkg.file);
         sources.push(path.clone());
         archives.push((pkg, path));
     }
     let cached = verified.len();
     let needed_bytes: u64 = archives.iter().map(|(pkg, _)| pkg.size).sum();
     check_runtime_disk_space(root, needed_bytes)?;
-    verified.extend(acquire(&archives, &idle, &|done, _| {
-        if done > 0 {
-            progress(SetupProgress::Packages(cached + done, total));
-        }
-    })?);
+    if !current || total > 0 {
+        verified.extend(acquire(&archives, &idle, &|done, _| {
+            if done > 0 {
+                progress(SetupProgress::Packages(cached + done, total));
+            }
+        })?);
+    }
     if verified.len() != total {
         return Err(VERIFY_FAILED);
     }
@@ -1149,6 +1203,15 @@ fn install_with(
     // Validate every member of every changed archive away from the working
     // installation. A bad final ZIP or CRC leaves the previous version usable.
     idle()?;
+    if current {
+        if previous != read_metadata(&dir.join(MANIFEST), MAX_MANIFEST_BYTES as u64)
+            || !ownership::owned(root)
+        {
+            return Err(BUSY);
+        }
+        prune_package_cache(&dir, &wire);
+        return Ok(());
+    }
     let stage = tempfile::tempdir_in(&dir).map_err(|_| DISK_FAILED)?;
     let members = publication.len();
     for (done, (index, plain, transport)) in publication.into_iter().enumerate() {
@@ -1196,6 +1259,10 @@ fn install_with(
     if previous != read_metadata(&dir.join(MANIFEST), MAX_MANIFEST_BYTES as u64) {
         return Err(BUSY);
     }
+    if setup.recovering && !legacy(root) {
+        return Err(BUSY);
+    }
+    idle()?;
     setup.before_publication()?;
     if !old.is_empty() {
         ownership::mark_pending(&pending)?;
@@ -1220,73 +1287,28 @@ fn install_with(
         .filter(|(_, entries)| core_images_present(root, entries))
         .ok_or(EXTRACT_FAILED)?;
     fs::remove_file(pending).map_err(|_| DISK_FAILED)?;
-    // Prune obsolete runtime files retired by the new manifest (excluding user data dirs).
+    // Only the trusted previous inventory can retire files. Never follow
+    // reparse points or clear a read-only bit on another hard link.
     for rel in &prepared.obsolete_files {
         if let Ok(path) = ensure_safe_parent(root, rel) {
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.is_file() && meta.file_attributes() & REPARSE_POINT == 0 {
-                    let _ = clear_readonly(&path);
-                    let _ = fs::remove_file(&path);
-                }
-            }
+            let _ = crate::install::discard_partial(&path);
         }
     }
-    // Prune obsolete archives under the setup lock (keep orphaned .tmp dirs intact
-    // when recovering an interrupted installation so we never claim/delete unknown files).
-    prune_package_cache(&dir, &wire, false);
+    prune_package_cache(&dir, &wire);
     drop(verified);
     Ok(())
 }
 
 #[cfg(any(test, not(feature = "previews")))]
-fn clear_readonly(path: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    let mut perms = meta.permissions();
-    if perms.readonly() {
-        perms.set_readonly(false);
-        fs::set_permissions(path, perms)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(test, not(feature = "previews")))]
-fn prune_package_cache(dir: &Path, active_wire: &[Package], prune_tmp: bool) {
-    let keep: std::collections::HashSet<String> = active_wire
-        .iter()
-        .map(|p| p.file.to_ascii_lowercase())
-        .collect();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+fn prune_package_cache(dir: &Path, active_wire: &[Package]) {
+    let keep: std::collections::HashSet<_> = active_wire
+        .iter().map(|p| p.file.to_ascii_lowercase()).collect();
+    let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let lower = name_str.to_ascii_lowercase();
-        if wire::archive_name(name_str) && !keep.contains(&lower) {
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.is_file() && meta.file_attributes() & REPARSE_POINT == 0 {
-                    let _ = clear_readonly(&path);
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        } else if prune_tmp
-            && name_str.strip_prefix(".tmp").is_some_and(|suffix| {
-                suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-        {
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.file_attributes() & REPARSE_POINT == 0 {
-                    if meta.is_dir() {
-                        let _ = fs::remove_dir_all(&path);
-                    } else if meta.is_file() {
-                        let _ = clear_readonly(&path);
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
+        let Some(name) = name.to_str() else { continue };
+        if wire::archive_name(name) && !keep.contains(&name.to_ascii_lowercase()) {
+            let _ = crate::install::discard_partial(&entry.path());
         }
     }
 }
@@ -1326,8 +1348,15 @@ pub(crate) fn ensure_installed_or_updated(
     {
         let root = managed_root();
         let _guard = setup_lock(&root)?;
-        ownership::check_destination(&root)?;
-        if !update_existing
+        // A Steam self-update can replace everything in package/. Rebuild
+        // our inventory instead of treating a valid old installation as a
+        // cache hit (which would return without ever making it launchable).
+        if let Err(error) = ownership::check_destination(&root) {
+            if !recovery::usable_legacy(&root) {
+                return Err(error);
+            }
+        }
+        if !update_existing && owns_installation(&root)
             && complete_install(&root)
                 .is_some_and(|(_, entries)| damaged_files(&root, &entries).is_empty())
         {
@@ -1365,6 +1394,9 @@ pub(crate) fn ensure_installed_or_updated(
         );
         invalidate_update_cache();
         result?;
+        if !owns_installation(&root) || !is_installed(&root) {
+            return Err(VERIFY_FAILED);
+        }
         if let Some(fresh) = fresh {
             fresh.finish();
         }
@@ -1623,6 +1655,169 @@ mod tests {
         assert_eq!(try_setup_lock(&root).unwrap_err(), BUSY);
         drop(launch);
         drop(setup_lock(&root).unwrap());
+    }
+
+    fn legacy_copy(base: &Path) -> (PathBuf, String, Vec<u8>) {
+        let root = base.join("steam-runtime");
+        let (raw, zip) = runtime_fixture(1);
+        install_packages(&root, &raw, |_| false, |_, _| {}, |_, part| {
+            fs::write(part, &zip).map_err(|_| DISK_FAILED)
+        }).unwrap();
+        let package = root.join("package");
+        for name in [ownership::OWNER, RECEIPT, INDEX] {
+            fs::remove_file(package.join(name)).unwrap();
+        }
+        assert!(is_installed(&root));
+        assert!(!ownership::owned(&root));
+        (root, raw, zip)
+    }
+
+    #[test]
+    fn legacy_runtime_rebuilds_private_inventory_without_download_and_keeps_user_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, raw, _) = legacy_copy(temp.path());
+        let dir = root.join("package");
+        for name in ["config", "userdata", "steamapps"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("keep.txt"), name).unwrap();
+        }
+        let stale = dir.join(format!("old.zip.{:040x}", 7));
+        fs::write(&stale, b"old").unwrap();
+        fs::write(dir.join("steam_client_metrics.bin"), b"keep").unwrap();
+        let trusted = |p: &Path| recovery::legacy_at(p, temp.path(), |_| true);
+        assert_eq!(recovery::select(temp.path(), trusted), root);
+        assert_eq!(recovery::select(temp.path(), |_| false), temp.path().join("steam-runtime-repair"));
+        assert!(!recovery::legacy_at(&root, temp.path(), |_| false));
+        // A same-size damaged DLL cannot be blessed by the Valve listing.
+        fs::write(root.join("steamclient64.dll"), b"bad").unwrap();
+        install_from(&root, &raw, |_| false, |_| {}, |archives, _, _| {
+            assert!(archives.is_empty());
+            Ok(vec![])
+        }, trusted).unwrap();
+        assert_eq!(fs::read(root.join("steamclient64.dll")).unwrap(), b"dll");
+        assert!(ownership::owned(&root) && is_installed(&root));
+        assert!(!stale.exists());
+        assert_eq!(fs::read(dir.join("steam_client_metrics.bin")).unwrap(), b"keep");
+        for name in ["config", "userdata", "steamapps"] {
+            assert_eq!(fs::read_to_string(root.join(name).join("keep.txt")).unwrap(), name);
+        }
+        install_packages(&root, &raw, |_| false, |_, _| panic!("unnecessary work"),
+            |_, _| panic!("duplicate download")).unwrap();
+    }
+
+    #[test]
+    fn legacy_runtime_does_not_claim_a_changed_registration_or_broken_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, raw, zip) = legacy_copy(temp.path());
+        let dir = root.join("package");
+        let archive = dir.join(&parse_manifest(&raw).unwrap().1[0].file);
+        let same = |p: &Path| recovery::legacy_at(p, temp.path(), |_| true);
+        let before = fs::read(dir.join(INSTALLED)).unwrap();
+        let allowed = std::cell::Cell::new(true);
+        assert!(install_from(&root, &raw, |_| false, |_| {}, |_, _, _| {
+            allowed.set(false);
+            Ok(vec![])
+        }, |p| same(p) && allowed.get()).is_err());
+        assert!(!ownership::owned(&root));
+        fs::write(&archive, vec![1; zip.len()]).unwrap();
+        assert_eq!(install_from(&root, &raw, |_| false, |_| {}, |archives, _, _| {
+            assert_eq!(archives.len(), 1);
+            Err(DOWNLOAD_FAILED)
+        }, same), Err(DOWNLOAD_FAILED));
+        assert_eq!(fs::read(dir.join(INSTALLED)).unwrap(), before);
+        assert!(!dir.join(PENDING).exists());
+        assert!(!dir.join(ownership::OWNER).exists());
+        assert!(same(&root));
+        install_from(&root, &raw, |_| false, |_| {}, |archives, _, _| {
+            assert_eq!(archives.len(), 1);
+            let (pkg, path) = &archives[0];
+            fs::write(path, &zip).unwrap();
+            Ok(vec![packages::cached(path, pkg)?.unwrap()])
+        }, same).unwrap();
+        assert!(ownership::owned(&root));
+    }
+
+    #[test]
+    fn interrupted_legacy_claim_is_retried_without_trusting_local_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, raw, _) = legacy_copy(temp.path());
+        let dir = root.join("package");
+        ownership::mark_pending(&dir.join(PENDING)).unwrap();
+        assert!(!is_installed(&root));
+        let trusted = |p: &Path| recovery::legacy_at(p, temp.path(), |_| true);
+        assert_eq!(recovery::select(temp.path(), trusted), root);
+        install_from(&root, &raw, |_| false, |_| {}, |archives, _, _| {
+            assert!(archives.is_empty());
+            Ok(vec![])
+        }, trusted).unwrap();
+        assert!(is_installed(&root) && ownership::owned(&root));
+    }
+
+    #[test]
+    fn maintenance_repairs_only_damaged_archives_and_prunes_after_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let (raw, zip) = runtime_fixture(1);
+        let dir = root.join("package");
+        let install = || install_packages(&root, &raw, |_| false, |_, _| {}, |_, part| {
+            fs::write(part, &zip).map_err(|_| DISK_FAILED)
+        }).unwrap();
+        install();
+        let before = fs::read(dir.join(RECEIPT)).unwrap();
+        let archive = dir.join(&wire::packages(&raw).unwrap().1[0].file);
+        let old = dir.join(format!("old.zip.{:040x}", 7));
+        fs::write(&old, b"old").unwrap();
+        fs::write(&archive, vec![7; zip.len()]).unwrap();
+        // A failed CDN request leaves a partial file for the next run.
+        assert_eq!(install_packages(&root, &raw, |_| false, |_, _| {},
+            |_, part| {
+                fs::write(part, &zip[..3]).unwrap();
+                Err(DOWNLOAD_FAILED)
+            }), Err(DOWNLOAD_FAILED));
+        assert!(old.exists() && is_installed(&root));
+        install();
+        assert_eq!(fs::read(&archive).unwrap(), zip);
+        assert!(!old.exists());
+        fs::remove_file(&archive).unwrap();
+        fs::write(&old, b"stale").unwrap();
+        install_packages(&root, &raw, |_| false, |_, _| {}, |_, _| panic!("unneeded download")).unwrap();
+        assert!(!old.exists() && !archive.exists());
+        assert_eq!(fs::read(dir.join(RECEIPT)).unwrap(), before);
+    }
+
+    #[test]
+    fn valve_inventory_is_never_used_for_retiring_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let dir = root.join("package");
+        for version in [1, 2] {
+            let (raw, zip) = runtime_fixture(version);
+            install_packages(&root, &raw, |_| false, |_, _| {}, |_, part| {
+                fs::write(part, &zip).map_err(|_| DISK_FAILED)
+            }).unwrap();
+            if version == 1 {
+                fs::write(root.join("my-file"), b"keep").unwrap();
+                fs::remove_file(dir.join(RECEIPT)).unwrap();
+                let valve = fs::read_to_string(dir.join(INSTALLED)).unwrap();
+                fs::write(dir.join(INSTALLED), format!("my-file,4;1;0\r\n{valve}")).unwrap();
+                assert!(ownership::owned(&root) && is_installed(&root));
+            }
+        }
+        assert_eq!(fs::read(root.join("my-file")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn legacy_runtime_spare_reuses_only_verified_bytes_and_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, raw, zip) = legacy_copy(temp.path());
+        let path = root.join("package").join(&parse_manifest(&raw).unwrap().1[0].file);
+        let spare = recovery::select(temp.path(), |_| false);
+        assert_ne!(root, spare);
+        install_packages(&spare, &raw, |_| false, |_, _| {}, |_, _| panic!("download")).unwrap();
+        assert!(ownership::owned(&spare));
+        assert_eq!(fs::read(&path).unwrap(), zip);
+        assert!(!ownership::owned(&root));
+        assert_eq!(recovery::select(temp.path(), |_| true), spare);
     }
 
     #[test]
@@ -2176,14 +2371,16 @@ mod tests {
             history.into_inner()
         };
         let history = run();
-        let total = wire.iter().map(|p| p.size).sum::<u64>();
-        assert!(history.contains(&SetupProgress::Bytes(total, total)));
+        assert!(!history.iter().any(|e| matches!(e, SetupProgress::Bytes(..))),
+            "a fully cached install must not report network traffic");
+        assert!(history.contains(&SetupProgress::Packages(wire.len(), wire.len())));
         assert!(history.contains(&SetupProgress::Unpack(0, wire.len())));
         assert_eq!(history.last(), Some(&SetupProgress::Applying));
         assert!(run().is_empty(), "intact module requested work");
         fs::remove_file(root.join("steam.exe")).unwrap();
         let repair = run();
         assert!(repair.contains(&SetupProgress::Packages(0, 1)));
+        assert!(!repair.iter().any(|e| matches!(e, SetupProgress::Bytes(..))));
         assert!(repair.contains(&SetupProgress::Unpack(0, 1)));
         assert!(run().is_empty(), "repair did not restore the warm path");
         eprintln!("Verified cold cache, one-package repair and both warm checks offline");
@@ -2224,11 +2421,13 @@ mod tests {
         fs::copy(fixture.join(INSTALLED), target.join(INSTALLED)).unwrap();
         fs::remove_file(target.join(RECEIPT)).unwrap();
         assert!(is_installed(&root));
+        // Recreate the private receipt from verified bytes, never by
+        // adopting file paths from Valve as a DASH deletion inventory.
         install_packages(
             &root,
             &manifest,
             |_| false,
-            |_, _| panic!("unexpected progress"),
+            |_, _| {},
             |_, _| panic!("duplicate download"),
         )
         .unwrap();

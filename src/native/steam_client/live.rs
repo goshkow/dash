@@ -30,7 +30,7 @@ fn bind(state: &SessionState, root: &Path, alive: impl FnOnce(u32) -> bool) -> O
     })
 }
 
-fn current(root: &Path) -> Option<Binding> {
+pub(super) fn current(root: &Path) -> Option<Binding> {
     let mgr = session().lock().ok()?;
     let state = &mgr.state;
     bind(state, root, |pid| state.cloud.owns_live(Some(pid)))
@@ -147,7 +147,8 @@ pub(super) fn registered() -> Result<Option<Installation>, &'static str> {
     Ok(Some(Installation(root, Some(pin))))
 }
 
-// Only called on the launch worker after the normal receipt check failed.
+// Only called on a worker. Probe before the cold-start exclusion, including
+// when an updater replaced the process without changing the package versions.
 // Keep the verified image and the nonblocking publication guard until dispatch.
 pub(super) fn after_update() -> Result<Option<Installation>, &'static str> {
     let root = super::super::steam_runtime::managed_root();
@@ -228,7 +229,9 @@ impl Live {
                 process,
                 ..
             } => {
-                check_isolation()?;
+                // The checks above already excluded every other writer and
+                // validated the private layout. This pinned process is not our
+                // child, so it must never become a cold-start exception.
                 if unowned_generation(root)? != *generation {
                     return Err(CHANGED);
                 }

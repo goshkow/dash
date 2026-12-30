@@ -248,7 +248,7 @@ impl Index {
 
 // Exact stem matches only. Game titles can themselves contain "crash" or
 // "launcher", and explicitly registered executables take precedence.
-pub(super) fn helper(image: &Path) -> bool {
+pub(crate) fn helper(image: &Path) -> bool {
     matches!(
         image.file_stem().and_then(|s| s.to_str()),
         Some(

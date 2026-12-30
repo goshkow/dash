@@ -1,4 +1,4 @@
-//! Space for the temporary Steam files, independent of compressed CDN bytes.
+//! Space for temporary Steam and Epic files, independent of compressed CDN bytes.
 //! Unchanged files stay in place. Publication renames the staged replacements
 //! on the same volume, so it does not require another copy of the game.
 use super::{checked, fs, partial_file, Path, Result, DISK_ERROR};
@@ -9,7 +9,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const NO_SPACE: &str =
-    "Недостаточно места на диске. Временная сборка файлов Steam может быть больше загрузки.";
+    "Недостаточно места на диске. Для сборки файлов игры может потребоваться больше места, чем для загрузки.";
+
+fn rounded(size: u64) -> u64 {
+    size.div_ceil(4096).saturating_mul(4096)
+}
 
 fn allocated_bytes(file: &fs::File) -> Option<u64> {
     let mut info = FILE_COMPRESSION_INFO::default();
@@ -34,7 +38,9 @@ fn saved_bytes(
     allocated: impl FnOnce() -> Option<u64>,
 ) -> u64 {
     if attributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED) == 0 {
-        return length.min(target);
+        // A regular partial already occupies the last cluster. Don't charge
+        // its unused tail again on each resume, or credit future truncations.
+        return rounded(length.min(target));
     }
     // Holes and compression savings can disappear as the chunks are written.
     // Don't spend a future truncation or assume an unknown allocation exists.
@@ -75,14 +81,7 @@ impl<'a> Budget<'a> {
         } else {
             0
         };
-        // Round up to 4 KiB NTFS cluster boundary so small files do not under-reserve
-        // (except in unit tests with an explicit tiny synthetic budget < 4 KiB).
-        let rounded = size.saturating_add(4095) & !4095;
-        let growth = if self.remaining.is_some_and(|r| r < 4096) {
-            size.saturating_sub(saved)
-        } else {
-            rounded.saturating_sub(saved)
-        };
+        let growth = rounded(size).saturating_sub(saved);
         if growth == 0 {
             return Ok(());
         }
@@ -116,7 +115,7 @@ mod tests {
             assert_eq!(saved_bytes(8 * GIB, 9 * GIB, flag, || Some(0)), 0);
             assert_eq!(saved_bytes(100, 200, flag, || Some(4096)), 100);
         }
-        assert_eq!(saved_bytes(100, 200, 0, || panic!("ordinary file")), 100);
+        assert_eq!(saved_bytes(100, 200, 0, || panic!("ordinary file")), 4096);
     }
 
     #[test]
@@ -181,8 +180,9 @@ mod tests {
         fs::write(stage.path().join("partial"), b"abcd").unwrap();
         fs::write(stage.path().join("oversize"), b"untouched").unwrap();
         let mut budget = Budget::new(stage.path());
-        budget.remaining = Some(6);
-        budget.reserve(Path::new("partial"), 10).unwrap();
+        budget.remaining = Some(4096);
+        budget.reserve(Path::new("partial"), 4097).unwrap();
+        assert_eq!(budget.remaining, Some(0));
         budget.reserve(Path::new("oversize"), 3).unwrap();
         budget.reserve(Path::new("empty"), 0).unwrap();
         assert_eq!(budget.reserve(Path::new("other"), 1), Err(NO_SPACE));
@@ -190,6 +190,18 @@ mod tests {
             fs::read(stage.path().join("oversize")).unwrap(),
             b"untouched"
         );
+    }
+
+    #[test]
+    fn steam_space_resumed_files_do_not_pay_for_the_last_cluster_twice() {
+        let stage = tempfile::tempdir().unwrap();
+        fs::write(stage.path().join("complete"), b"x").unwrap();
+        let mut budget = Budget::new(stage.path());
+        budget.remaining = Some(4096 + 1);
+        budget.reserve(Path::new("complete"), 1).unwrap();
+        budget.reserve(Path::new("new"), 1).unwrap();
+        assert_eq!(budget.remaining, Some(1));
+        assert_eq!(budget.reserve(Path::new("other"), 1), Err(NO_SPACE));
     }
 
     #[test]

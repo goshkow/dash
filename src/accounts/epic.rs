@@ -17,7 +17,8 @@ use egs_api::{
 };
 
 const CREDENTIAL: *const u16 = windows_sys::w!("DASH.Epic.v1");
-const LOGIN:&str="https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode";
+const PLAY_RENEWAL_MARGIN_SECS: u64 = 90;
+pub(crate) const LOGIN: &str = "https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FriendPoll {
@@ -153,7 +154,7 @@ impl Epic {
                     items.generation == self.generation
                         && items.owner == self.id
                         && items.login.as_ptr() == Arc::as_ptr(session)
-                        && items.expires <= library::now()
+                        && items.expires <= library::now().saturating_add(PLAY_RENEWAL_MARGIN_SECS)
                 })
             })
     }
@@ -168,7 +169,8 @@ impl Epic {
             return self.refresh.as_ref().filter(|tx| !tx.is_closed())
                 .map(|_| true).ok_or("Сеанс Epic Games прерван");
         }
-        if !expiry.is_some_and(|exp| exp <= chrono::Utc::now() + chrono::Duration::seconds(90)) {
+        let margin = chrono::Duration::seconds(PLAY_RENEWAL_MARGIN_SECS as i64);
+        if !expiry.is_some_and(|exp| exp <= chrono::Utc::now() + margin) {
             return Ok(false);
         }
         match self.refresh.as_ref().map(|tx| tx.try_send(())) {
@@ -813,6 +815,20 @@ fn renewal_retry(login: Option<&Login>, retries: usize) -> Option<Duration> {
     [2, 5, 15].get(retries).copied().map(Duration::from_secs)
 }
 
+fn transient_login_error(error: &EpicAPIError) -> bool {
+    match error {
+        // egs-api 0.9 handles HTTP 500 separately but tries to decode other
+        // gateway replies as JSON, including HTML error pages and empty bodies.
+        EpicAPIError::NetworkError(_)
+        | EpicAPIError::Server
+        | EpicAPIError::DeserializationError(_) => true,
+        EpicAPIError::HttpError { status, .. } => {
+            matches!(status.as_u16(), 408 | 429 | 500..=599)
+        }
+        _ => false,
+    }
+}
+
 async fn worker(
     login: Login,
     mut rx: mpsc::Receiver<()>,
@@ -856,12 +872,11 @@ async fn worker(
         .await;
         // Retry transient network timeouts and 5xx server failures with backoff
         // instead of permanently destroying a valid refresh token on a blip.
-        let transient_failure = matches!(
-            &result,
-            Ok(Err(EpicAPIError::NetworkError(_)))
-                | Ok(Err(EpicAPIError::Server))
-                | Err(_)
-        );
+        let transient_failure = match &result {
+            Err(_) => true,
+            Ok(Err(error)) => transient_login_error(error),
+            Ok(Ok(_)) => false,
+        };
         if let Some(delay) = retry.filter(|_| transient_failure) {
             retries += 1;
             if let Some(deadline) = restore_until {
@@ -1131,6 +1146,19 @@ impl Launcher {
         // A blocked retry must leave the existing challenge bound to its owner.
         self.begin_epic_for(self.rt.egs.pending_owner.clone(), cx);
     }
+
+    fn epic_exchange_failed(&mut self, reason: &'static str) {
+        // Discard the spent code and invalidate all callbacks from its worker.
+        // A new code must still confirm the original, explicitly chosen owner.
+        let link = &mut self.rt.egs;
+        let expected = std::mem::take(&mut link.pending_owner);
+        link.reset();
+        link.pending_owner = expected;
+        link.waiting = true;
+        self.rt.login.epic(link.generation);
+        self.rt.login.epic_error(link.generation, reason);
+    }
+
     pub fn paste_epic_code(&mut self, cx: &mut Cx) {
         if self.demo
             || !self.rt.egs.waiting
@@ -1166,7 +1194,9 @@ impl Launcher {
         self.login_epic(Login::Saved(stamp, token), id, cx)
     }
     pub fn forget_epic(&mut self, cx: &mut Cx) {
-        if self.account_change_blocked() {
+        // Cancelling an unbound prompt must always stop its window or
+        // exchange worker, even if a game started after the prompt opened.
+        if !self.rt.egs.id.is_empty() && self.account_change_blocked() {
             return;
         }
         self.reset_epic_contacts();
@@ -1213,8 +1243,13 @@ impl Launcher {
         let friend_refresh = link.friend_refresh.subscribe();
         let (tx, events) = async_channel::bounded(8);
         let Some(rt) = service() else {
-            link.busy = false;
             let reason = "Не удалось подключиться к Epic Games";
+            if self.rt.login.exchanging(generation) {
+                self.epic_exchange_failed(reason);
+                cx.notify();
+                return;
+            }
+            link.busy = false;
             link.error = Some(reason);
             self.rt.login.finish_epic(generation);
             self.resume_epic_after_failure(reason);
@@ -1241,6 +1276,14 @@ impl Launcher {
                             return;
                         }
                         let active = app.rt.egs.generation == generation;
+                        let exchange = active && app.rt.login.exchanging(generation);
+                        if exchange && matches!(event, Response::Authenticated(..))
+                            && app.account_change_blocked()
+                        {
+                            app.epic_exchange_failed("Повторите вход после выхода из игры.");
+                            cx.notify();
+                            return;
+                        }
                         let state = if active {
                             &mut app.rt.egs
                         } else if let Some(s) = app
@@ -1256,11 +1299,15 @@ impl Launcher {
                         };
                         match event {
                             Response::Authenticated(saved, api, ready) => {
-                                app.rt.login.finish_epic(generation);
                                 app.rt.cloud.invalidate(generation);
                                 let owner = api.user_details().account_id.clone();
                                 let first = match state.bind_identity(owner) {
                                     Ok(first) => first,
+                                    Err(reason) if exchange => {
+                                        app.epic_exchange_failed(reason);
+                                        cx.notify();
+                                        return;
+                                    }
                                     Err(reason) => {
                                         let expected = std::mem::take(&mut state.id);
                                         let had_library = state.library.is_some();
@@ -1279,6 +1326,7 @@ impl Launcher {
                                         return;
                                     }
                                 };
+                                app.rt.login.finish_epic(generation);
                                 let id = state.id.clone();
                                 state.chat_sender.take();
                                 state.wallet = None;
@@ -1331,6 +1379,7 @@ impl Launcher {
                                     app.sync_epic_notifications(cx);
                                 }
                             }
+                            Response::Failed(msg) if exchange => app.epic_exchange_failed(msg),
                             Response::Failed(msg) => {
                                 app.rt.login.finish_epic(generation);
                                 app.rt.cloud.invalidate(generation);
@@ -1648,6 +1697,32 @@ mod tests {
         );
         user.expires_in = Some(i64::MIN);
         assert!(super::renewal_delay(&user, now).is_none());
+    }
+
+    #[test]
+    fn epic_login_retries_gateway_failures_but_not_rejected_credentials() {
+        use super::{transient_login_error, EpicAPIError};
+        for (code, transient) in [
+            ("400", false),
+            ("401", false),
+            ("403", false),
+            ("408", true),
+            ("429", true),
+            ("502", true),
+            ("503", true),
+        ] {
+            let error = EpicAPIError::HttpError {
+                status: code.parse().unwrap(),
+                body: String::new(),
+            };
+            assert_eq!(transient_login_error(&error), transient);
+        }
+        assert!(transient_login_error(&EpicAPIError::Server));
+        assert!(transient_login_error(&EpicAPIError::DeserializationError(
+            String::new()
+        )));
+        assert!(!transient_login_error(&EpicAPIError::InvalidCredentials));
+        assert!(!transient_login_error(&EpicAPIError::APIError(String::new())));
     }
 
     #[test]
@@ -2208,6 +2283,35 @@ mod sign_in_tests {
     use super::*;
     use ::core::prelude::v1::test;
     use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn failed_epic_exchange_stops_the_worker_and_retries_the_same_owner(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            let owner = "a".repeat(32);
+            a.begin_epic_for(owner.clone(), cx);
+            let pending = std::mem::take(&mut a.rt.egs.pending_owner);
+            a.prepare_epic_slot();
+            let slot = a.rt.egs.generation;
+            a.rt.login.exchange(slot);
+            a.rt.egs.pending_owner = pending;
+            a.rt.egs.busy = true;
+            let (stop, mut cancelled) = oneshot::channel();
+            a.rt.egs.stop = Some(stop);
+            assert!(a.rt.login.exchanging(slot));
+            a.epic_exchange_failed("Время ожидания истекло");
+            assert!(cancelled.try_recv().is_ok());
+            assert!(a.rt.egs.waiting && !a.rt.egs.busy && a.rt.egs.session.is_none());
+            assert_ne!(a.rt.egs.generation, slot);
+            a.rt.login.finish_epic(slot);
+            assert!(a.rt.login.active());
+            a.retry_epic_signin(cx);
+            assert!(a.rt.login.embedded(a.rt.egs.generation));
+            assert!(a.rt.egs.bind_identity(Some("b".repeat(32))).is_err());
+            assert_eq!(a.rt.egs.bind_identity(Some(owner)), Ok(true));
+        });
+    }
 
     #[gpui::test]
     fn blocked_epic_retry_preserves_the_requested_owner(cx: &mut TestAppContext) {

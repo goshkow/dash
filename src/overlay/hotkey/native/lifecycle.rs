@@ -167,10 +167,15 @@ fn native_overlay_game_panel_lifecycle() {
             .as_nanos(),
     );
     let _desktop = Desktop::attach(&name, true);
+    // The launcher can see a splash first. A larger game client can appear
+    // before that splash is destroyed, even with no foreground change.
+    let splash = Fixture::show(0, 40, 48, 320, 180);
+    verify_process(Surface::identify(splash.0).unwrap(), Some(&name));
     let owner = Fixture::show(0, 24, 32, 960, 640);
     let game = Surface::identify(owner.0).unwrap();
     assert!(game.visible());
     verify_process(game, Some(&name));
+    drop(splash);
     owner.foreground_for_thread();
 
     // Exercise DASH's actual desktop placement and mouse handler without

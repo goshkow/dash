@@ -1,4 +1,4 @@
-use super::{library, native, Cx, D};
+use super::{library, native, Cx, Launcher, D};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -195,6 +195,57 @@ async fn wait(rx: &async_channel::Receiver<()>, cx: &gpui::AsyncApp, seconds: u6
     .await
 }
 
+fn restart_blocker(a: &Launcher, cx: &gpui::App) -> Option<&'static str> {
+    use library::downloads::Phase;
+    if a.rt.background_games.closing() {
+        Some("DASH завершает работу")
+    } else if !a.rt.playing.is_empty()
+        || !a.rt.starting.is_empty()
+        || !a.rt.external_games.is_empty()
+        || a.rt.steam_game != 0
+        || a.rt.background_games.active()
+    {
+        Some("Игра запущена")
+    } else if a.overlay_steam_call(cx).is_some() {
+        Some("Идёт голосовой звонок Steam")
+    } else if a.rt.login.active() {
+        Some("Завершите вход в аккаунт")
+    } else if a.rt.transfers.iter().any(|t| {
+        matches!(
+            t.phase,
+            Phase::Downloading | Phase::Staging | Phase::Verifying
+        )
+    }) {
+        Some("Идёт загрузка игры")
+    } else if a.rt.background_games.writes_pending() {
+        Some("Идёт запись файлов")
+    } else if a.rt.loading {
+        Some("Обновляется библиотека")
+    } else if a.rt.messenger.has_unsent_messages(cx) || a.has_couch_drafts() {
+        Some("Есть неотправленные сообщения")
+    } else if a.editing || a.popup != D::None || a.studio.rearrange || a.editor_open() {
+        Some("Завершите редактирование или закройте диалог")
+    } else {
+        None
+    }
+}
+
+impl Updater {
+    // A click is valid only for the same uninterrupted Ready state.
+    fn can_restart(&mut self, tag: &str, reason: Option<&'static str>, clicked: bool) -> bool {
+        let next = match reason {
+            Some(reason) => State::Busy(tag.into(), reason),
+            None => State::Ready(tag.into()),
+        };
+        if self.state != next {
+            self.activity();
+            self.state = next;
+            return false;
+        }
+        reason.is_none() && (clicked || self.idle())
+    }
+}
+
 pub fn watch(cx: &mut Cx) -> Updater {
     let (wake, rx) = async_channel::bounded(1);
     cx.spawn(async move |weak, cx| loop {
@@ -218,57 +269,32 @@ pub fn watch(cx: &mut Cx) -> Updater {
             Some(Check::Prepared(tag, mut pending)) => {
                 let mut commit = false;
                 loop {
-                    let Ok(idle) = weak.update(cx, |a, cx| {
-                        use library::downloads::Phase;
-                        let reason = if !a.rt.playing.is_empty()
-                            || !a.rt.starting.is_empty()
-                            || !a.rt.external_games.is_empty()
-                            || a.rt.steam_game != 0
-                            || a.rt.background_games.active()
-                        {
-                            Some("Игра запущена")
-                        } else if a.rt.transfers.iter().any(|t| {
-                            matches!(
-                                t.phase,
-                                Phase::Downloading | Phase::Staging | Phase::Verifying
-                            )
-                        }) {
-                            Some("Идёт загрузка игры")
-                        } else if a.rt.loading {
-                            Some("Обновляется библиотека")
-                        } else if a.editing || a.popup != D::None || a.studio.rearrange {
-                            Some("Завершите редактирование или закройте диалог")
-                        } else {
-                            None
-                        };
-                        let idle = reason.is_none();
-                        let next = if let Some(reason) = reason {
-                            State::Busy(tag.clone(), reason)
-                        } else {
-                            State::Ready(tag.clone())
-                        };
-                        if a.rt.updater.state != next {
+                    if !matches!(pending.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    let Ok(sent) = weak.update(cx, |a, cx| {
+                        let reason = restart_blocker(a, cx);
+                        let previous = a.rt.updater.state.clone();
+                        let ready = a.rt.updater.can_restart(&tag, reason, commit);
+                        if a.rt.updater.state != previous {
                             native::log(&format!(
                                 "DASH update {tag}: {}",
                                 reason.unwrap_or("ready")
                             ));
-                            a.rt.updater.activity();
-                            a.rt.updater.state = next;
                             cx.notify();
                         }
-                        idle && (commit || a.rt.updater.idle())
+                        // Commit on this same UI turn, before another action can start.
+                        ready.then(|| {
+                            pending
+                                .stdin
+                                .take()
+                                .is_some_and(|mut pipe| pipe.write_all(&[1]).is_ok())
+                        })
                     }) else {
                         return;
                     };
-                    if !matches!(pending.try_wait(), Ok(None)) {
-                        break;
-                    }
-                    if idle {
-                        if pending
-                            .stdin
-                            .take()
-                            .is_some_and(|mut pipe| pipe.write_all(&[1]).is_ok())
-                        {
+                    if let Some(sent) = sent {
+                        if sent {
                             cx.update(|app| app.quit());
                             return;
                         }
@@ -361,4 +387,69 @@ fn update_actions_follow_status() {
     u.state = State::Ready("v1.0.0".into());
     u.request();
     assert!(rx.try_recv().is_ok());
+}
+
+#[test]
+fn restart_waits_for_an_uninterrupted_idle_period_after_a_call() {
+    let tag = "v2.0.1";
+    let call = Some("Идёт голосовой звонок Steam");
+    let idle = || Some(std::time::Instant::now() - Duration::from_secs(31));
+    let mut u = Updater::default();
+    assert!(!u.can_restart(tag, None, false));
+    u.last_input = idle();
+    // A call starting after Ready also vetoes a queued manual restart.
+    assert!(!u.can_restart(tag, call, true));
+    assert!(u.label().contains("звонок Steam"));
+    assert!(u.action().is_none());
+    u.last_input = idle();
+    assert!(!u.can_restart(tag, call, false));
+    assert!(!u.can_restart(tag, None, true));
+    assert!(!u.idle());
+    assert!(!u.can_restart(tag, None, false));
+    assert!(u.can_restart(tag, None, true));
+    u.last_input = idle();
+    assert!(u.can_restart(tag, None, false));
+}
+
+#[cfg(all(test, feature = "previews"))]
+#[gpui::test]
+fn restart_checks_live_activity_even_without_a_popup(cx: &mut gpui::TestAppContext) {
+    use crate::{runtime::Runtime, Store, Target};
+    use gpui::AppContext;
+    use library::downloads::{Phase, Transfer};
+
+    let owner = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+    owner.update(cx, |a, cx| {
+        a.rt = Runtime::preview();
+        a.rt.contacts[0].store = Store::Steam;
+        a.rt.contacts[0].id = 41;
+        assert_eq!(restart_blocker(a, cx), None);
+        let uid = a.games[0].uid.clone();
+        let token = a.preview_incoming(0);
+        a.connect_overlay_call(a.peer(0), &uid, Some(token), cx)
+            .unwrap();
+        assert_eq!(restart_blocker(a, cx), Some("Идёт голосовой звонок Steam"));
+        a.end_voice_on_quit(cx);
+        assert_eq!(restart_blocker(a, cx), None);
+
+        a.rt.login.started(1, false);
+        assert!(restart_blocker(a, cx).is_some());
+        a.rt.login.epic(2);
+        assert!(restart_blocker(a, cx).is_some());
+        a.rt.login = Default::default();
+        a.rt.steam_game = 42;
+        assert_eq!(restart_blocker(a, cx), Some("Игра запущена"));
+        a.rt.steam_game = 0;
+        a.rt.transfers
+            .push(Transfer::pending(Target::Steam(42), String::new(), None));
+        for phase in [Phase::Downloading, Phase::Verifying, Phase::Staging] {
+            a.rt.transfers[0].phase = phase;
+            assert!(restart_blocker(a, cx).is_some());
+        }
+        a.rt.transfers[0].phase = Phase::Paused;
+        let write = a.rt.background_games.begin_write();
+        assert_eq!(restart_blocker(a, cx), Some("Идёт запись файлов"));
+        drop(write);
+        assert_eq!(restart_blocker(a, cx), None);
+    });
 }

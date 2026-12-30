@@ -68,6 +68,20 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn has_unsent_messages(&self, cx: &App) -> bool {
+        // Steam sends outlive the window, including text awaiting recovery.
+        // Epic retains the submitted draft until the server confirms it.
+        !self.pending.is_empty()
+            || self
+                .window
+                .and_then(|window| window.read(cx).ok())
+                .is_some_and(|chat| {
+                    chat.drafts
+                        .iter()
+                        .any(|(&peer, draft)| !draft.text.is_empty() || chat.epic_posting(peer))
+                })
+    }
+
     pub(crate) fn retain_friends(&mut self, members: &HashSet<u64>, cx: &mut Cx) {
         let keep = |peer: &Peer| peer.0 != Store::Steam || members.contains(&peer.1);
         self.alerts.retain(keep);
@@ -1650,6 +1664,7 @@ mod tests {
         app.update(cx, |app, cx| app.open_messenger(steam.0, steam.1, cx));
         cx.run_until_parked();
         let handle = app.read_with(cx, |app, _| app.rt.messenger.window.unwrap());
+        assert!(!app.read_with(cx, |app, cx| app.rt.messenger.has_unsent_messages(cx)));
         cx.write_to_clipboard(ClipboardItem::new_string("Привет 🙂".into()));
         cx.simulate_keystrokes(handle.into(), "ctrl-v shift-enter x enter");
         // No live transport. Enter must leave the unsent draft intact.
@@ -1658,6 +1673,7 @@ mod tests {
             assert_eq!(chat.drafts[&steam].text, "Привет 🙂\nx")
         });
         cx.simulate_keystrokes(handle.into(), "ctrl-f c l o u d enter");
+        assert!(app.read_with(cx, |app, cx| app.rt.messenger.has_unsent_messages(cx)));
         let revision = chat.read_with(cx, |chat, _| {
             assert_eq!(chat.selected, Some(epic));
             assert!(!chat.searching);

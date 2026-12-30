@@ -463,6 +463,9 @@ impl Launcher {
                         | "compact-couch-folders"
                         | "couch-folder"
                         | "compact-couch-folder"
+                        | "couch-splash"
+                        | "couch-splash-open"
+                        | "couch-splash-local"
                         | "couch-sort"
                         | "compact-couch-sort"
                         | "console-store-enter"
@@ -2104,7 +2107,7 @@ fn main() -> Result<()> {
     {
         use std::io::Write;
         use native::steam_runtime::SetupProgress;
-        let result = native::steam_runtime::ensure_installed_or_updated(false, |stage| {
+        let result = native::steam_runtime::ensure_installed_or_updated(true, |stage| {
             let mut out = std::io::stdout().lock();
             let _ = match stage {
                 SetupProgress::Packages(n, total) => writeln!(out, "packages {n} {total}"),
@@ -2855,9 +2858,12 @@ fn main() -> Result<()> {
                             | "compact-couch-folders"
                             | "couch-folder"
                             | "compact-couch-folder"
+                            | "couch-splash"
+                            | "couch-splash-open"
+                            | "couch-splash-local"
                             | "couch-sort"
                             | "compact-couch-sort",
-                        ) => app.preview_couch_library(cx),
+                        ) => app.preview_couch_library(w, cx),
                         Some(
                             "console-store-enter"
                             | "compact-console-store-enter"

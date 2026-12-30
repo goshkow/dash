@@ -25,6 +25,7 @@ mod search;
 pub(crate) mod settings;
 mod shelves;
 mod sound;
+mod splash;
 mod store_search;
 mod wishes;
 pub(crate) use addons::{Addons, DlcPress};
@@ -35,6 +36,7 @@ pub(crate) use photos::{PhotoAlbum, PhotoPress};
 pub(crate) use search::{CouchSearch, SearchPress};
 pub(crate) use shelves::StoreShelf;
 pub(crate) use sound::Device as SoundDevice;
+pub(crate) use splash::Splash;
 pub(crate) use wishes::{WishBrowser, WishPress, WishTile};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -415,6 +417,8 @@ pub(crate) struct State {
     pub shelf_col: f32,
     shelf_from: Option<(f32, f32)>,
     pub rows: Vec<Entry>,
+    pub painted_tile: Cell<Option<(usize, [f32; 5])>>,
+    pub splash: Option<Splash>,
     action_binding: Option<ActionBinding>,
     pub sheet: Option<Sheet>,
     pub card: Option<ProductCard>,
@@ -771,7 +775,7 @@ impl Launcher {
         }
         let state = &self.rt.couch;
         let tab = state.tab;
-        let revision = Revision {
+        let mut revision = Revision {
             session: self.rt.session,
             revision: self.rt.revision,
             games: self.games.len(),
@@ -795,6 +799,13 @@ impl Launcher {
                 regions: (self.region, p.region),
             }),
         };
+        // Starting a game promotes it to the front of the rail or folder.
+        // Defer only that reorder while its poster is expanding on screen.
+        if matches!(tab, Tab::Home | Tab::Library) && self.couch_splash_uid().is_some() {
+            if let Some(old) = &state.revision {
+                revision.playing = old.playing;
+            }
+        }
         let valid = self.couch_valid() && self.couch_search_rows_valid();
         if !owner_changed
             && state.revision.as_ref() == Some(&revision)
@@ -925,6 +936,9 @@ impl Launcher {
         self.prepare_couch_store_preview(cx);
         self.prepare_hub(w, cx);
         self.couch_sync_popup();
+        if self.prepare_couch_splash(w, cx) {
+            return;
+        }
         if self.rt.video.couch.is_some() {
             if self.couch_trailer_current() {
                 return;
@@ -1055,6 +1069,12 @@ impl Launcher {
     }
 
     fn couch_key_action(&mut self, event: &KeyDownEvent, cx: &mut Cx) {
+        if self.couch_splash_uid().is_some() {
+            if !event.is_held {
+                self.couch_splash_input(gamepad::keyboard(&event.keystroke.key), cx);
+            }
+            return;
+        }
         if self.couch_launch_key(event, cx) || self.couch_chat_key(event, cx) {
             return;
         }
@@ -1266,6 +1286,9 @@ impl Launcher {
         }
         self.rt.updater.activity();
         self.rt.couch.keyboard = false;
+        if self.couch_splash_input(Some(button), cx) {
+            return;
+        }
         if let Some(ticket) = self.rt.video.couch {
             self.couch_trailer_input(ticket, button, cx);
             return;

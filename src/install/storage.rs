@@ -204,14 +204,7 @@ fn relocate(
             } else {
                 fs::create_dir_all(to.parent().ok_or(PATH_ERROR)?).map_err(|_| DISK_ERROR)?;
                 if to.is_file() {
-                    if let Ok(meta) = fs::symlink_metadata(&to) {
-                        let mut perms = meta.permissions();
-                        if perms.readonly() {
-                            perms.set_readonly(false);
-                            let _ = fs::set_permissions(&to, perms);
-                        }
-                    }
-                    fs::remove_file(&to).map_err(|_| DISK_ERROR)?;
+                    discard_partial(&to)?;
                 }
                 let mut input = fs::File::open(&from).map_err(|_| DISK_ERROR)?;
                 let mut output = fs::File::create_new(&to).map_err(|_| DISK_ERROR)?;

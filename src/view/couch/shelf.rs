@@ -835,6 +835,13 @@ impl Launcher {
                 smooth_opacity((free + 0.01) / (9. * s)) * smooth_opacity(base_y / inset)
             };
             let r = if home { 12. * s } else { 11. * s };
+            // Save the actual focused poster, including folder headers, scrolling
+            // and in-flight focus growth. The launch can reorder the Home rail.
+            if selected && state.card.is_none() && outgoing.is_none() {
+                if let Entry::Game(i, _) = entry {
+                    state.painted_tile.set(Some((*i, [x, top - inset + y, w, h, r])));
+                }
+            }
             let mut item = rect(x, y, w, h).opacity(alpha);
             if selected && !home {
                 item = item.child(glow(w, h, r, s));
@@ -909,7 +916,9 @@ impl Launcher {
                     card = card.child(meter);
                 }
                 if self.rt.couch.tab == Tab::Library || transfer.is_some() {
-                    let status = if self.rt.starting.contains(&g.uid) || self.is_playing(g) {
+                    let status = if self.couch_splash_uid() == Some(g.uid.as_str()) {
+                        None
+                    } else if self.rt.starting.contains(&g.uid) || self.is_playing(g) {
                         Some(("game", GREEN))
                     } else if let Some(t) = transfer {
                         Some(transfer::badge(t))

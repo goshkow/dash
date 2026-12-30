@@ -34,9 +34,11 @@ pub(super) fn launch_rows<'a>(
         let kind = row.launch_type.as_deref().unwrap_or_default().trim();
         let arch = row.osarch.as_deref().unwrap_or_default().trim();
         let default = kind.eq_ignore_ascii_case("default");
-        let is_option = kind.len() >= 7
-            && kind[..6].eq_ignore_ascii_case("option")
-            && kind[6..].bytes().all(|b| b.is_ascii_digit());
+        let is_option = kind.split_at_checked(6).is_some_and(|(prefix, suffix)| {
+            prefix.eq_ignore_ascii_case("option")
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+        });
         if !windows(row.oslist.as_deref().unwrap_or_default())
             || (!kind.is_empty() && !default && !kind.eq_ignore_ascii_case("none") && !is_option)
             || row.betakey.as_deref().is_some_and(|s| !s.is_empty())
@@ -556,7 +558,7 @@ async fn fetch_manifest(
 
 // Steam publishes base depots in mounting order, so the last base depot
 // containing a file supplies its final bytes. Resolve this before writing a
-// single partial file. A DLC may share the same bytes but never replace them.
+// single partial file. Owned DLC depots mount after the base game.
 #[derive(Default)]
 struct Mounts {
     paths: std::collections::HashMap<String, (usize, u64, [u8; 20])>,
@@ -850,8 +852,10 @@ pub(super) async fn download(
             let _ = fs::create_dir_all(dir);
         }
     }
-    if let Some(root) = crate::native::steam_runtime::resolve_steam_root() {
-        crate::native::steam_client::register_library_folder(&root, &job.dir);
+    if partial::installed_copy(&job.dir, id) {
+        if let Some(root) = crate::native::steam_runtime::resolve_steam_root() {
+            crate::native::steam_client::register_library_folder(&root, &job.dir);
+        }
     }
     layouts.save(id);
     Ok(())
@@ -1385,6 +1389,19 @@ mod tests {
             super::pics_plan(&denied, 7, "english", Some(owner())).err(),
             Some(super::PICS_ACCESS)
         );
+    }
+
+    #[test]
+    fn steam_launch_rejects_malformed_unicode_types_without_losing_valid_options() {
+        let rows = ["optioя", "option", "option０", "Option42"].map(|kind| super::LaunchEntry {
+            executable: "play.exe".into(),
+            launch_type: Some(kind.into()),
+            arguments: Some(kind.into()),
+            ..Default::default()
+        });
+        let entries = super::launches(&rows, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].args, "Option42");
     }
 
     #[test]

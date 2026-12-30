@@ -117,15 +117,17 @@ impl<T> Batch<T> {
         }
     }
 
-    fn request(&mut self, part: Part<T>, dest: Destination) {
+    fn request(&mut self, part: Part<T>, dest: Option<Destination>) {
         if let Some(&index) = self.positions.get(&part.id) {
             let request = &mut self.pending[index];
-            request.destinations.push(dest);
+            if let Some(dest) = dest {
+                request.destinations.push(dest);
+            }
             if request.compressed == 0 && part.compressed != 0 {
                 request.compressed = part.compressed;
                 request.fetch = part.fetch;
             }
-        } else {
+        } else if let Some(dest) = dest {
             self.positions.insert(part.id, self.pending.len());
             self.pending.push(Request {
                 id: part.id,
@@ -675,15 +677,13 @@ pub(super) fn plan_file<T>(
     if !needed.is_empty() {
         let rel = Arc::new(rel.to_owned());
         for part in parts {
-            if let Some(offsets) = needed.remove(&part.id) {
-                requests.request(
-                    part,
-                    Destination {
-                        rel: rel.clone(),
-                        offsets,
-                    },
-                );
-            }
+            // Group offsets once, but a later occurrence in the same file
+            // may be the only one with a known compressed size.
+            let dest = needed.remove(&part.id).map(|offsets| Destination {
+                rel: rel.clone(),
+                offsets,
+            });
+            requests.request(part, dest);
         }
     }
     Ok(())

@@ -7,7 +7,7 @@ use std::time::Duration;
 const NORMAL_GAP: Duration = Duration::from_secs(4);
 const BOOTSTRAP_GAP: Duration = Duration::from_secs(30);
 
-pub(super) fn is_loader(exe: &Path) -> bool {
+pub(crate) fn is_loader(exe: &Path) -> bool {
     let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };

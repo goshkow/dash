@@ -57,8 +57,11 @@ impl Prepared {
             match steam_client::prepare_for_play(&permit, state.bootstrapping, state.update)? {
                 steam_client::Preparation::Setup { updating } => Ok(Selection::Setup { updating }),
                 steam_client::Preparation::Ready(root) => {
-                    let client = Client::for_launch(root, owner, appid, SUPPRESS_STEAM_OVERLAY)?;
+                    let mut client = Client::for_launch(root, owner, appid, SUPPRESS_STEAM_OVERLAY)?;
                     let build = library::installed_build(&source.dir, appid);
+                    if let Some(version) = &build {
+                        client.set_installed_game(source.dir, version.clone());
+                    }
                     Ok(Selection::Ready(client, build))
                 }
             }
@@ -109,6 +112,7 @@ impl Retry {
         let serial = app.rt.launch_serial;
         app.rt.pending.insert(self.uid.clone(), serial);
         app.rt.starting.insert(self.uid.clone());
+        app.begin_couch_splash(&self.uid);
         cx.spawn(async move |weak, cx| {
             let mut permit = steam_client::launch_permit().await;
             let Ok(Some((_, mut state))) = weak.update(cx, |app, cx| self.pending_state(app, serial, cx))
@@ -446,6 +450,7 @@ impl Start {
     }
 
     pub(super) fn restore_client(&mut self, client: Client) {
+        self.reuse_only = client.reuse_only();
         self.started_by_dash = client.started_by_dash();
         self.started_on_hidden_desktop = client.started_on_hidden_desktop();
         self.client = Some(client);

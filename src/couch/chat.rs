@@ -132,6 +132,10 @@ impl Chat {
         !self.others.is_empty()
     }
 
+    fn has_drafts(&self) -> bool {
+        !self.draft.text.is_empty() || self.other_draft()
+    }
+
     pub fn index(&self, app: &Launcher) -> Option<usize> {
         if self
             .epic
@@ -469,11 +473,16 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(crate) fn has_couch_drafts(&self) -> bool {
+        let couch = &self.rt.couch;
+        !couch.drafts.0.is_empty() || couch.chat.as_ref().is_some_and(|chat| chat.has_drafts())
+    }
+
     pub(super) fn close_couch_chat(&mut self) {
         let Some(chat) = self.rt.couch.chat.take() else {
             return;
         };
-        if chat.index(self).is_some() && (!chat.draft.text.is_empty() || chat.other_draft()) {
+        if chat.index(self).is_some() && chat.has_drafts() {
             self.rt.couch.drafts.0.insert(
                 chat.target,
                 Saved {
@@ -1006,12 +1015,16 @@ mod tests {
             app.rt.couch.active = true;
             let target = ChatTarget::new(app, 0);
             app.open_couch_chat(target, cx);
+            assert!(!app.has_couch_drafts());
             let chat = app.rt.couch.chat.as_mut().unwrap();
             assert!(chat.draft.replace("Личный текст", chat.limit()));
+            assert!(app.has_couch_drafts());
             app.close_couch_chat();
+            assert!(app.has_couch_drafts());
             assert_eq!(app.rt.couch.drafts.0.len(), 1);
             app.rt.egs.generation = app.rt.egs.generation.wrapping_add(1);
             app.check_couch_chat();
+            assert!(!app.has_couch_drafts());
             assert!(app.rt.couch.drafts.0.is_empty() && target.index(app).is_none());
             app.open_couch_chat(ChatTarget::new(app, 0), cx);
             assert!(app.rt.couch.chat.as_ref().unwrap().draft.text.is_empty());

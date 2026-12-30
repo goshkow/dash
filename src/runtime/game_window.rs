@@ -155,6 +155,10 @@ impl BackgroundGames {
         self.pending().is_some()
     }
 
+    pub(crate) fn writes_pending(&self) -> bool {
+        self.writes.pending().is_some()
+    }
+
     pub(crate) fn closing(&self) -> bool {
         self.exiting || self.deferred.as_ref().is_some_and(|task| !task.is_ready())
     }

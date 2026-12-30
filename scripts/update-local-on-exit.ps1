@@ -16,11 +16,12 @@ $build = Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\DASH.exe'
 $backup = Join-Path $directory "DASH-2.0.0-pre-launch$BuildNumber.exe.bak"
 
 function Assert-DashBinary([string] $Path, [string] $Expected) {
+    $version = if ($Expected -eq $CurrentHash) { '2.0.0' } else { '2.0.1' }
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.FullName -ne $Path -or $item.PSIsContainer -or
         ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         $item.VersionInfo.ProductName -ne 'DASH' -or
-        $item.VersionInfo.ProductVersion -ne '2.0.0' -or
+        $item.VersionInfo.ProductVersion -ne $version -or
         (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Expected) {
         throw "Unexpected binary at $Path"
     }

@@ -35,6 +35,8 @@ mod sso;
 mod startup;
 mod updater;
 pub(crate) use isolation::check_isolation;
+#[cfg(any(test, not(feature = "previews")))]
+pub(crate) use isolation::unregistered_runtime;
 #[cfg(not(any(test, feature = "previews")))]
 pub(crate) use isolation::fresh_install;
 #[cfg(not(any(test, feature = "previews")))]
@@ -42,7 +44,22 @@ pub(crate) use sso::install_steam_service;
 pub(crate) use sso::steam_service_installed;
 
 pub(crate) fn register_library_folder(root: &Path, game_dir: &Path) {
-    let _ = sso::ensure_library_folder(root, game_dir);
+    if !super::steam_runtime::is_managed_root(root) {
+        return;
+    }
+    let Ok(_guard) = super::steam_runtime::try_setup_lock(root) else { return };
+    if super::steam_runtime::owns_installation(root) && !runtime_busy(root) {
+        try_register_library(root, game_dir);
+    }
+}
+
+// Failure to update the optional index must not block a verified direct
+// launch. Both registration paths retry on a subsequent cold start.
+fn try_register_library(root: &Path, game_dir: &Path) {
+    if let Err(_message) = sso::ensure_library_folder(root, game_dir) {
+        #[cfg(not(any(test, feature = "previews")))]
+        super::log(_message);
+    }
 }
 
 #[derive(Clone)]
@@ -81,12 +98,11 @@ pub(crate) fn set_sso_credentials(owner: u64, account_name: String, refresh_toke
 }
 
 pub(crate) fn clear_sso_credentials(owner: Option<u64>) {
-    if let Ok(mut slot) = sso_map().lock() {
-        match owner {
-            None => slot.clear(),
-            Some(id) => {
-                slot.remove(&id);
-            }
+    // Resetting an empty account slot (e.g. while adding another account)
+    // has no owner and must not sign out the other connected profiles.
+    if let Some(id) = owner {
+        if let Ok(mut slot) = sso_map().lock() {
+            slot.remove(&id);
         }
     }
 }
@@ -394,12 +410,17 @@ fn spawn_steam_on_desktop(
     cwd: &Path,
     args: &[&str],
     extra_env: &[(&str, &str)],
+    shutdown: Option<&ShutdownPlan>,
 ) -> Result<Spawned, &'static str> {
     use std::os::windows::io::FromRawHandle;
     if exe != cwd.join("steam.exe") || !super::steam_runtime::owns_installation(cwd) {
         return Err(CHANGED);
     }
-    check_isolation()?;
+    match shutdown {
+        Some(plan) if args == ["-shutdown"] => isolation::check_shutdown(cwd, plan)?,
+        Some(_) => return Err(CHANGED),
+        None => check_isolation()?,
+    }
     use windows_sys::Win32::{
         Foundation::CloseHandle,
         System::Threading::{
@@ -482,6 +503,7 @@ fn spawn_steam_on_desktop(
     _cwd: &Path,
     _args: &[&str],
     _extra_env: &[(&str, &str)],
+    _shutdown: Option<&ShutdownPlan>,
 ) -> Result<Spawned, &'static str> {
     Err(FAILED)
 }
@@ -619,6 +641,21 @@ impl SessionState {
         self.spawned_pid = plan.spawned_pid;
         self.cloud = plan.cloud;
         self.retiring = retiring;
+    }
+
+    fn finish_retirement(
+        &mut self,
+        exited: impl FnOnce(&managed_cloud::Ledger, u32) -> bool,
+    ) -> Result<Option<ShutdownPlan>, &'static str> {
+        if !self.retiring || !exited(&self.cloud, self.spawned_pid.ok_or(FAILED)?) {
+            return Ok(None);
+        }
+        self.retiring = false;
+        let Some(plan) = self.take_idle_owned() else {
+            self.retiring = true;
+            return Err(FAILED);
+        };
+        Ok(Some(plan))
     }
 
     fn on_exit(&mut self, idle_transition: bool) -> ShutdownPlan {
@@ -896,17 +933,15 @@ fn request_shutdown(root: &Path, plan: &ShutdownPlan) -> bool {
         }
         let active = number(ACTIVE, "pid");
         if owns_active_process(plan.spawned_pid, active, running(pid, &exe)) {
-            let Ok(_binary) = verified_handoff_binary(&exe) else { return false };
-            if !plan.cloud.recheck(root, pid)
-                || (plan.shutdown_hidden && !desktop::on_dash_desktop(pid))
-                || other_writer(0, None, pid) != Some(false)
-                || number(ACTIVE, "pid") != pid
-                || !plan.cloud.owns_live(Some(pid))
-                || !plan.permitted(idle_epoch())
+            if !super::steam_runtime::owns_installation(root)
+                || isolation::check_shutdown(root, plan).is_err()
             {
                 return false;
             }
-            if !plan.shutdown_hidden || spawn_steam_on_desktop(&exe, root, &["-shutdown"], &[]).is_err() {
+            let Ok(_binary) = verified_launch_binary(&exe) else { return false };
+            if !plan.cloud.recheck(root, pid)
+                || spawn_steam_on_desktop(&exe, root, &["-shutdown"], &[], Some(plan)).is_err()
+            {
                 return false;
             }
             // Give -shutdown its own grace window after delivery.
@@ -931,6 +966,21 @@ fn request_shutdown(root: &Path, plan: &ShutdownPlan) -> bool {
 }
 
 impl ShutdownPlan {
+    fn shutdown_target(
+        &self,
+        root: &Path,
+        alive: impl FnOnce(u32) -> bool,
+    ) -> Result<u32, &'static str> {
+        let pid = self.spawned_pid.ok_or(CHANGED)?;
+        if self.shutdown_hidden && self.shutdown_root.as_deref() == Some(root)
+            && !matches!(pid, 0 | u32::MAX) && alive(pid)
+        {
+            Ok(pid)
+        } else {
+            Err(CHANGED)
+        }
+    }
+
     fn permitted(&self, current: u64) -> bool {
         self.idle_epoch.is_none_or(|epoch| epoch == current)
     }
@@ -967,14 +1017,9 @@ fn execute_plan(plan: ShutdownPlan) -> bool {
 fn waiting_for_retirement() -> Result<bool, &'static str> {
     let mut mgr = session().lock().map_err(|_| FAILED)?;
     let state = &mut mgr.state;
-    if !state.retiring {
-        return Ok(false);
-    }
-    if state.cloud.owns_live(state.spawned_pid) {
-        return Ok(true);
-    }
-    state.retiring = false;
-    let plan = state.take_idle_owned().ok_or(FAILED)?;
+    let Some(plan) = state.finish_retirement(managed_cloud::Ledger::child_exited)? else {
+        return Ok(state.retiring);
+    };
     drop(mgr);
     execute_plan(plan);
     Ok(false)
@@ -1092,8 +1137,12 @@ pub(crate) fn cleanup_on_exit() {
         .lock()
         .is_ok_and(|mgr| mgr.state.cloud.owns_live(mgr.state.spawned_pid));
     super::steam_audio::stop_muting(restore);
-    if restore {
-        isolation::restore_managed_registry();
+    // An earlier attempt may have raced a short-lived shutdown relay, or
+    // failed before spawning a child. Neither produces a new shutdown plan.
+    if permit.is_some() && session().lock().is_ok_and(|mgr| {
+        mgr.state.active_games.is_empty() && !mgr.state.cloud.owns_live(mgr.state.spawned_pid)
+    }) {
+        isolation::restore_on_exit();
     }
 }
 
@@ -1195,6 +1244,7 @@ pub(crate) struct Client {
     exe: PathBuf,
     owner: u64,
     appid: u32,
+    installed_game: Option<(PathBuf, String)>,
     connection: Connection,
     private_install: bool,
     binding: Option<live::Live>,
@@ -1269,7 +1319,7 @@ pub(crate) fn join_running(owner: u64, peer: u64, lobby: dash_cm::Lobby) -> Resu
     if state(true, number(ACTIVE, "ActiveUser"), owner) != State::Ready {
         return Err(WRONG_USER);
     }
-    spawn_steam_on_desktop(&exe, &root, &["-silent", &invite], NO_OVERLAY_ENV).map(|_| ())
+    spawn_steam_on_desktop(&exe, &root, &["-silent", &invite], NO_OVERLAY_ENV, None).map(|_| ())
 }
 
 /// Resolving this once before setup prevents a stale registry entry from
@@ -1286,7 +1336,12 @@ fn active_installation() -> Result<Option<Installation>, &'static str> {
     if let Some(active) = live::installation() {
         return Ok(Some(active));
     }
-    live::registered()
+    if let Some(active) = live::registered()? {
+        return Ok(Some(active));
+    }
+    // A restarted updater is a writer, so identify it before applying the
+    // cold-start exclusion. This path can only return a read-only pin.
+    live::after_update()
 }
 
 #[cfg(not(any(test, feature = "previews")))]
@@ -1320,7 +1375,7 @@ fn registered_at(root: &Path) -> bool {
 
 // Keep this handle through process creation. The publisher check and the
 // read-only sharing lock must cover the same executable for either route.
-fn verified_launch_binary(exe: &Path) -> Result<fs::File, &'static str> {
+pub(super) fn verified_launch_binary(exe: &Path) -> Result<fs::File, &'static str> {
     isolation::verified_executable(exe).ok_or("Не удалось подтвердить установку Steam.")
 }
 
@@ -1352,6 +1407,28 @@ pub(crate) fn prepare_for_play(
     bootstrapping: bool,
     update: bool,
 ) -> Result<Preparation, &'static str> {
+    // This is the background launch worker. A slow client can outlive
+    // -shutdown's grace period. Wait on this exact process outside the
+    // session mutex, then recheck its identity before choosing a route.
+    let retiring = {
+        let mgr = session().lock().map_err(|_| FAILED)?;
+        let state = &mgr.state;
+        if state.retiring {
+            Some(state.cloud.retiring_child(state.spawned_pid).ok_or(CHANGED)?)
+        } else {
+            None
+        }
+    };
+    if let Some(child) = retiring {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe {
+            WaitForSingleObject(child.handle.as_raw_handle(), SHUTDOWN_TIMEOUT.as_millis() as u32);
+        }
+        if waiting_for_retirement()? {
+            return Err("Steam не завершил предыдущий сеанс. Дождитесь окончания синхронизации игры.");
+        }
+    }
     select_runtime(
         active_installation()?,
         bootstrapping,
@@ -1427,6 +1504,7 @@ impl Client {
             exe,
             owner,
             appid,
+            installed_game: None,
             connection,
             private_install,
             binding,
@@ -1443,6 +1521,26 @@ impl Client {
 
     pub(crate) fn root(&self) -> &Path {
         self.exe.parent().expect("Steam installation")
+    }
+
+    pub(crate) fn set_installed_game(&mut self, dir: PathBuf, build: String) {
+        if self.managed() && !self.reuse_only() {
+            self.installed_game = Some((dir, build));
+        }
+    }
+
+    // Called with the setup lock already held. An install may have finished
+    // before this client existed, or while it was busy with another game.
+    fn register_installed_game(&self) -> Result<(), &'static str> {
+        let Some((dir, build)) = &self.installed_game else { return Ok(()) };
+        if !self.managed() || self.binding.is_some() || self.connection != Connection::Required {
+            return Err(CHANGED);
+        }
+        if crate::library::installed_build(dir, self.appid).as_ref() != Some(build) {
+            return Err("Установка игры изменилась. Повторите запуск.");
+        }
+        try_register_library(self.root(), dir);
+        Ok(())
     }
 
     pub(crate) fn managed(&self) -> bool {
@@ -1502,7 +1600,7 @@ impl Client {
         if !ensure_hidden_desktop() {
             return Err("Не удалось подготовить фоновый запуск игры.");
         }
-        spawn_steam_on_desktop(&self.exe, self.root(), args, self.startup_env())
+        spawn_steam_on_desktop(&self.exe, self.root(), args, self.startup_env(), None)
     }
 
     // Called on the background executor. A closed or signed-out client must never
@@ -1532,9 +1630,13 @@ impl Client {
         if !self.managed() {
             return Err(CHANGED);
         }
-        check_isolation()?;
         if self.connection == Connection::Required && waiting_for_retirement()? {
             return Ok(ReadyState::Waiting);
+        }
+        // The updater may replace the original PID before publishing the new
+        // one. Polling is read-only. Revalidate the replacement before dispatch.
+        if self.connection != Connection::Starting {
+            check_isolation()?;
         }
         let (status, pid) = self.status()?;
         self.poll_state(status, pid)
@@ -1546,10 +1648,17 @@ impl Client {
         if !self.managed() || self.binding.is_some() {
             return Err(CHANGED);
         }
+        // The updater can publish its new PID before the original handle
+        // signals exit. Use the same bounded grace as desktop initialization.
+        if self.updater_overlap(status, pid, |root| live::current(root).map(|child| child.pid)) {
+            return self.wait_for_restart(Instant::now(), pid);
+        }
         match status {
-            State::Ready => self.attach_ready(pid, Instant::now(), desktop::on_dash_desktop),
+            State::Ready => self.attach_ready(
+                pid, Instant::now(), desktop::on_dash_desktop, live::after_update,
+            ),
             State::DifferentUser => {
-                if self.private_install && shutdown_idle_owned_steam() {
+                if self.private_install && self.spawned_pid == Some(pid) && shutdown_idle_owned_steam() {
                     self.connection = Connection::Required;
                     Ok(ReadyState::Waiting)
                 } else {
@@ -1582,6 +1691,7 @@ impl Client {
                 if launch_busy() {
                     return Ok(ReadyState::Waiting);
                 }
+                self.register_installed_game()?;
                 // Always provision fresh SSO credentials when available so the
                 // target owner has a valid DPAPI ConnectCache entry, MostRecent=1,
                 // and HKCU AutoLoginUser even if loginusers.vdf already existed.
@@ -1593,9 +1703,10 @@ impl Client {
                         self.owner,
                         &creds.account_name,
                         &creds.refresh_token,
-                    )?;
+                    ).inspect_err(|_| isolation::restore_managed_registry())?;
                 }
                 if !remembered::can_resume(self.root(), self.owner, false) {
+                    isolation::restore_managed_registry();
                     return Err(LOGIN_REQUIRED);
                 }
                 if self.suppress_steam_overlay {
@@ -1612,6 +1723,8 @@ impl Client {
                 super::steam_audio::start_muting(self.root());
                 let child = self.spawn_background().inspect_err(|_| {
                     super::steam_audio::stop_muting(true);
+                    isolation::restore_managed_registry();
+                    close_retained_desktop();
                 })?;
                 self.spawned_pid = Some(child.pid);
                 if let Ok(mut mgr) = session().lock() {
@@ -1655,11 +1768,23 @@ impl Client {
         }
     }
 
+    fn updater_overlap(
+        &self,
+        status: State,
+        pid: u32,
+        original: impl FnOnce(&Path) -> Option<u32>,
+    ) -> bool {
+        matches!(status, State::Connecting | State::Ready)
+            && self.started_on_hidden_desktop
+            && self.spawned_pid.is_some_and(|old| old != pid && original(self.root()) == Some(old))
+    }
+
     fn attach_ready(
         &mut self,
         pid: u32,
         now: Instant,
         hidden: impl FnOnce(u32) -> bool,
+        successor: impl FnOnce() -> Result<Option<Installation>, &'static str>,
     ) -> Result<ReadyState, &'static str> {
         // A self-update may replace the process. The original process's
         // desktop is no evidence about its successor. Don't bind its PID
@@ -1670,33 +1795,15 @@ impl Client {
             if !hidden(pid) {
                 return self.wait_for_restart(now, pid);
             }
-            #[cfg(not(any(test, feature = "previews")))]
-            {
-                super::log("steam launch: confirmed update on background desktop");
-                // Re-bind ownership to the verified signed successor on DASH_Steam_Hidden
-                // so cloud watch, webhelper freeze, and clean shutdown continue to work.
-                if verified_launch_binary(&self.exe).is_ok() {
-                    use std::os::windows::io::FromRawHandle;
-                    use windows_sys::Win32::System::Threading::{
-                        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                    };
-                    let handle = unsafe {
-                        OpenProcess(
-                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                            0,
-                            pid,
-                        )
-                    };
-                    if !handle.is_null() {
-                        let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
-                        self.spawned_pid = Some(pid);
-                        if let Ok(mut mgr) = session().lock() {
-                            mgr.state.spawned_pid = Some(pid);
-                            mgr.state.cloud.rebind_successor(pid, owned);
-                        }
-                    }
-                }
+            let Some(Installation(root, Some(pin @ live::Live::Updated { .. }))) = successor()? else {
+                return Err(CHANGED);
+            };
+            if root != self.root() || pin.pid() != pid {
+                return Err(CHANGED);
             }
+            pin.check_owner(self.owner)?;
+            self.binding = Some(pin);
+            self.started_by_dash = false;
         } else if !self.started_on_hidden_desktop {
             // Reattaching only affects routing. It grants no shutdown rights.
             self.started_on_hidden_desktop = hidden(pid);
@@ -1834,11 +1941,23 @@ mod tests {
     const OWNER: u64 = 0x0110_0001_0000_0012;
     const SPACE_MARINE: u32 = 2_183_900;
 
+    #[test]
+    fn resetting_an_empty_slot_preserves_other_connected_accounts() {
+        let id = 0x0110_0001_0012_3400;
+        set_sso_credentials(id, "fixture".into(), "fixture".into());
+        clear_sso_credentials(None);
+        clear_sso_credentials(Some(id + 1));
+        assert!(sso_map().lock().unwrap().contains_key(&id));
+        clear_sso_credentials(Some(id));
+        assert!(!sso_map().lock().unwrap().contains_key(&id));
+    }
+
     pub(super) fn test_client(appid: u32) -> Client {
         Client {
             exe: r"C:\Games\Steam\steam.exe".into(),
             owner: OWNER,
             appid,
+            installed_game: None,
             connection: Connection::Attached(42),
             private_install: true,
             binding: None,
@@ -2142,12 +2261,57 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_rechecks_the_installed_game_and_recovers_a_missing_library() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("managed");
+        let apps = temp.path().join("Games/steamapps");
+        let game = apps.join("common/Game");
+        let index = root.join("steamapps/libraryfolders.vdf");
+        let manifest = apps.join("appmanifest_42.acf");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let mut client = test_client(42);
+        client.exe = root.join("steam.exe");
+        client.connection = Connection::Required;
+        client.set_installed_game(game, "17".into());
+        let valid = "\"AppState\"\n{\n\"appid\" \"42\"\n\"installdir\" \"Game\"\n\"StateFlags\" \"6\"\n\"buildid\" \"17\"\n}";
+        for invalid in [valid.replace("42", "43"), valid.replace("Game", "Old"), valid.replace("17", "18")] {
+            fs::write(&manifest, invalid).unwrap();
+            assert!(client.register_installed_game().is_err());
+            assert!(!index.exists());
+        }
+        fs::write(&manifest, valid).unwrap();
+        fs::write(&index, r#""other" "keep""#).unwrap();
+        client.register_installed_game().unwrap();
+        assert_eq!(fs::read_to_string(&index).unwrap(), r#""other" "keep""#);
+        assert!(!root.join("config/libraryfolders.vdf").exists());
+        fs::remove_file(&index).unwrap();
+        client.register_installed_game().unwrap();
+        assert!(index.is_file());
+        assert!(root.join("config/libraryfolders.vdf").is_file());
+    }
+
+    #[test]
     fn shutdown_requires_ownership_and_the_original_pid() {
         assert!(!owns_active_process(None, 112, true));
         assert!(!owns_active_process(Some(0), 0, true));
         assert!(!owns_active_process(Some(112), 113, true));
         assert!(!owns_active_process(Some(112), 112, false));
         assert!(owns_active_process(Some(112), 112, true));
+    }
+
+    #[test]
+    fn shutdown_exclusion_follows_the_detached_plan_and_requires_the_live_handle() {
+        let root = Path::new(r"D:\DASH\steam-runtime");
+        let mut state = SessionState::default();
+        state.spawned(root, 112);
+        let mut plan = state.take_idle_owned().unwrap();
+        assert_eq!(state.spawned_pid, None);
+        assert_eq!(plan.shutdown_target(root, |pid| pid == 112), Ok(112));
+        assert_eq!(plan.shutdown_target(root, |_| false), Err(CHANGED));
+        assert_eq!(plan.shutdown_target(Path::new(r"D:\Steam"), |_| true), Err(CHANGED));
+        plan.shutdown_hidden = false;
+        assert_eq!(plan.shutdown_target(root, |_| true), Err(CHANGED));
     }
 
     #[test]
@@ -2260,6 +2424,23 @@ mod tests {
     }
 
     #[test]
+    fn retirement_finishes_only_after_the_original_handle_signals_exit() {
+        let root = Path::new(r"C:\Dash\Steam");
+        let mut state = SessionState::default();
+        state.spawned(root, 51);
+        let plan = state.take_idle_owned().unwrap();
+        state.keep_child(plan, true);
+        assert!(state.finish_retirement(|_, _| false).unwrap().is_none());
+        assert!(state.retiring && state.owned_by_dash);
+        let completed = state.finish_retirement(|_, pid| pid == 51).unwrap().unwrap();
+        assert_eq!(completed.spawned_pid, Some(51));
+        assert!(!state.retiring && !state.owned_by_dash);
+        state.spawned(root, 52);
+        assert!(state.finish_retirement(|_, _| unreachable!()).unwrap().is_none());
+        assert_eq!(state.spawned_pid, Some(52));
+    }
+
+    #[test]
     fn managed_shutdown_keeps_ownership_until_exit_and_cancels_stale_plans() {
         let root = Path::new(r"C:\Dash\Steam");
         let mut s = SessionState::default();
@@ -2319,7 +2500,7 @@ mod tests {
         client.spawned_pid = Some(3010);
         client.connection = Connection::Starting;
         assert_eq!(
-            client.attach_ready(3010, Instant::now(), |_| panic!("already bound")),
+            client.attach_ready(3010, Instant::now(), |_| panic!("already bound"), || unreachable!()),
             Ok(ReadyState::Ready)
         );
         assert!(client.started_on_hidden_desktop());
@@ -2336,17 +2517,30 @@ mod tests {
         let start = Instant::now();
         for sec in 0..RESTART_GRACE.as_secs() {
             assert_eq!(
-                client.attach_ready(3011, start + Duration::from_secs(sec), |_| false),
+                client.attach_ready(3011, start + Duration::from_secs(sec), |_| false, || unreachable!()),
                 Ok(ReadyState::Waiting)
             );
             assert_eq!(client.connection, Connection::Starting);
         }
         assert_eq!(
-            client.attach_ready(3011, start + RESTART_GRACE, |_| false),
+            client.attach_ready(3011, start + RESTART_GRACE, |_| false, || unreachable!()),
             Err(CHANGED)
         );
         assert_eq!(client.connection, Connection::Starting);
         assert_eq!(client.spawned_pid, Some(3010));
+    }
+
+    #[test]
+    fn overlapping_updater_only_waits_for_the_original_child_and_same_owner() {
+        let mut client = test_client(DEADLOCK);
+        client.started_on_hidden_desktop = true;
+        client.spawned_pid = Some(3010);
+        for status in [State::Connecting, State::Ready] {
+            assert!(client.updater_overlap(status, 3011, |_| Some(3010)));
+            assert!(!client.updater_overlap(status, 3011, |_| None));
+            assert!(!client.updater_overlap(status, 3011, |_| Some(3012)));
+        }
+        assert!(!client.updater_overlap(State::DifferentUser, 3011, |_| unreachable!()));
     }
 
     #[test]
@@ -2358,15 +2552,35 @@ mod tests {
         client.connection = Connection::Starting;
         let now = Instant::now();
         assert_eq!(
-            client.attach_ready(3011, now, |_| false),
+            client.attach_ready(3011, now, |_| false, || unreachable!()),
             Ok(ReadyState::Waiting)
         );
+        let root = client.root().to_path_buf();
+        let pin = |pid, user| Ok(Some(Installation(root.clone(), Some(live::Live::Updated {
+            pid,
+            user,
+            generation: 1,
+            process: tempfile::tempfile().unwrap().into(),
+            _binary: tempfile::tempfile().unwrap(),
+            _setup: tempfile::tempfile().unwrap(),
+        }))));
+        assert_eq!(client.attach_ready(3011, now, |_| true, || Ok(None)), Err(CHANGED));
+        assert_eq!(
+            client.attach_ready(3011, now, |_| true, || pin(3012, OWNER as u32)), Err(CHANGED)
+        );
+        assert_eq!(
+            client.attach_ready(3011, now, |_| true, || pin(3011, 21)), Err(WRONG_USER)
+        );
         assert!(matches!(
-            client.attach_ready(3011, now + Duration::from_secs(1), |pid| pid == 3011),
+            client.attach_ready(3011, now + Duration::from_secs(1), |pid| pid == 3011,
+                || pin(3011, OWNER as u32)),
             Ok(ReadyState::Ready)
         ));
         assert_eq!(client.connection, Connection::Attached(3011));
         assert!(!owns_active_process(client.spawned_pid, 3011, true));
+        assert!(client.reuse_only());
+        assert!(!client.started_by_dash());
+        assert!(client.start_args().is_err());
     }
 
     #[test]

@@ -82,6 +82,9 @@ impl Login {
         self.step = Step::EpicExchange;
         self.error = None;
     }
+    pub(crate) fn exchanging(&self, slot: u64) -> bool {
+        self.step == Step::EpicExchange && self.epic_id == Some(slot)
+    }
     pub(crate) fn epic_error(&mut self, slot: u64, msg: &'static str) {
         if self.epic_id == Some(slot) {
             self.step = Step::EpicRetry;
@@ -539,6 +542,27 @@ mod tests {
             a.go_back();
             assert!(a.page == P::Games && a.installed && a.query == "fort");
             assert_eq!(a.scroll, 330.);
+        });
+    }
+
+    #[gpui::test]
+    fn epic_cancel_during_play_invalidates_sign_in_and_restores_owner(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            let (owner, _rx) = crate::accounts::epic::Epic::test_play_owner(11, "ns:item:game", false);
+            a.rt.egs = owner;
+            a.rt.profile_key = a.rt.selected_profile_key();
+            a.begin_epic_login(cx);
+            let pending = a.rt.egs.generation;
+            assert!(a.rt.login.embedded(pending));
+            a.rt.playing.insert("other".into());
+            a.login_action(Action::Back, cx);
+            assert!(!a.rt.login.active() && !a.rt.egs.waiting);
+            assert_eq!(a.rt.egs.generation, 11);
+            assert!(a.rt.egs.session.is_some() && a.rt.accounts.epic.is_empty());
+            assert!(a.rt.playing.contains("other"));
+            assert_eq!(a.rt.selected_profile_key(), a.rt.profile_key);
         });
     }
 

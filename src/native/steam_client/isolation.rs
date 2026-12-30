@@ -218,6 +218,45 @@ pub(super) fn registered_root() -> Option<PathBuf> {
     registration(path, exe, &super::super::steam_runtime::managed_root())
 }
 
+// Migration must never claim a personal client, including a short-path alias.
+// An unreadable registration is not evidence that the directory is free.
+#[cfg(not(any(test, feature = "previews")))]
+pub(crate) fn unregistered_runtime(root: &Path) -> bool {
+    use windows_sys::Win32::System::Registry::{KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    separate_registrations(
+        root,
+        registration_paths(),
+        [KEY_WOW64_32KEY, KEY_WOW64_64KEY].map(machine_path),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn unregistered_runtime(_: &Path) -> bool {
+    false
+}
+
+fn separate_registrations(
+    root: &Path,
+    user: Option<(Option<PathBuf>, Option<PathBuf>)>,
+    machine: [Result<Option<PathBuf>, &'static str>; 2],
+) -> bool {
+    let Some((dir, exe)) = user else { return false };
+    let Ok(actual) = fs::canonicalize(root) else { return false };
+    let separate = |path: &Path| {
+        path.is_absolute()
+            && !same(root, path)
+            && fs::canonicalize(path).is_ok_and(|p| !same(&actual, &p))
+    };
+    dir.as_deref().is_none_or(separate)
+        && exe.as_deref().is_none_or(|p| {
+            p.file_name().is_some_and(|s| s.eq_ignore_ascii_case("steam.exe"))
+                && p.parent().is_some_and(separate)
+        })
+        && machine.into_iter().all(|entry| {
+            entry.is_ok_and(|path| path.as_deref().is_none_or(separate))
+        })
+}
+
 fn registration(path: Option<PathBuf>, exe: Option<PathBuf>, managed: &Path) -> Option<PathBuf> {
     let root = registration_directory(path, exe, managed)?;
     let _file = publisher::open_executable(&root.join("steam.exe"))?;
@@ -369,29 +408,43 @@ pub(crate) fn check_isolation() -> Result<(), &'static str> {
         // Coexistence policy: allow DASH's managed steam-runtime whenever no
         // external Steam client is actively running. We save/restore HKCU
         // keys and preserve unrelated VDF entries in local.vdf / config.
-        let our_pid = session()
-            .lock()
-            .ok()
-            .and_then(|mgr| mgr.state.spawned_pid)
+        let our_pid = live::installation()
+            .and_then(|Installation(_, pin)| pin.map(|p| p.pid()))
             .unwrap_or(0);
-        if other_writer(0, None, our_pid) == Some(true) {
+        if other_writer(0, None, our_pid) != Some(false) {
             return Err(CONFLICT);
         }
     }
     Ok(())
 }
 
+// During shutdown the process handle lives in the plan, not SessionState.
+// Only that handle may authorize excluding a writer from this check.
+#[cfg(not(any(test, feature = "previews")))]
+pub(super) fn check_shutdown(root: &Path, plan: &ShutdownPlan) -> Result<(), &'static str> {
+    let pid = plan.shutdown_target(root, |pid| plan.cloud.owns_live(Some(pid)))?;
+    if !valid_layout(root, &crate::library::local())
+        || !plan.permitted(idle_epoch())
+        || !desktop::on_dash_desktop(pid)
+        || other_writer(0, None, pid) != Some(false)
+        || number(ACTIVE, "pid") != pid
+        || !plan.cloud.owns_live(Some(pid))
+    {
+        return Err(CONFLICT);
+    }
+    Ok(())
+}
+
 // Save and restore HKCU\Software\Valve\Steam values modified for a managed
 // session so closing DASH leaves a coexisting system Steam untouched.
-#[cfg(not(any(test, feature = "previews")))]
-struct SavedRegistry {
-    steam_path: Option<String>,
-    steam_exe: Option<String>,
-    auto_login_user: Option<String>,
+struct RegistryChange {
+    name: &'static str,
+    previous: Option<String>,
+    applied: String,
 }
 
 #[cfg(not(any(test, feature = "previews")))]
-static SAVED_REGISTRY: std::sync::Mutex<Option<SavedRegistry>> = std::sync::Mutex::new(None);
+static SAVED_REGISTRY: Mutex<Vec<RegistryChange>> = Mutex::new(Vec::new());
 
 #[cfg(not(any(test, feature = "previews")))]
 fn set_client_string(name: &str, value: Option<&str>) -> Result<(), &'static str> {
@@ -439,35 +492,80 @@ fn set_client_string(name: &str, value: Option<&str>) -> Result<(), &'static str
 
 #[cfg(not(any(test, feature = "previews")))]
 pub(super) fn apply_managed_registry(root: &Path, account_name: &str) -> Result<(), &'static str> {
-    if let Ok(mut saved) = SAVED_REGISTRY.lock() {
-        if saved.is_none() {
-            *saved = Some(SavedRegistry {
-                steam_path: client_string("SteamPath").ok().flatten(),
-                steam_exe: client_string("SteamExe").ok().flatten(),
-                auto_login_user: client_string("AutoLoginUser").ok().flatten(),
-            });
-        }
-    }
     let path_str = root.to_string_lossy().replace('\\', "/");
     let exe_str = root.join("steam.exe").to_string_lossy().replace('\\', "/");
-    set_client_string("SteamPath", Some(&path_str))?;
-    set_client_string("SteamExe", Some(&exe_str))?;
-    set_client_string("AutoLoginUser", Some(account_name))?;
+    let mut saved = SAVED_REGISTRY.lock().map_err(|_| CONFLICT)?;
+    for (name, value) in [
+        ("SteamPath", path_str.as_str()),
+        ("SteamExe", exe_str.as_str()),
+        ("AutoLoginUser", account_name),
+    ] {
+        let previous = client_string(name)?;
+        if previous.as_deref() != Some(value) {
+            set_client_string(name, Some(value))?;
+            saved.push(RegistryChange { name, previous, applied: value.to_owned() });
+        }
+    }
     Ok(())
 }
 
-#[cfg(not(any(test, feature = "previews")))]
-pub(super) fn restore_managed_registry() {
-    let saved = SAVED_REGISTRY.lock().ok().and_then(|mut g| g.take());
-    if let Some(prev) = saved {
-        let _ = set_client_string("SteamPath", prev.steam_path.as_deref());
-        let _ = set_client_string("SteamExe", prev.steam_exe.as_deref());
-        let _ = set_client_string("AutoLoginUser", prev.auto_login_user.as_deref());
+fn restore_changes(
+    saved: &mut Vec<RegistryChange>,
+    read: impl Fn(&str) -> Result<Option<String>, &'static str>,
+    mut write: impl FnMut(&str, Option<&str>) -> Result<(), &'static str>,
+) {
+    // Keep failed writes and all earlier changes to that same value for a
+    // retry. If another client changed a value, discard its whole undo chain.
+    let mut deferred = HashSet::new();
+    let mut replaced = HashSet::new();
+    for i in (0..saved.len()).rev() {
+        let change = &saved[i];
+        if deferred.contains(change.name) {
+            continue;
+        }
+        if !replaced.contains(change.name) {
+            let result = read(change.name).and_then(|current| {
+                if current.as_deref() == Some(change.applied.as_str()) {
+                    write(change.name, change.previous.as_deref())
+                } else {
+                    replaced.insert(change.name);
+                    Ok(())
+                }
+            });
+            if result.is_err() {
+                deferred.insert(change.name);
+                continue;
+            }
+        }
+        saved.remove(i);
     }
 }
 
-#[cfg(any(test, feature = "previews"))]
-pub(super) fn restore_managed_registry() {}
+#[cfg(not(any(test, feature = "previews")))]
+fn try_restore() -> bool {
+    let Ok(mut saved) = SAVED_REGISTRY.lock() else { return false };
+    if !saved.is_empty() && other_writer(0, None, 0) == Some(false) {
+        restore_changes(&mut saved, client_string, set_client_string);
+    }
+    saved.is_empty()
+}
+
+pub(super) fn restore_managed_registry() {
+    #[cfg(not(any(test, feature = "previews")))]
+    let _ = try_restore();
+}
+
+pub(super) fn restore_on_exit() {
+    #[cfg(not(any(test, feature = "previews")))]
+    for attempt in 0..=5 {
+        if attempt != 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if try_restore() {
+            break;
+        }
+    }
+}
 
 // Called only after Steam has an unambiguous remembered owner in this
 // installation. Never claim pre-existing Windows data as a fresh profile.
@@ -492,6 +590,56 @@ pub(super) fn prepare_profile(root: &Path) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_restores_only_successful_unchanged_writes() {
+        let change = |name, previous| RegistryChange { name, previous, applied: "managed".into() };
+        let mut saved = vec![
+            change("first", Some("old".into())),
+            change("new", None),
+            change("replaced", None),
+            change("unreadable", None),
+        ];
+        let mut writes = Vec::new();
+        restore_changes(&mut saved, |name| match name {
+            "replaced" => Ok(Some("external".into())),
+            "unreadable" => Err(CONFLICT),
+            _ => Ok(Some("managed".into())),
+        }, |name, value| {
+            writes.push((name.to_owned(), value.map(str::to_owned)));
+            Ok(())
+        });
+        assert_eq!(writes, vec![("new".to_owned(), None), ("first".to_owned(), Some("old".into()))]);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "unreadable");
+        restore_changes(&mut saved, |_| Ok(Some("managed".into())), |_, _| Err(CONFLICT));
+        assert_eq!(saved.len(), 1);
+        restore_changes(&mut saved, |_| Ok(Some("managed".into())), |_, _| Ok(()));
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn migration_requires_distinct_user_and_machine_registrations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let other = temp.path().join("Steam");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        let empty = || [Ok(None), Ok(None)];
+        let user = || Some((Some(other.clone()), Some(other.join("steam.exe"))));
+        assert!(separate_registrations(&root, user(), [Ok(Some(other.clone())), Ok(None)]));
+        assert!(!separate_registrations(&root, None, empty()));
+        assert!(!separate_registrations(&root, Some((Some(root.clone()), None)), empty()));
+        assert!(!separate_registrations(&root, Some((None, Some(root.join("steam.exe")))), empty()));
+        for i in 0..2 {
+            let mut views = empty();
+            views[i] = Ok(Some(other.join("../steam-runtime")));
+            assert!(!separate_registrations(&root, user(), views));
+            let mut views = empty();
+            views[i] = Err(CONFLICT);
+            assert!(!separate_registrations(&root, user(), views));
+        }
+    }
 
     #[test]
     fn fresh_install_requires_steam_to_register_the_exact_copy() {

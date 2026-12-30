@@ -17,6 +17,7 @@ use std::{
 
 const CHANGED: &str = "Аккаунт, игра или параметры запуска изменились. Повторите запуск.";
 const TIMEOUT: &str = "Время ожидания запуска Epic Games истекло. Повторите запуск.";
+const UNCONFIRMED: &str = "Epic Games не подтвердил лицензию на игру";
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) struct Start {
@@ -55,6 +56,9 @@ impl Start {
             .all_epic()
             .find(|e| e.generation == slot)
             .ok_or(CHANGED)?;
+        if !awaiting_grant && !link.grant_catalog_ready() {
+            return Err(UNCONFIRMED);
+        }
         Ok(Self {
             profile: app.rt.profile_key,
             active: app.rt.egs.generation,
@@ -122,8 +126,10 @@ impl Start {
             self.prepared_for = None;
             return Ok(Step::Wait);
         };
-        if self.awaiting_grant && !link.grant_catalog_ready() {
-            return Err("Epic Games не подтвердил лицензию на игру");
+        // A failed refresh keeps the display library, even when the SDK
+        // session has not changed. Recheck the live grant before spawning.
+        if !link.grant_catalog_ready() {
+            return Err(UNCONFIRMED);
         }
         if self
             .prepared_for
@@ -292,6 +298,49 @@ mod tests {
             assert!(poll(&mut start, a, cx).is_none());
             assert!(a.rt.pending.is_empty() && a.rt.starting.is_empty());
             assert!(a.rt.playing.contains(&start.uid));
+        });
+    }
+
+    #[gpui::test]
+    fn near_expiry_epic_start_signals_renewal_once(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let (_, first, mut rx) = begin(a, false);
+            a.rt.egs.test_play_login(60);
+            a.rt.egs.test_play_catalog(APP);
+            let mut start =
+                Start::capture(a, &first.uid, &first.source, Some(11), &first.settings).unwrap();
+            assert!(rx.try_recv().is_ok());
+            for _ in 0..3 {
+                assert!(matches!(poll(&mut start, a, cx), Some(Step::Wait)));
+                assert!(rx.is_empty());
+            }
+            a.rt.egs.test_play_login(3600);
+            a.rt.egs.test_play_catalog(APP);
+            assert!(matches!(poll(&mut start, a, cx), Some(Step::Prepare(_))));
+            assert!(matches!(
+                start.poll(a, SERIAL, cx, || Ok(())),
+                Some(Step::Started(()))
+            ));
+            assert!(poll(&mut start, a, cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn epic_start_rejects_lost_catalog_before_and_after_preparation(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let (_, mut start, _rx) = begin(a, false);
+            assert!(matches!(poll(&mut start, a, cx), Some(Step::Prepare(_))));
+            // A catalog timeout invalidates the grant but preserves the row.
+            a.rt.egs.latest_catalog = None;
+            assert!(a.rt.egs.library.is_some() && a.rt.egs.session.is_some());
+            assert!(poll(&mut start, a, cx).is_none());
+            assert!(a.rt.pending.is_empty() && a.rt.starting.is_empty() && a.rt.playing.is_empty());
+            assert!(matches!(
+                Start::capture(a, &start.uid, &start.source, Some(11), &start.settings),
+                Err(UNCONFIRMED)
+            ));
         });
     }
 

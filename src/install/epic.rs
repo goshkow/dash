@@ -941,46 +941,13 @@ pub(super) async fn download(
     let size = install_size(&manifest, &job.progress)?;
     let progress = &job.progress;
     progress.total.store(size, Ordering::Relaxed);
-    let mut staged = Vec::new();
     let mut payload = transaction::Payload::default();
     payload.epic_packages = selected;
     let mut space = steam::space::Budget::new(&job.stage);
     let mut plan = delivery::Plan::default();
-    let mut changed = Vec::new();
-    for (index, file) in manifest.file_manifest_list.iter().enumerate() {
-        progress.check()?;
-        let bytes = u64::try_from(file.size()).map_err(|_| PATH_ERROR)?;
-        let rel = relative(&file.filename)?;
-        let path = checked(&job.dir, &rel)?;
-        if payload.examine(&rel, &path, bytes, &file.file_hash, progress)? {
-            progress.verified(bytes);
-            plan.verified(index, file, false, progress)?;
-            continue;
-        }
-        let partial = checked(&job.stage, &rel)?;
-        space.reserve(&rel, bytes)?;
-        staged.push(rel);
-        let prior = partial_file(&partial, true)?;
-        if prior.is_some() && valid_file(&partial, bytes, &file.file_hash, progress)? {
-            progress.verified(bytes);
-            plan.verified(index, file, true, progress)?;
-            continue;
-        }
-        fs::create_dir_all(partial.parent().ok_or(PATH_ERROR)?).map_err(|_| DISK_ERROR)?;
-        let mut out = match prior {
-            Some(file) => file,
-            None => fs::File::create_new(&partial).map_err(|_| DISK_ERROR)?,
-        };
-        plan.scan(
-            index,
-            file,
-            &manifest,
-            partial_file(&path, false)?,
-            &mut out,
-            progress,
-        )?;
-        changed.push((staged.len() - 1, bytes));
-    }
+    let stage = plan.prepare(job, &manifest, &mut payload, |rel, bytes| {
+        space.reserve(rel, bytes)
+    })?;
     let result = plan
         .transfer(job, &manifest, |part, expected| {
             let link = manifest::link(&manifest, &part.guid);
@@ -1001,15 +968,9 @@ pub(super) async fn download(
     progress.fetching.store(false, Ordering::Release);
     progress.check()?;
     result?;
-    // Trim staged files to exact manifest length; Journal::prepare performs
-    // the single locked SHA-1 verification pass with progress (no double pass
-    // or per-file sync_all stall).
-    for (index, bytes) in changed {
-        progress.check()?;
-        let partial = checked(&job.stage, &staged[index])?;
-        let out = partial_file(&partial, true)?.ok_or(DISK_ERROR)?;
-        out.set_len(bytes).map_err(|_| DISK_ERROR)?;
-    }
+    // Journal::prepare verifies all incoming files under lock, including
+    // completed partials whose handles were released during the transfer.
+    let staged = stage.finish(job)?;
     // Catch a changed EGL selection before preparing to retire any local
     // files. Install::publish repeats this inside the rollback boundary.
     payload
