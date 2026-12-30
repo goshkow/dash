@@ -309,12 +309,27 @@ fn same_executable(hwnd: HWND) -> bool {
     }
 }
 
+struct WindowSearch {
+    hwnd: HWND,
+    has_ticket: bool,
+}
+
+// Replacing a running DASH.exe can make QueryFullProcessImageNameW point at its
+// renamed backup. A plain launch only activates the session's marked UI. Game
+// tickets must still go to the exact executable that owns the shortcut.
+fn accepts_launch(has_ticket: bool, handler_ready: bool, same_path: impl FnOnce() -> bool) -> bool {
+    (!has_ticket && handler_ready) || same_path()
+}
+
 unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> i32 {
+    let search = &mut *(data as *mut WindowSearch);
     if GetPropW(hwnd, MARK) == hwnd
         && (IsWindowVisible(hwnd) != 0 || tray::active(hwnd))
-        && same_executable(hwnd)
+        && accepts_launch(search.has_ticket, GetPropW(hwnd, PLAY_READY) == hwnd, || {
+            same_executable(hwnd)
+        })
     {
-        *(data as *mut HWND) = hwnd;
+        search.hwnd = hwnd;
         return 0;
     }
     1
@@ -352,9 +367,13 @@ fn forward(
     restoring: &mut TrayRestore,
     elapsed: Duration,
 ) -> std::io::Result<bool> {
-    let mut hwnd: HWND = std::ptr::null_mut();
+    let mut search = WindowSearch {
+        hwnd: std::ptr::null_mut(),
+        has_ticket: play.is_some(),
+    };
     unsafe {
-        EnumWindows(Some(find), &mut hwnd as *mut HWND as LPARAM);
+        EnumWindows(Some(find), &mut search as *mut WindowSearch as LPARAM);
+        let hwnd = search.hwnd;
         if hwnd.is_null() || closing() || GetPropW(hwnd, MARK) != hwnd {
             return Ok(false);
         }
@@ -531,6 +550,44 @@ fn losing_the_relaunch_race_forwards_the_original_ticket_once() {
 mod tray_election_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn relaunch_after_exe_replacement_reaches_the_tray_and_then_the_visible_window() {
+        let mut restoring = TrayRestore::default();
+        let parked = Cell::new(true);
+        let requests = Cell::new(0);
+        let elapsed = Cell::new(Duration::ZERO);
+        let guard = elect(
+            None,
+            || Ok(None::<()>),
+            || false,
+            |play| {
+                assert!(accepts_launch(play.is_some(), true, || false));
+                Ok(!restoring.waiting(42, parked.get(), elapsed.get(), || {
+                    requests.set(requests.get() + 1);
+                    parked.set(false);
+                }))
+            },
+            || {
+                elapsed.set(elapsed.get() + Duration::from_millis(50));
+                elapsed.get()
+            },
+        )
+        .unwrap();
+        assert!(guard.is_none());
+        assert_eq!(requests.get(), 1);
+        assert!(!parked.get());
+    }
+
+    #[test]
+    fn renamed_or_unrelated_exe_never_receives_game_tickets() {
+        for ready in [true, false] {
+            assert!(!accepts_launch(true, ready, || false));
+            assert!(accepts_launch(true, ready, || true));
+        }
+        assert!(!accepts_launch(false, false, || false));
+        assert!(accepts_launch(false, false, || true));
+    }
 
     #[test]
     fn marker_is_specific_to_the_executable_path() {

@@ -95,6 +95,10 @@ jobs:
       - name: Check installer progress parsing under .NET Framework
         shell: powershell
         run: ./scripts/test-setup-progress.ps1
+      - name: Check tray relaunch after replacing the executable
+        shell: powershell
+        timeout-minutes: 1
+        run: ./scripts/test-tray-relaunch.ps1 -Binary dist/DASH.exe
       - uses: actions/upload-artifact@v4
         with:
           name: DASH-Windows
