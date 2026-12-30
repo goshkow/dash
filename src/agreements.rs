@@ -21,7 +21,9 @@ pub(crate) enum Action {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
-    Install(Option<char>),
+    // Keep repair tickets, verification and the selected destination intact
+    // through asynchronous review. Revalidate the original request on resume.
+    Install(crate::install::Request),
     Resume(u64),
     Play(Option<(u32, u64, Option<dash_cm::Lobby>)>),
 }
@@ -476,7 +478,7 @@ impl Launcher {
             .insert(r.scope, Instant::now());
         match r.op {
             Operation::Resume(revision) => self.resume_reviewed_install(app, owner, revision, cx),
-            Operation::Install(disk) => self.queue_source(i, r.slot, disk, cx),
+            Operation::Install(request) => self.queue_selection(i, r.slot, request, None, cx),
             Operation::Play(None)
                 if self.games[i].installed() && self.transfer_for(&self.games[i]).is_none() =>
             {
@@ -547,7 +549,7 @@ impl Launcher {
     }
 }
 #[cfg(any(test, feature = "previews"))]
-fn example_dialog() -> Dialog {
+pub(crate) fn example_dialog() -> Dialog {
     let scope = Scope {
         profile: 1,
         session: 1,
@@ -564,7 +566,7 @@ fn example_dialog() -> Dialog {
             uid: "rust".into(),
             slot: 0,
             dir: Default::default(),
-            op: Operation::Install(None),
+            op: Operation::Install(crate::install::Request::Install(None)),
         },
     )
 }
@@ -601,6 +603,21 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repair_keeps_its_original_ticket_across_document_changes() {
+        let mut d = example_dialog();
+        d.request.op = Operation::Install(crate::install::Request::Repair(931));
+        d.show(Body::Error("offline"));
+        d.show(Body::Loading);
+        assert!(d.load(vec![example_document(0), example_document(1)], &[]));
+        assert!(d.next_document());
+        assert!(!d.next_document());
+        assert!(matches!(
+            d.request.op,
+            Operation::Install(crate::install::Request::Repair(931))
+        ));
+    }
+
     #[test]
     fn short_checks_do_not_flash_a_modal_or_hide_decisions() {
         let mut d = example_dialog();

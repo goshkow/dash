@@ -190,6 +190,21 @@ enum Reminder {
     Hidden,
 }
 
+impl Reminder {
+    fn occupies_chat_slot(&self) -> bool {
+        matches!(self, Self::Message(..) | Self::Call(_))
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn timers_and_captures_leave_the_chat_corner_available() {
+    assert!(!Reminder::Timer(5).occupies_chat_slot());
+    assert!(!Reminder::Capture(Ok((1920, 1080))).occupies_chat_slot());
+    assert!(!Reminder::Hidden.occupies_chat_slot());
+    assert!(Reminder::Message(Instant::now(), Shortcut::ShiftTab).occupies_chat_slot());
+}
+
 impl Render for Reminder {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match self {
@@ -296,7 +311,7 @@ pub(in crate::overlay) fn notify_message(
         .windows()
         .into_iter()
         .filter_map(|w| w.downcast::<Reminder>())
-        .any(|popup| !matches!(popup.read(cx), Ok(Reminder::Capture(_))))
+        .any(|popup| matches!(popup.read(cx), Ok(card) if card.occupies_chat_slot()))
     {
         return false;
     }
@@ -306,7 +321,7 @@ pub(in crate::overlay) fn notify_message(
 pub(in crate::overlay) fn notify_call(game: Surface, call: alerts::CallNotice, cx: &mut Cx) {
     // The bottom corner has only one slot. Timers and screenshots use the top.
     for popup in cx.windows().into_iter().filter_map(|w| w.downcast::<Reminder>()) {
-        if matches!(popup.read(cx), Ok(Reminder::Message(..) | Reminder::Call(_))) {
+        if matches!(popup.read(cx), Ok(card) if card.occupies_chat_slot()) {
             let _ = popup.update(cx, |_, window, _| window.remove_window());
         }
     }

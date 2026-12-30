@@ -62,6 +62,55 @@ impl Runtime {
 }
 
 impl Launcher {
+    // A card can combine installations. File operations may proceed alongside
+    // another copy only when every active source is known and disjoint. The
+    // worker must still recheck actual processes before publishing any files.
+    pub(crate) fn game_files_in_use(
+        &self,
+        game: &Game,
+        target: &Target,
+        directory: &std::path::Path,
+    ) -> bool {
+        use crate::native::activity_index::normalized;
+        let rt = &self.rt;
+        if rt.starting.contains(&game.uid) {
+            return true;
+        }
+        let conflicts = |active: &Launch| {
+            target == &active.target
+                || normalized(directory).zip(normalized(&active.dir)).is_none_or(|(a, b)| {
+                    a.starts_with(&b) || b.starts_with(&a)
+                })
+        };
+        let unknown_or_busy = |live: &Source| {
+            game.sources.iter().find(|s| live.matches(&game.uid, s)).is_none_or(conflicts)
+        };
+        if rt.playing.contains(&game.uid)
+            && rt.launch_sources.get(&game.uid).is_none_or(unknown_or_busy)
+        {
+            return true;
+        }
+        if rt.external_games.iter().any(|live| live.uid == game.uid && unknown_or_busy(live)) {
+            return true;
+        }
+        // Steam's activity signal carries only an AppID, never a path. Even a
+        // different Steam account can own a process using these files.
+        if rt.steam_game != 0 {
+            let steam = Target::Steam(rt.steam_game);
+            let mut found = false;
+            for source in game.sources.iter().filter(|s| s.target == steam) {
+                if conflicts(source) {
+                    return true;
+                }
+                found = true;
+            }
+            if target == &steam || (!found && game.steam == rt.steam_game) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn playing_source(&self, g: &Game, source: &Launch) -> bool {
         let rt = &self.rt;
         if let Target::Steam(id) = &source.target {
@@ -222,6 +271,48 @@ impl Launcher {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn file_operations_require_a_provably_separate_copy(cx: &mut gpui::TestAppContext) {
+        let owner = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        owner.update(cx, |a, _| {
+            let uid = a.games[0].uid.clone();
+            let steam = Launch {
+                target: Target::Steam(44),
+                dir: r"D:\Games\Demo".into(),
+                bytes: 42,
+            };
+            let epic = Launch {
+                target: Target::Epic("sample".into()),
+                dir: r"D:\Games\Demo-Epic".into(),
+                bytes: 42,
+            };
+            a.games[0].sources = vec![epic.clone(), steam.clone()];
+            a.games[0].steam = 44;
+            let busy = |a: &Launcher, s: &Launch| a.game_files_in_use(&a.games[0], &s.target, &s.dir);
+            a.rt.steam_game = 44;
+            assert!(busy(a, &steam));
+            assert!(!busy(a, &epic));
+            for path in [r"D:\Games", r"d:/games/demo", r"\\?\D:\Games\Demo\Bin", "", r"..\Demo"] {
+                assert!(a.game_files_in_use(&a.games[0], &epic.target, std::path::Path::new(path)));
+            }
+            a.rt.external_games.insert(Source::new(&uid, &epic));
+            assert!(busy(a, &epic));
+            a.rt.steam_game = 0;
+            assert!(!busy(a, &steam));
+            a.rt.external_games.clear();
+            a.rt.playing.insert(uid.clone());
+            assert!(busy(a, &steam)); // No launch source recorded.
+            a.rt.launch_sources.insert(uid.clone(), Source::new(&uid, &epic));
+            assert!(!busy(a, &steam));
+            assert!(busy(a, &epic));
+            a.rt.starting.insert(uid.clone());
+            assert!(busy(a, &steam));
+            a.rt.starting.remove(&uid);
+            a.games[0].sources.remove(0);
+            assert!(busy(a, &steam)); // Launch source stale after a rescan.
+        });
+    }
 
     #[gpui::test]
     fn activity_snapshot_is_scoped_to_library_and_does_not_create_a_launch(

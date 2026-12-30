@@ -123,21 +123,12 @@ fn profile_sections(html: &str, app: u32, id: u64) -> Result<(u32, Vec<Paragraph
 // Steam's templates use nested divs, quoted attributes and embedded JS. Keep
 // only matching element bodies, skipping comments, script and style contents.
 pub(crate) fn tag<'a>(html: &mut &'a str) -> Option<(&'a str, &'a str)> {
-    loop {
-        let input = *html;
-        let start = &input[input.find('<')?..];
-        if start.starts_with("<!--") {
-            *html = start.split_once("-->")?.1;
-            continue;
-        }
-        let (raw, tail) = start[1..].split_once('>')?;
-        *html = tail;
-        match raw.split_ascii_whitespace().next()? {
-            "script" => *html = tail.split_once("</script>")?.1,
-            "style" => *html = tail.split_once("</style>")?.1,
-            _ => return Some((start, raw)),
-        }
-    }
+    // Steam tooltips can contain literal <br> before class or hidden. Keep
+    // the original suffix for balanced extraction, including skipped scripts.
+    let source = *html;
+    let opening = crate::discussions::next_tag(html)?.opening();
+    let start = source.len() - html.len() - opening.len();
+    Some((&source[start..], &opening[1..opening.len() - 1]))
 }
 
 pub(crate) fn attr<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
@@ -648,7 +639,18 @@ mod tests {
                 .count()
         };
         assert_eq!(count(&page), 1);
+        let tooltip = page.replacen(
+            r#"class="subSectionDesc""#,
+            r#"title="Советы<br>по игре" class="subSectionDesc""#,
+            1,
+        );
+        assert_eq!(count(&tooltip), 1);
         for suppressed in [
+            page.replacen(
+                r#"class="subSectionDesc""#,
+                r#"class="subSectionDesc" title="Советы<br>по игре" hidden"#,
+                1,
+            ),
             page.replacen("subSectionDesc", "subSectionDesc bb_spoiler", 1),
             page.replacen(
                 "subSection detailBox",

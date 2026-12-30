@@ -7,6 +7,7 @@ use crate::install::play::Edit;
 pub(super) struct Context {
     tab: Tab,
     card: Option<u64>,
+    copy: Option<u64>,
     playing: bool,
     window: Option<u64>,
 }
@@ -17,6 +18,7 @@ impl Context {
         Self {
             tab: app.rt.couch.tab,
             card: app.rt.couch.card.as_ref().map(|card| card.ticket),
+            copy: app.game_copy_key(i, 0),
             playing,
             window: if playing { app.running_game_stamp(i) } else { None },
         }
@@ -93,9 +95,12 @@ impl Launcher {
         // Settings are per copy. They only affect future launches, even
         // when the game is already running. Store/owner changes stay locked.
         let before = sheet.choices.len();
-        if !self.rt.loading && (context.playing || self.couch_game_idle(game)) {
+        if !self.rt.loading {
             for n in 0..game.sources.len() {
                 let Some(scope) = self.play_scope(i, n) else { continue };
+                if !context.playing && !self.couch_copy_idle(game, n) {
+                    continue;
+                }
                 let title = if game.sources.len() == 1 {
                     "Свойства".to_owned()
                 } else {
@@ -109,6 +114,15 @@ impl Launcher {
         }
         if context.playing {
             library_actions(sheet);
+        }
+        if self.visible(game) {
+            if let Some((title, icon, action)) = self.repair_row(i) {
+                sheet.push(icon, title, Order::Act(action));
+            }
+            sheet.action("eye-off", "Скрыть из библиотеки", Cmd::Game(i, GameAction::Hide));
+            if let Some((title, icon, action)) = self.removal_row(i) {
+                sheet.push(icon, title, Order::Act(action));
+            }
         }
         if let Some(target) = self.chat_alert_target() {
             sheet.push("chat", "Открыть новый чат", Order::Chat(target));
@@ -166,5 +180,47 @@ impl Launcher {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn removal_in_big_picture_stays_on_the_game_and_defaults_to_cancel(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.games.truncate(1);
+            let game = &mut a.games[0];
+            game.owned = true;
+            game.sources = vec![model::Launch {
+                target: Target::Steam(42),
+                dir: r"D:\Games\Test".into(),
+                bytes: 42,
+            }];
+            library::select(game, 0);
+            a.begin_couch(cx);
+            a.demo = false;
+            a.couch_input(Pad::X, cx);
+            let menu = a.rt.couch.sheet.as_ref().unwrap();
+            let n = menu.choices.iter().position(|row| {
+                matches!(row.2, Order::Act(A::Show(D::Delete(0))))
+            }).unwrap();
+            menu.simulate_paint();
+            a.couch_sheet_pick(menu.id, Some(n), cx);
+            let confirm = a.rt.couch.sheet.as_ref().unwrap();
+            let D::Remove(0, key) = a.popup else { panic!("expected confirmation") };
+            assert!(confirm.note.contains(r"D:\Games\Test"));
+            assert!(matches!(confirm.choices[confirm.selected].2, Order::Dismiss));
+            assert!(matches!(confirm.choices[1].2,
+                Order::Act(A::Ui(Cmd::Game(0, GameAction::Remove(k)))) if k == key));
+            confirm.simulate_paint();
+            a.couch_input(Pad::A, cx);
+            assert!(a.popup == D::None && a.rt.couch.sheet.is_none());
+            assert!(a.rt.couch.active && a.games[0].installed() && a.rt.transfers.is_empty());
+        });
     }
 }

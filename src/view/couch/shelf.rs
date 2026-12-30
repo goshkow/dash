@@ -911,7 +911,7 @@ impl Launcher {
                 } else {
                     library_poster(g, w, h, r)
                 });
-                let transfer = self.display_transfer(g);
+                let transfer = self.couch_transfer(entry);
                 if let Some(meter) = transfer.and_then(|t| transfer::poster_meter(t, w, h, s)) {
                     card = card.child(meter);
                 }

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 mod folders;
 pub(super) use folders::{libraries, manifest, manifests};
 const BASE: u64 = 76561197960265728;
+pub(super) const COMMON_REDISTRIBUTABLES: u32 = 228980;
 
 // Valve's text files have one key per line. Only retain the whitelisted statistics below.
 pub(super) fn visit<'a>(source: &'a str, mut field: impl FnMut(&[&str], &str, &'a str)) {
@@ -588,9 +589,15 @@ pub(super) fn load(
     // Only the explicit local diagnostic (None) can follow an arbitrary
     // Steam profile. Some(0) is an account scan with no linked Steam user.
     // Never open another user's caches and then throw the results away.
-    let user = (profile_scope != Some(0))
-        .then(|| profile(root, active))
-        .filter(|path| profile_scope.is_none_or(|id| id == profile_id(path)));
+    let user = match profile_scope {
+        None => Some(profile(root, active)),
+        Some(id) => id
+            .checked_sub(BASE)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)
+            .map(|n| root.join("userdata").join(n.to_string()))
+            .filter(|p| crate::install::is_local_folder(p)),
+    };
     let mut installed = HashMap::new();
     // At most one client check, only for duplicates with different activity.
     let client = std::cell::OnceCell::new();
@@ -608,7 +615,7 @@ pub(super) fn load(
         // Remember each library with a valid copy, including secondaries.
         let mut need_valid_copy = history.is_some();
         for (id, file) in manifests(lib) {
-            if id == 228980 {
+            if id == COMMON_REDISTRIBUTABLES {
                 continue;
             }
             let (mut title, mut bytes, mut played) = (String::new(), 0, 0);
@@ -779,17 +786,26 @@ pub(super) fn load(
     r.contacts.sort_by_cached_key(|f| f.name.to_lowercase());
     let mut collections = vec![];
     let mut seen = HashSet::new();
+    // modified.json is a delta. A missing or unreadable base must not
+    // look like an authoritative request to erase all imported shelves.
+    let mut complete = user.is_some();
     for suffix in ["modified.json", "json"] {
         let Some(user) = user.as_deref() else { break };
-        let col = json(&user.join(format!(
-            "config/cloudstorage/cloud-storage-namespace-1.{suffix}"
-        )));
-        for row in col.as_array().into_iter().flatten() {
+        let path = user.join(format!("config/cloudstorage/cloud-storage-namespace-1.{suffix}"));
+        let col = json(&path);
+        let Some(rows) = col.as_array() else {
+            complete &= suffix == "modified.json" && matches!(path.try_exists(), Ok(false));
+            continue;
+        };
+        for row in rows {
             let key = text(&row[0]);
             if !key.starts_with("user-collections.") || !seen.insert(key.to_owned()) {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(text(&row[1]["value"])) else {
+                if row[1].get("value").is_some() {
+                    complete = false;
+                }
                 continue;
             };
             let name = text(&v["name"]);
@@ -840,6 +856,7 @@ pub(super) fn load(
             collections.push((name.to_owned(), key.ends_with(".favorite"), added));
         }
     }
+    r.steam_collections_loaded = complete;
     let mut uid = HashMap::with_capacity(ids.len());
     // ids is a set. Only the original report can contain an earlier match.
     let mut existing = HashMap::new();
@@ -848,7 +865,7 @@ pub(super) fn load(
     }
     let mut index = None;
     for id in ids {
-        if matches!(id, 0 | 228980 | u32::MAX) {
+        if matches!(id, 0 | COMMON_REDISTRIBUTABLES | u32::MAX) {
             continue;
         }
         let i = if let Some(&i) = existing.get(&id) {
@@ -873,7 +890,13 @@ pub(super) fn load(
         );
         let a = activity.remove(&id).unwrap_or_default();
         g.time = a.time;
-        g.stamp = if user.is_some() { a.last.max(last) } else { 0 };
+        // LastPlayed in an ACF belongs to the machine, not necessarily
+        // to the DASH account when the personal Steam client changed owner.
+        g.stamp = match user.as_deref() {
+            Some(path) if profile_scope.is_some() && account_id(path) != active => a.last,
+            Some(_) => a.last.max(last),
+            None => 0,
+        };
         g.recent = a.recent;
         uid.insert(id, g.uid.clone());
     }

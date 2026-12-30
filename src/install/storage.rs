@@ -4,19 +4,55 @@ use std::collections::BTreeMap;
 
 pub(super) type Inventory = BTreeMap<PathBuf, (u64, String)>;
 const CHECK: &str = "Сначала выберите «Проверить файлы» в меню игры";
+const EPIC_CHECK: &str = "Для удаления игры Epic Games сначала выберите «Проверить файлы»";
+const OVERLAP: &str = "Папка игры пересекается с другой установкой. Удаление отменено.";
+const CHANGED: &str = "Установка изменилась. Удаление отменено. Выберите игру заново.";
 const OCCUPIED: &str = "В папке назначения уже есть файлы игры";
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Operation {
     Install,
     Move(PathBuf),
-    Remove,
+    Remove { profile: u64, record: [u8; 32] },
 }
 impl Operation {
+    // Pin the exact publication the user confirmed, including its target,
+    // directory, build, launch entry, transaction and inventory identity.
+    fn removal(profile: u64, record: &Record) -> Result<Self> {
+        Ok(Self::Remove {
+            profile,
+            record: Sha256::digest(record.encoded()?).into(),
+        })
+    }
+
+    pub(super) fn matches_profile(&self, current: u64, selected: u64) -> bool {
+        match self {
+            Self::Remove { profile, .. } => *profile == current && current == selected,
+            _ => true,
+        }
+    }
+
+    fn check_record(&self, live: &Record) -> Result<()> {
+        if let Self::Remove { profile, .. } = self {
+            if &Self::removal(*profile, live)? != self {
+                return Err(CHANGED);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_commit(&self, root: &Path, target: &Target) -> Result<()> {
+        if matches!(self, Self::Remove { .. }) {
+            let live = transaction::record(root, target)?.ok_or(CHANGED)?;
+            self.check_record(&live)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn completed(&self) -> &'static str {
         match self {
             Self::Install => "Установлено",
             Self::Move(_) => "Перенесено",
-            Self::Remove => "Удалено",
+            Self::Remove { .. } => "Удалено",
         }
     }
 }
@@ -112,7 +148,7 @@ pub(super) fn retired(
     let mut bytes = 0u64;
     for (path, (size, hash)) in previous {
         progress.check()?;
-        if retained.contains(&windows_key(path)) {
+        if save_path(path) || retained.contains(&windows_key(path)) {
             continue;
         }
         let path = relative(path.to_str().ok_or(PATH_ERROR)?)?;
@@ -152,6 +188,25 @@ pub(super) fn retired(
     Ok(changes)
 }
 
+// On resume the verified staging files already occupy part of the target.
+// Account for their space, but still verify each copy before publication.
+fn staging_fits(stage: &Path, files: &Inventory, free: u64, p: &Progress) -> Result<bool> {
+    check_root(stage)?;
+    let mut needed = 0u64;
+    for (rel, (size, _)) in files {
+        p.check()?;
+        let rel = relative(rel.to_str().ok_or(PATH_ERROR)?)?;
+        let path = checked(stage, &rel)?;
+        if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size) {
+            needed = needed.checked_add(*size).ok_or(DISK_ERROR)?;
+            if needed > free {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 // Only move verified files. A failed copy never removes the original.
 // Saves, mods and modified files stay in the original directory.
 fn relocate(
@@ -160,6 +215,7 @@ fn relocate(
     source: &Path,
     destination: Option<&Path>,
     files: &Inventory,
+    published: Option<std::time::SystemTime>,
     p: &Progress,
     commit: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
@@ -177,20 +233,32 @@ fn relocate(
     if files.is_empty() {
         return Err(CHECK);
     }
-    p.total.store(bytes, Ordering::Relaxed);
-    let mut changes = Vec::with_capacity(files.len());
+    p.total.store(if destination.is_some() { bytes } else { 0 }, Ordering::Relaxed);
+    let mut removal = transaction::removal::Plan::default();
+    let mut changes = Vec::new();
     let mut buf = vec![0u8; 512 * 1024];
     for (rel, stamp @ (size, hash)) in files {
         p.check()?;
         let path = relative(rel.to_str().ok_or(PATH_ERROR)?)?;
-        epic::check_write_relative(&path)?;
+        epic::check_change(source, destination, &path)?;
         steam.check_change(&path)?;
+        if destination.is_none() {
+            if save_path(&path) {
+                continue;
+            }
+            // Keep the executable in the reversible journal. This also lets
+            // retained_exe distinguish a modified launcher from a removed one.
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && published.is_some_and(|time| removal.defer(source, &path, *size, time))
+            {
+                continue;
+            }
+        }
         let from = checked(source, &path)?;
         if !valid_file(&from, *size, hash, p)? {
             if destination.is_some() {
                 return Err("Для переноса сначала восстановите изменённые или отсутствующие файлы");
             }
-            p.add(*size, true);
             continue;
         }
         if let Some(dir) = destination {
@@ -220,8 +288,6 @@ fn relocate(
                 output.sync_all().map_err(|_| DISK_ERROR)?;
                 // The journal verifies the locked copy immediately before publication.
             }
-        } else {
-            p.add(*size, true);
         }
         changes.push(transaction::Change {
             path,
@@ -230,35 +296,188 @@ fn relocate(
             incoming: destination.map(|_| stamp.clone()),
         });
     }
-    transaction::Journal::new(target, source, destination, changes).execute(root, p, commit)
+    transaction::Journal::new(target, source, destination, changes).execute(root, p, |id| {
+        commit(id)?;
+        removal.discard(source, p);
+        Ok(())
+    })
 }
+
+// Import records are discovery hints. A Steam build also needs its original
+// depot manifests. The Epic disk cache has no independent asset digest without
+// a fresh grant, so only a verified DASH inventory can authorize removal.
+fn imported_app(record: &Record) -> Result<u32> {
+    let app = match &record.target {
+        Target::Steam(id) if !matches!(*id, 0 | 228980 | u32::MAX) => *id,
+        Target::Epic(_) => return Err(EPIC_CHECK),
+        _ => return Err(CHECK),
+    };
+    if !record.index.is_empty()
+        || !record.transaction.is_empty()
+        || record.removed
+        || record.retained_exe.is_some()
+        || !record.public_steam_dlc.is_empty()
+        || !record.epic_packages.is_empty()
+        || record.bytes == 0
+        || record.version.parse::<u64>().unwrap_or_default() == 0
+    {
+        return Err(CHECK);
+    }
+    Ok(app)
+}
+
+// A publisher can include an initial save in a depot. Preserve these even
+// if the player's current copy is byte-for-byte identical to the default.
+fn save_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("save"))
+        || path.iter().any(|part| {
+            [
+                "save",
+                "saves",
+                "saved",
+                "savedata",
+                "savegame",
+                "savegames",
+                "save.dat",
+                "savegame.dat",
+                "userdata",
+            ]
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+        })
+}
+
+// Check the complete mounted inventory before selecting any files for the
+// journal. Even a modified executable must never authorize this fallback.
+fn verified_import(record: &Record, mut files: Inventory, p: &Progress) -> Result<Inventory> {
+    let exe = record.entry.validate().map_err(|_| CHECK)?;
+    if save_path(&exe) {
+        return Err(CHECK);
+    }
+    let (path, _) = record.entry.resolve(&record.directory).ok_or(CHECK)?;
+    let mut total = 0u64;
+    let mut executable = None;
+    for (rel, stamp @ (size, hash)) in &files {
+        p.check()?;
+        if relative(rel.to_str().ok_or(CHECK)?)? != *rel
+            || hash.len() != 40
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || hash.bytes().all(|b| b == b'0')
+            || hash.bytes().all(|b| b.eq_ignore_ascii_case(&b'f'))
+        {
+            return Err(CHECK);
+        }
+        total = total.checked_add(*size).ok_or(CHECK)?;
+        if rel.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+            && executable.replace(stamp).is_some()
+        {
+            return Err(CHECK);
+        }
+    }
+    let (size, hash) = executable.ok_or(CHECK)?;
+    if total != record.bytes || *size == 0 {
+        return Err(CHECK);
+    }
+    let file = partial_file(&path, false)?.ok_or(CHECK)?;
+    if file.metadata().map_err(|_| DISK_ERROR)?.len() != *size
+        || !matches_contents_while(&mut file.take(size.saturating_add(1)), hash, None, || {
+            p.check()
+        })?
+    {
+        return Err(CHECK);
+    }
+    files.retain(|rel, _| !save_path(rel));
+    Ok(files)
+}
+
+// A queued job may outlive the library snapshot. Recheck the DASH records
+// under the publication lock as well, so a changed copy rolls back.
+fn exclusive_import(root: &Path, record: &Record) -> Result<()> {
+    check_root(root)?;
+    for entry in fs::read_dir(root).map_err(|_| DISK_ERROR)? {
+        let path = entry.map_err(|_| DISK_ERROR)?.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if !stem.starts_with("steam-") && !stem.starts_with("epic-") {
+            continue;
+        }
+        let other: Record = transaction::read(&path)
+            .map_err(|_| "Не удалось прочитать запись об установке. Обновите библиотеку.")?;
+        if !other.removed
+            && other.target != record.target
+            && other.directory.is_absolute()
+            && automatic::overlaps(&other.directory, &record.directory)
+        {
+            return Err(OVERLAP);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(target: &Target, dir: &Path, op: Operation, p: &Progress) -> Result<()> {
+    let removing = matches!(op, Operation::Remove { .. });
     let mut record = Record::load(target)
         .filter(|r| r.directory == dir)
-        .ok_or(CHECK)?;
-    let files = read_index(&record)?;
-    let old = index_path(&record)?;
-    let destination = match op {
-        Operation::Move(root) if library::drive(dir) != library::drive(&root) => {
-            check_root(&root)?;
-            let disk = library::drive(&root);
-            let (_, free) = crate::native::capacity(disk).ok_or(DISK_ERROR)?;
+        .ok_or(if removing { CHANGED } else { CHECK })?;
+    op.check_record(&record)?;
+    let (files, old, revision) = if removing && record.index.is_empty() {
+        let app = imported_app(&record)?;
+        exclusive_import(&registry(), &record)?;
+        let revision = steam::baseline::removal_revision(dir, app, &record.version).ok_or(CHECK)?;
+        let files = steam::baseline::removal_files(dir, app, &record.version).ok_or(CHECK)?;
+        (
+            verified_import(&record, files, p)?,
+            None,
+            Some((app, revision)),
+        )
+    } else {
+        (read_index(&record)?, Some(index_path(&record)?), None)
+    };
+    let destination = match &op {
+        Operation::Move(root) if library::drive(dir) != library::drive(root) => {
+            check_root(root)?;
+            let dest = root.join(key(target));
+            let (_, free) = crate::native::capacity(library::drive(root)).ok_or(DISK_ERROR)?;
             if free < record.bytes {
-                return Err(DISK_ERROR);
+                let stage = transaction::stage(&dest, target)?;
+                if !staging_fits(&stage, &files, free, p)? {
+                    return Err(DISK_ERROR);
+                }
             }
-            Some(root.join(key(target)))
+            Some(dest)
         }
-        Operation::Remove => None,
+        Operation::Remove { .. } => None,
         _ => return Err(PATH_ERROR),
     };
+    let published = if let Some((_, rev)) = &revision {
+        std::time::UNIX_EPOCH.checked_add(Duration::from_secs(rev.updated()))
+    } else if removing && !record.transaction.is_empty() {
+        fs::metadata(Record::path(target)).ok().and_then(|m| m.modified().ok())
+    } else {
+        None
+    }.filter(|t| *t <= std::time::SystemTime::now());
     relocate(
         &registry(),
         target,
         dir,
         destination.as_deref(),
         &files,
+        published,
         p,
         |id| {
+            if let Some((app, before)) = revision {
+                exclusive_import(&registry(), &record)?;
+                if steam::baseline::removal_revision(dir, app, &record.version) != Some(before) {
+                    return Err(CHANGED);
+                }
+            }
+            op.check_commit(&registry(), target)?;
             record.transaction = id.to_owned();
             if let Some(dest) = &destination {
                 if record.entry.resolve(dest).is_none() {
@@ -275,14 +494,22 @@ pub(super) fn run(target: &Target, dir: &Path, op: Operation, p: &Progress) -> R
                 record.removed = true;
                 record.retained_exe = record.executable_stamp();
                 record.index.clear();
+                // A profile switch can cancel the job during the final
+                // manifest and overlap checks, after files moved to backup.
+                p.check()?;
             }
             record.save(true)
         },
     )?;
+    let Some(old) = old else {
+        // Imports have no DASH-owned staging area or chunk hints to discard.
+        let _ = fs::remove_dir(dir);
+        return Ok(());
+    };
     let _ = fs::remove_file(old);
     // Clean up any leftover staging dir, chunk layout hints, and empty game folder.
     cleanup_cancelled_stage(target, dir, true);
-    if matches!(target, Target::Steam(_)) {
+    if removing && matches!(target, Target::Steam(_)) {
         let chunks = registry().join(format!("{}.chunks", key(target)));
         let _ = fs::remove_file(chunks);
     }
@@ -297,8 +524,7 @@ impl Launcher {
             return;
         };
         if !g.installed()
-            || self.game_in_use(g)
-            || self.rt.starting.contains(&g.uid)
+            || self.game_files_in_use(g, &source.target, &source.dir)
             || self
                 .rt
                 .transfers
@@ -309,11 +535,40 @@ impl Launcher {
             self.notice("Дождитесь завершения загрузки и закройте игру");
             return;
         }
-        if Record::load(&source.target)
-            .is_none_or(|r| r.directory != source.dir || r.index.is_empty())
-        {
+        let Some(record) = Record::load(&source.target).filter(|r| r.directory == source.dir)
+        else {
             self.notice(CHECK);
             return;
+        };
+        if record.index.is_empty() {
+            if disk.is_some() {
+                self.notice(CHECK);
+                return;
+            }
+            if let Err(message) = imported_app(&record) {
+                self.notice(message);
+                return;
+            }
+            let overlaps = |target: &Target, dir: &Path| {
+                target != &source.target
+                    && dir.is_absolute()
+                    && automatic::overlaps(dir, &source.dir)
+            };
+            if self
+                .games
+                .iter()
+                .flat_map(|game| &game.sources)
+                .any(|s| overlaps(&s.target, &s.dir))
+                || self
+                    .rt
+                    .installs
+                    .jobs
+                    .iter()
+                    .any(|j| overlaps(&j.row.target, &j.dir))
+            {
+                self.notice(OVERLAP);
+                return;
+            }
         }
         let operation = if let Some(disk) = disk {
             let Some((folder, _)) = self.destinations(i).remove(&disk) else {
@@ -322,7 +577,18 @@ impl Launcher {
             };
             Operation::Move(folder)
         } else {
-            Operation::Remove
+            let profile = self.rt.profile_key;
+            if profile != self.rt.selected_profile_key() {
+                self.notice("Профиль изменился. Выберите игру заново.");
+                return;
+            }
+            match Operation::removal(profile, &record) {
+                Ok(op) => op,
+                Err(message) => {
+                    self.notice(message);
+                    return;
+                }
+            }
         };
         let mut row = Transfer::pending(
             source.target.clone(),
@@ -340,6 +606,7 @@ impl Launcher {
             cancel: false,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
             operation,
         });
@@ -365,6 +632,7 @@ mod tests {
             source,
             destination,
             files,
+            None,
             p,
             |_| commit(),
         )
@@ -379,6 +647,177 @@ mod tests {
         )]);
         (dir, files)
     }
+    fn imported(dir: &Path) -> Record {
+        Record {
+            target: Target::Steam(7),
+            title: "Game".into(),
+            directory: dir.to_owned(),
+            entry: Entry {
+                exe: "game.exe".into(),
+                ..Default::default()
+            },
+            version: "17".into(),
+            bytes: 3,
+            index: String::new(),
+            public_steam_dlc: vec![],
+            epic_packages: Default::default(),
+            removed: false,
+            retained_exe: None,
+            transaction: String::new(),
+        }
+    }
+
+    #[test]
+    fn steam_import_removes_only_verified_content_and_keeps_default_saves() {
+        let (dir, mut files) = fixture();
+        let mut record = imported(dir.path());
+        let stamp = files[Path::new("game.exe")].clone();
+        for (name, data) in [("mod.dll", b"xyz"), ("player.SAV", b"abc")] {
+            fs::write(dir.path().join(name), data).unwrap();
+            files.insert(name.into(), stamp.clone());
+            record.bytes += stamp.0;
+        }
+        assert_eq!(imported_app(&record), Ok(7));
+        let p = super::super::tests::progress();
+        let approved = verified_import(&record, files, &p).unwrap();
+        relocate(dir.path(), None, &approved, &p, || Ok(())).unwrap();
+        assert!(!dir.path().join("game.exe").exists());
+        for (name, data) in [("mod.dll", b"xyz"), ("player.SAV", b"abc")] {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), data);
+        }
+        assert_eq!(fs::read(dir.path().join("save.dat")).unwrap(), b"player");
+    }
+
+    #[test]
+    #[ignore = "read-only check of installed Steam files, no journal or deletion"]
+    fn steam_import_local_poe_inventory_only() {
+        let path = std::env::var_os("DASH_POE_FIXTURE").expect("DASH_POE_FIXTURE");
+        let dir = Path::new(&path);
+        let mut record = imported(dir);
+        record.entry.exe = "PathOfExileSteam.exe".into();
+        record.target = Target::Steam(2694490);
+        record.version = "27643583".into();
+        record.bytes = 154852134505;
+        let app = imported_app(&record).unwrap();
+        let files = steam::baseline::removal_files(dir, app, &record.version).unwrap();
+        let approved = verified_import(&record, files, &super::super::tests::progress()).unwrap();
+        assert_eq!(approved.len(), 64475);
+        assert!(approved.contains_key(Path::new("PathOfExileSteam.exe")));
+        assert!(!approved.keys().any(|path| path.starts_with("logs")));
+        let now = Instant::now();
+        let rev = steam::baseline::removal_revision(dir, app, &record.version).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(rev.updated());
+        let mut plan = transaction::removal::Plan::default();
+        let mut skipped = 0u64;
+        let mut n = 0;
+        for (rel, (size, _)) in &approved {
+            if !rel.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && plan.defer(dir, rel, *size, time)
+            {
+                skipped += *size;
+                n += 1;
+            }
+        }
+        println!("Read-only removal plan: {n} of {} files, {skipped} bytes without payload reads in {:?}", approved.len(), now.elapsed());
+        assert!(skipped > 154_000_000_000);
+    }
+
+    #[test]
+    fn incomplete_or_changed_import_never_authorizes_file_removal() {
+        let (dir, files) = fixture();
+        let mut record = imported(dir.path());
+        let p = super::super::tests::progress();
+        record.bytes += 1;
+        assert_eq!(verified_import(&record, files.clone(), &p), Err(CHECK));
+        record.bytes -= 1;
+        let stamp = files[Path::new("game.exe")].clone();
+        let other = Inventory::from([("another.exe".into(), stamp.clone())]);
+        assert_eq!(verified_import(&record, other, &p), Err(CHECK));
+        for name in ["GAME.EXE", "../game.exe"] {
+            let mut ambiguous = files.clone();
+            ambiguous.insert(name.into(), stamp.clone());
+            record.bytes = 6;
+            assert!(verified_import(&record, ambiguous, &p).is_err());
+        }
+        record.bytes = 3;
+        fs::write(dir.path().join("game.exe"), b"mod").unwrap();
+        assert_eq!(verified_import(&record, files, &p), Err(CHECK));
+        assert_eq!(fs::read(dir.path().join("game.exe")).unwrap(), b"mod");
+        record.transaction = "published".into();
+        assert_eq!(imported_app(&record), Err(CHECK));
+        record.transaction.clear();
+        record.target = Target::Epic("ns:item:game".into());
+        assert_eq!(imported_app(&record), Err(EPIC_CHECK));
+    }
+
+    #[test]
+    fn imported_removal_rolls_back_if_another_game_claims_the_folder() {
+        let (dir, files) = fixture();
+        let root = tempfile::tempdir().unwrap();
+        let record = imported(dir.path());
+        let live = root.path().join("steam-7.json");
+        fs::write(&live, record.encoded().unwrap()).unwrap();
+        exclusive_import(root.path(), &record).unwrap();
+        let p = super::super::tests::progress();
+        let approved = verified_import(&record, files, &p).unwrap();
+        let mut other = imported(&dir.path().join("nested"));
+        other.target = Target::Steam(8);
+        let result = relocate(dir.path(), None, &approved, &p, || {
+            fs::write(root.path().join("steam-8.json"), other.encoded()?).unwrap();
+            exclusive_import(root.path(), &record)
+        });
+        assert_eq!(result, Err(OVERLAP));
+        assert_eq!(fs::read(dir.path().join("game.exe")).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn queued_removal_pins_the_profile_path_build_and_publication() {
+        let record = imported(Path::new(r"D:\Games\Example"));
+        let op = Operation::removal(7, &record).unwrap();
+        assert!(op.matches_profile(7, 7));
+        assert!(!op.matches_profile(7, 8));
+        assert!(!op.matches_profile(8, 8));
+        assert!(Operation::Install.matches_profile(7, 8));
+        assert!(Operation::Move("E:\\Games".into()).matches_profile(7, 8));
+        op.check_record(&record).unwrap();
+        let mut changed = record.clone();
+        changed.directory = r"E:\Games\Example".into();
+        assert_eq!(op.check_record(&changed), Err(CHANGED));
+        changed = record.clone();
+        changed.version = "18".into();
+        assert_eq!(op.check_record(&changed), Err(CHANGED));
+        changed = record.clone();
+        changed.index = "a".repeat(64);
+        changed.transaction = "1".into();
+        assert_eq!(op.check_record(&changed), Err(CHANGED));
+        let indexed = Operation::removal(7, &changed).unwrap();
+        changed.transaction = "2".into();
+        assert_eq!(indexed.check_record(&changed), Err(CHANGED));
+    }
+
+    #[test]
+    fn removal_rolls_back_if_the_publication_changes_during_verification() {
+        let (dir, files) = fixture();
+        let root = tempfile::tempdir().unwrap();
+        let mut record = imported(dir.path());
+        record.index = "a".repeat(64);
+        record.transaction = "1".into();
+        let op = Operation::removal(7, &record).unwrap();
+        let live = root.path().join("steam-7.json");
+        assert_eq!(op.check_commit(root.path(), &record.target), Err(CHANGED));
+        fs::write(&live, record.encoded().unwrap()).unwrap();
+        op.check_commit(root.path(), &record.target).unwrap();
+        let p = super::super::tests::progress();
+        let result = relocate(dir.path(), None, &files, &p, || {
+            record.transaction = "2".into();
+            fs::write(&live, record.encoded()?).unwrap();
+            op.check_commit(root.path(), &record.target)
+        });
+        assert_eq!(result, Err(CHANGED));
+        assert_eq!(fs::read(dir.path().join("game.exe")).unwrap(), b"abc");
+        assert_eq!(fs::read(live).unwrap(), record.encoded().unwrap());
+    }
+
     #[test]
     fn patch_local_retired_files_report_reads_before_publication() {
         let root = tempfile::tempdir().unwrap();
@@ -550,6 +989,92 @@ mod tests {
         assert!(!dir.path().join("game.exe").exists());
         assert_eq!(fs::read(dir.path().join("save.dat")).unwrap(), b"player");
     }
+    #[test]
+    fn fast_removal_skips_payloads_preserves_saves_and_waits_for_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, mut files) = fixture();
+        let source = dir.path();
+        let pack = source.join("large.pak");
+        let size = 1u64 << 30;
+        fs::File::create(&pack).unwrap().set_len(size).unwrap();
+        files.insert("large.pak".into(), (size, "0".repeat(40)));
+        let stamp = files[Path::new("game.exe")].clone();
+        for path in ["Player.SAV", "changing.pak", "link.pak"] {
+            fs::write(source.join(path), b"abc").unwrap();
+            files.insert(path.into(), stamp.clone());
+        }
+        fs::write(source.join("settings.ini"), b"cfg").unwrap();
+        files.insert("settings.ini".into(), stamp.clone());
+        fs::hard_link(source.join("link.pak"), source.join("extra")).unwrap();
+        let time = std::time::SystemTime::now() + Duration::from_secs(2);
+        let target = Target::Steam(7);
+        let p = super::super::tests::progress();
+        let failed = super::relocate(root.path(), &target, source, None, &files, Some(time), &p, |_| {
+            assert!(pack.exists());
+            Err("commit failed")
+        });
+        assert_eq!(failed, Err("commit failed"));
+        assert!(pack.exists() && source.join("game.exe").exists());
+        let p = super::super::tests::progress();
+        super::relocate(root.path(), &target, source, None, &files, Some(time), &p, |_| {
+            assert!(pack.exists());
+            fs::rename(source.join("changing.pak"), source.join("before")).unwrap();
+            fs::write(source.join("changing.pak"), b"new").unwrap();
+            Ok(())
+        }).unwrap();
+        assert!(!pack.exists() && !source.join("game.exe").exists());
+        assert_eq!(p.total.load(Ordering::Relaxed), 0);
+        assert_eq!(p.done.load(Ordering::Relaxed), 0);
+        assert!(p.processed.load(Ordering::Relaxed) < 1024);
+        assert_eq!(fs::read(source.join("changing.pak")).unwrap(), b"new");
+        assert_eq!(fs::read(source.join("settings.ini")).unwrap(), b"cfg");
+        for path in ["Player.SAV", "link.pak", "extra"] {
+            assert_eq!(fs::read(source.join(path)).unwrap(), b"abc");
+        }
+        assert!(p.backup_note.get().is_some());
+    }
+
+    #[test]
+    #[ignore = "local NTFS performance check with disposable inventory"]
+    fn synthetic_uninstall_without_payload_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, mut files) = fixture();
+        let p = super::super::tests::progress();
+        let n = 4096;
+        let size = 1024 * 1024;
+        for i in 0..n {
+            let path = PathBuf::from(format!(r"Bundles\{}\{i}.bundle.bin", i / 256));
+            let out = dir.path().join(&path);
+            if i % 256 == 0 {
+                fs::create_dir_all(out.parent().unwrap()).unwrap();
+            }
+            fs::File::create_new(out).unwrap().set_len(size).unwrap();
+            files.insert(path, (size, "0".repeat(40)));
+        }
+        let start = Instant::now();
+        super::relocate(root.path(), &Target::Steam(7), dir.path(), None, &files,
+            Some(std::time::SystemTime::now() + Duration::from_secs(2)), &p, |_| Ok(())).unwrap();
+        let read = p.processed.load(Ordering::Relaxed);
+        println!("Removed {n} assets in {:?}, {read} payload bytes on meter", start.elapsed());
+        assert!(p.backup_note.get().is_none());
+        assert!(!dir.path().join("Bundles").exists());
+        assert_eq!(fs::read(dir.path().join("save.dat")).unwrap(), b"player");
+        assert!(read < 1024);
+    }
+
+    #[test]
+    fn move_reserves_only_unstaged_space_and_updates_preserve_saves() {
+        let (dir, mut files) = fixture();
+        let p = super::super::tests::progress();
+        let stamp = files[Path::new("game.exe")].clone();
+        files.insert("Player.SAV".into(), stamp.clone());
+        assert!(staging_fits(dir.path(), &files, 3, &p).unwrap());
+        assert!(!staging_fits(dir.path(), &files, 2, &p).unwrap());
+        fs::write(dir.path().join("Player.SAV"), b"abc").unwrap();
+        let new = Inventory::from([("game.exe".into(), stamp)]);
+        assert!(retired(dir.path(), &files, &new, &p).unwrap().is_empty());
+    }
+
     #[test]
     fn unmodified_game_files_only() {
         let (dir, mut files) = fixture();

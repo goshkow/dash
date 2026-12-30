@@ -192,6 +192,23 @@ impl Asset for Art {
         async move { decode(key) }
     }
 }
+pub(crate) const ART_LIMIT: usize = 32 * 1024 * 1024;
+
+// Steam caches and sidecar images next to an executable can change during
+// a load. Check the opened file and cap the read even if it grows.
+pub(crate) fn local_bytes(path: &std::path::Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let size = meta.len();
+    if !meta.is_file() || size == 0 || size > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size).then_some(bytes)
+}
+
 // Steam stores editorial art in AVIF. Decode on the asset worker with a
 // per-picture budget, independent of optional Windows codec installations.
 fn decode_asset(buf: &[u8]) -> image::ImageResult<image::DynamicImage> {
@@ -668,6 +685,9 @@ impl<const EDGE: u32> RecentCommunityImages<EDGE> {
         self.0.push_front(entry);
         let capacity = match EDGE {
             0..=200 => 64,
+            // Workshop can show 24 covers plus an overscan row of up to 8.
+            // Keep them across redraws (at most 54 MiB of decoded RGBA).
+            660 => 32,
             201..=768 => 14,
             _ => 6,
         };
@@ -678,6 +698,24 @@ impl<const EDGE: u32> RecentCommunityImages<EDGE> {
         }
     }
 }
+
+#[test]
+fn workshop_redraw_keeps_visible_covers_and_bounds_scrolled_history() {
+    let mut keys = RecentCommunityImages::<660>::default();
+    for count in [18, 24, 32] {
+        for _ in 0..2 {
+            for id in 0..count {
+                assert!(keys.touch(&id.to_string(), None).is_none());
+            }
+        }
+    }
+    for id in 32..100 {
+        let evicted = keys.touch(&id.to_string(), None).unwrap();
+        assert_eq!(evicted.key, (id - 32).to_string());
+    }
+    assert_eq!(keys.0.len(), 32);
+}
+
 #[test]
 fn community_cache_bounds_largest_images_and_keeps_recent_entries() {
     let mut keys = RecentCommunityImages::<1366>::default();

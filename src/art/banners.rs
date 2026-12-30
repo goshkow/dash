@@ -1,4 +1,4 @@
-use super::{decode_asset, has_art_detail, Kind, LocalFiles, Remote, LINKS, MEDIA};
+use super::{decode_asset, has_art_detail, Kind, LocalFiles, Remote, ART_LIMIT, LINKS, MEDIA};
 use crate::library::network::{app_url, cached_steam_art, checked_art, hashed_art, steam_art};
 use image::DynamicImage;
 
@@ -151,7 +151,9 @@ pub(super) fn external_art(
     };
     let id = steam_id(name);
     let game = id.is_some() || name.starts_with("epic-");
-    let local = |file: &std::path::PathBuf| usable(&std::fs::read(file).ok()?, slot, game);
+    let local = |file: &std::path::PathBuf| {
+        usable(&super::local_bytes(file, ART_LIMIT)?, slot, game)
+    };
     if let Some(image) = files[slot].as_ref().and_then(local) {
         return Some(image);
     }
@@ -263,6 +265,28 @@ mod tests {
                 .width(),
             1920
         );
+    }
+
+    #[test]
+    fn oversized_local_banner_falls_back_to_the_poster() {
+        let temp = tempfile::tempdir().unwrap();
+        let hero = temp.path().join("hero.png");
+        let cover = temp.path().join("cover.png");
+        DynamicImage::new_rgb8(320, 180).save(&hero).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&hero)
+            .unwrap()
+            .set_len(ART_LIMIT as u64 + 1)
+            .unwrap();
+        DynamicImage::new_rgb8(160, 240).save(&cover).unwrap();
+        let image = external_art(
+            "files-test-oversize-banner",
+            Kind::Hero,
+            &[Some(cover), Some(hero), None],
+        )
+        .unwrap();
+        assert_eq!(image.width(), 160);
     }
 
     #[test]

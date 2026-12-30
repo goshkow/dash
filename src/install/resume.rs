@@ -62,6 +62,8 @@ pub(super) struct Receipt {
     drive: char,
     location: String,
     pub(super) fresh: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) verify_files: bool,
     // Legacy Steam jobs predate the in-launcher agreements screen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) terms_checked: bool,
@@ -91,9 +93,10 @@ impl Receipt {
         dir: &Path,
         fresh: bool,
     ) -> Result<Self> {
-        Self::start(root, identity, target, dir, fresh, None, None, None)
+        Self::start(root, identity, target, dir, fresh, None, None, None, false)
     }
 
+    #[cfg(test)]
     pub(super) fn manual(
         root: &Path,
         identity: &str,
@@ -103,7 +106,7 @@ impl Receipt {
         version: Option<&str>,
         choice: Option<Choice>,
     ) -> Result<Self> {
-        Self::start(root, identity, target, dir, fresh, None, version, choice)
+        Self::start(root, identity, target, dir, fresh, None, version, choice, false)
     }
 
     pub(super) fn new_update(
@@ -123,11 +126,12 @@ impl Receipt {
             Some(gate),
             Some(version),
             None,
+            false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start(
+    pub(super) fn start(
         root: &Path,
         identity: &str,
         target: &Target,
@@ -136,6 +140,7 @@ impl Receipt {
         background: Option<Gate>,
         version: Option<&str>,
         choice: Option<Choice>,
+        verify_files: bool,
     ) -> Result<Self> {
         let owner = owner_key(target.store(), identity).ok_or(PATH_ERROR)?;
         storage::check_root(dir)?;
@@ -149,6 +154,7 @@ impl Receipt {
             drive: library::drive(dir),
             location: fingerprint(dir.to_str().ok_or(PATH_ERROR)?),
             fresh,
+            verify_files,
             terms_checked: matches!(target, Target::Steam(_)) && background != Some(Gate::Review),
             paused: background == Some(Gate::Review),
             progress: (0, 0),
@@ -348,6 +354,7 @@ impl Receipt {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
             receipt: Some(self),
         })
@@ -449,6 +456,26 @@ impl Queue {
 }
 
 impl Launcher {
+    // A transient license refresh is not a negative lookup. Do not mark the
+    // slot as restored until provider() can evaluate its actual entitlements.
+    fn receipt_session_ready(&self, store: Store, slot: u64) -> bool {
+        match store {
+            Store::Steam => self
+                .rt
+                .all_steam()
+                .any(|s| s.generation == slot && !s.licenses_changing),
+            Store::Epic => self.rt.all_epic().any(|e| {
+                e.generation == slot
+                    && e.session.as_ref().is_some_and(|session| {
+                        let user = session.user_details();
+                        user.account_id.as_deref() == Some(e.id.as_str())
+                            && matches!(e.renewal_pending(user.expires_at), Ok(false))
+                    })
+            }),
+            _ => false,
+        }
+    }
+
     pub(super) fn restore_downloads(&mut self, cx: &mut Cx) {
         if cfg!(any(test, feature = "previews"))
             || self.demo
@@ -469,6 +496,7 @@ impl Launcher {
                     && s.connected()
                     && s.session.is_some()
                     && s.games.is_some()
+                    && self.receipt_session_ready(Store::Steam, s.generation)
             })
             .filter_map(|s| Some((s.generation, owner_key(Store::Steam, &s.id?.to_string())?)));
         let epic = self
@@ -478,6 +506,7 @@ impl Launcher {
                 !loaded.contains(&e.generation)
                     && e.session.is_some()
                     && e.library.as_ref().is_some_and(|lib| lib.id == e.id)
+                    && self.receipt_session_ready(Store::Epic, e.generation)
             })
             .filter_map(|e| Some((e.generation, owner_key(Store::Epic, &e.id)?)));
         let accounts: Vec<_> = steam.chain(epic).collect();
@@ -522,6 +551,17 @@ impl Launcher {
                 let mut changed = false;
                 for (slot, receipt) in rows {
                     let target = &receipt.target;
+                    let Some(identity) = app.rt.identity(slot) else {
+                        continue;
+                    };
+                    if !receipt.belongs_to(&identity) {
+                        continue;
+                    }
+                    // The session could start renewing during the disk read.
+                    if !app.receipt_session_ready(target.store(), slot) {
+                        app.rt.installs.restored.remove(&slot);
+                        continue;
+                    }
                     if app.rt.installs.contains(target)
                         || app.provider(target, slot).is_err()
                         || app
@@ -532,9 +572,6 @@ impl Launcher {
                     {
                         continue;
                     }
-                    let Some(identity) = app.rt.identity(slot) else {
-                        continue;
-                    };
                     let Some((g, source)) =
                         app.games.iter().filter(|g| !app.hidden(g)).find_map(|g| {
                             g.sources
@@ -957,6 +994,31 @@ mod tests {
         assert!(recovered.review_receipt().unwrap().needs_review());
         assert_eq!(recovered.row.phase, Phase::Paused);
         assert_eq!(fs::read(stage.join("part")).unwrap(), b"keep");
+    }
+
+    #[gpui::test]
+    fn restoring_waits_for_current_licenses_and_matching_epic_session(cx: &mut gpui::TestAppContext) {
+        use egs_api::{api::types::account::UserData, EpicGames};
+        use gpui::AppContext;
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.rt.steam.generation = 21;
+            a.rt.steam.licenses_changing = true;
+            assert!(!a.receipt_session_ready(Store::Steam, 21));
+            a.rt.steam.licenses_changing = false;
+            assert!(a.receipt_session_ready(Store::Steam, 21));
+
+            a.rt.egs.generation = 22;
+            a.rt.egs.id = EPIC.into();
+            let mut user = UserData::new();
+            user.account_id = Some(EPIC.into());
+            let mut api = EpicGames::new();
+            api.set_user_details(user);
+            a.rt.egs.session = Some(Arc::new(api));
+            assert!(a.receipt_session_ready(Store::Epic, 22));
+            a.rt.egs.id = "different".into();
+            assert!(!a.receipt_session_ready(Store::Epic, 22));
+        });
     }
 
     #[gpui::test]

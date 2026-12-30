@@ -102,6 +102,18 @@ fn bytes(path: &Path, budget: &mut u64, deadline: Deadline) -> Option<Vec<u8>> {
     (buf.len() as u64 == len).then_some(buf)
 }
 
+// Only raw BuildPatch bytes are cached. Both callers revalidate them against
+// the current account's authorized build, digest and mirror before use.
+fn cached_bytes(root: &Path, key: &str, deadline: Deadline) -> Option<Vec<u8>> {
+    let path = disk::lookup(root, key)?;
+    let mut budget = MAX_MANIFEST as u64;
+    bytes(&path, &mut budget, deadline)
+}
+
+pub(in crate::install::epic) fn install_manifest(key: &str) -> Option<Vec<u8>> {
+    cached_bytes(&disk::root()?, key, Deadline::start())
+}
+
 fn verified(data: &[u8], asset: &Element, url: &url::Url) -> Option<Descriptor> {
     let (m, _, _) = checked_selected_manifest(
         data,
@@ -183,9 +195,7 @@ fn reuse_before(
         }
     }
     let cached = cache.and_then(|root| {
-        let path = disk::lookup(root, &key)?;
-        let mut budget = MAX_MANIFEST as u64;
-        let data = bytes(&path, &mut budget, deadline)?;
+        let data = cached_bytes(root, &key, deadline)?;
         verified(&data, asset, &url)
     });
     let info = if let Some(cached) = cached {
@@ -220,6 +230,7 @@ pub(in crate::install::epic) async fn descriptor(
         app,
         Some(account),
         Mode::Existing(&Packages::default()),
+        |_| None, // reuse_before already checked the launch cache.
     )
     .await?;
     deadline.check()?;

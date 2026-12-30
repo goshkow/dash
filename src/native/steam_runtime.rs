@@ -449,6 +449,7 @@ fn setup_guard(root: &Path) -> Result<File, &'static str> {
     Ok(guard)
 }
 
+#[derive(PartialEq, Eq)]
 struct Record {
     version: String,
     packages: Vec<Package>,
@@ -1152,7 +1153,11 @@ fn install_from(
             }
         }
     }
-    if old.is_empty() && !setup.recovering {
+    // A Valve update can leave a launchable installation without our flat
+    // receipt. Keep it usable through acquisition and staging. Its inventory
+    // still cannot authorize reusing or retiring any files.
+    let defer_pending = !old.is_empty() || (!setup.recovering && is_installed(root));
+    if !defer_pending && !setup.recovering {
         // An incomplete installation must never be launched.
         ownership::mark_pending(&pending)?;
     }
@@ -1189,6 +1194,7 @@ fn install_from(
     let cached = verified.len();
     let needed_bytes: u64 = archives.iter().map(|(pkg, _)| pkg.size).sum();
     check_runtime_disk_space(root, needed_bytes)?;
+    // Even an entirely cached update must claim the publication guard.
     if !current || total > 0 {
         verified.extend(acquire(&archives, &idle, &|done, _| {
             if done > 0 {
@@ -1264,7 +1270,7 @@ fn install_from(
     }
     idle()?;
     setup.before_publication()?;
-    if !old.is_empty() {
+    if defer_pending {
         ownership::mark_pending(&pending)?;
     }
     for (rel, directory) in &prepared.writes {
@@ -1335,13 +1341,49 @@ fn check_runtime_disk_space(root: &Path, needed_wire_bytes: u64) -> Result<(), &
     Ok(())
 }
 
-pub(crate) fn ensure_installed_or_updated(
-    update_existing: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupIntent {
+    Install,
+    ManualUpdate,
+    UpdateBeforePlay,
+}
+
+#[cfg(any(test, not(feature = "previews")))]
+fn previous_for_play(root: &Path, intent: SetupIntent) -> Option<Record> {
+    if intent != SetupIntent::UpdateBeforePlay
+        || !publication_finished(root)
+        || !ownership::owned(root)
+    {
+        return None;
+    }
+    read_record(root, Inventory::All).filter(|r| core_images_present(root, &r.entries))
+}
+
+#[cfg(any(test, not(feature = "previews")))]
+fn can_keep_previous(
+    root: &Path,
+    previous: Option<&Record>,
+    error: &'static str,
+    busy: impl FnOnce(&Path) -> bool,
+) -> bool {
+    // A failed optional transfer must not turn a verified, unchanged runtime
+    // into a failed launch. No fallback on repair, verification or write errors.
+    error == DOWNLOAD_FAILED
+        && previous.is_some_and(|record| {
+            previous_for_play(root, SetupIntent::UpdateBeforePlay).as_ref() == Some(record)
+                && damaged_files(root, &record.entries).is_empty()
+                && !busy(root)
+        })
+}
+
+pub(crate) fn ensure_installed_or_updated<T>(
+    intent: SetupIntent,
     progress: impl Fn(SetupProgress),
+    begin_write: impl FnOnce() -> Option<T>,
 ) -> Result<PathBuf, &'static str> {
     #[cfg(any(test, feature = "previews"))]
     {
-        let _ = (update_existing, progress);
+        let _ = (intent, progress, begin_write);
         Err("Недоступно в тестовом режиме.")
     }
     #[cfg(not(any(test, feature = "previews")))]
@@ -1356,7 +1398,8 @@ pub(crate) fn ensure_installed_or_updated(
                 return Err(error);
             }
         }
-        if !update_existing && owns_installation(&root)
+        if intent == SetupIntent::Install
+            && owns_installation(&root)
             && complete_install(&root)
                 .is_some_and(|(_, entries)| damaged_files(&root, &entries).is_empty())
         {
@@ -1374,26 +1417,44 @@ pub(crate) fn ensure_installed_or_updated(
             .build()
             .map_err(|_| DOWNLOAD_FAILED)?;
 
-        let manifest_raw = rt.block_on(async {
+        let previous = previous_for_play(&root, intent);
+        let manifest = rt.block_on(async {
             match download_manifest(&client).await {
-                Err(DOWNLOAD_FAILED) => {
+                Err(DOWNLOAD_FAILED) if previous.is_none() => {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     download_manifest(&client).await
                 }
                 other => other,
             }
-        })?;
-        let result = install_with(
-            &root,
-            &manifest_raw,
-            super::steam_client::runtime_busy,
-            &progress,
-            |archives, idle, pkg_progress| {
-                rt.block_on(packages::fetch(&client, archives, idle, pkg_progress, &progress))
-            },
-        );
+        });
+        // Hold the guard across unpack, publication, and final verification.
+        // A final exit during download may instead withdraw the reservation.
+        let mut _write = None;
+        let result = manifest.and_then(|raw| {
+            install_with(
+                &root,
+                &raw,
+                super::steam_client::runtime_busy,
+                &progress,
+                |archives, idle, pkg_progress| {
+                    let verified = rt.block_on(packages::fetch(
+                        &client, archives, idle, pkg_progress, &progress,
+                    ))?;
+                    _write = Some(begin_write().ok_or(
+                        "Установка модуля Steam остановлена при закрытии DASH.",
+                    )?);
+                    Ok(verified)
+                },
+            )
+        });
         invalidate_update_cache();
-        result?;
+        if let Err(error) = result {
+            if can_keep_previous(&root, previous.as_ref(), error, super::steam_client::runtime_busy)
+            {
+                return Ok(root);
+            }
+            return Err(error);
+        }
         if !owns_installation(&root) || !is_installed(&root) {
             return Err(VERIFY_FAILED);
         }
@@ -1706,6 +1767,59 @@ mod tests {
     }
 
     #[test]
+    fn runtime_update_and_recovery_never_publish_over_game_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let (initial, archive) = runtime_fixture(1);
+        let install = |raw: &str, zip: &[u8]| {
+            install_packages(&root, raw, |_| false, |_, _| {}, |_, path| {
+                fs::write(path, zip).map_err(|_| DISK_FAILED)
+            }).unwrap();
+        };
+        install(&initial, &archive);
+        let files = [
+            "userdata/18/1422450/local/cfg/video.txt",
+            "userdata/18/1422450/remote/settings.cfg",
+            "config/loginusers.vdf",
+            "steamapps/appmanifest_1422450.acf",
+        ];
+        for path in files {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, path).unwrap();
+        }
+        let update = build_zip(&[
+            ("steam.exe", b"2", 0),
+            ("steamclient64.dll", b"dll", 8),
+            ("UserData/18/1422450/local/cfg/video.txt", b"default", 0),
+            (files[1], b"default", 8),
+            (files[2], b"default", 0),
+            (files[3], b"default", 0),
+        ]);
+        let raw = format!(r#""win64" {{ "version" "2" {} }}"#, archive_entry("steam_win64", &update));
+        let verify = || {
+            assert_eq!(fs::read(root.join("steam.exe")).unwrap(), b"2");
+            for path in files {
+                assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+            }
+            let (_, inventory) = installation_record(&root).unwrap();
+            assert_eq!(inventory.len(), CORE_IMAGES.len());
+        };
+        install(&raw, &update);
+        verify();
+        for name in [ownership::OWNER, RECEIPT, INDEX] {
+            fs::remove_file(root.join("package").join(name)).unwrap();
+        }
+        install_from(&root, &raw, |_| false, |_| {}, |archives, _, _| {
+            assert!(archives.is_empty());
+            Ok(vec![])
+        }, |path| recovery::legacy_at(path, temp.path(), |_| true)).unwrap();
+        verify();
+        install_packages(&root, &raw, |_| false, |_, _| panic!("unnecessary repair"),
+            |_, _| panic!("unnecessary download")).unwrap();
+    }
+
+    #[test]
     fn legacy_runtime_does_not_claim_a_changed_registration_or_broken_archive() {
         let temp = tempfile::tempdir().unwrap();
         let (root, raw, zip) = legacy_copy(temp.path());
@@ -1754,6 +1868,35 @@ mod tests {
     }
 
     #[test]
+    fn optional_steam_update_keeps_only_the_same_intact_idle_runtime_on_network_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let intent = SetupIntent::UpdateBeforePlay;
+        assert!(previous_for_play(&root, intent).is_none());
+        let (raw, zip) = runtime_fixture(1);
+        install_packages(&root, &raw, |_| false, |_, _| {}, |_, part| {
+            fs::write(part, &zip).map_err(|_| DISK_FAILED)
+        }).unwrap();
+        assert!(previous_for_play(&root, SetupIntent::Install).is_none());
+        assert!(previous_for_play(&root, SetupIntent::ManualUpdate).is_none());
+        let mut previous = previous_for_play(&root, intent).unwrap();
+        let resume = |record: Option<&Record>, error| {
+            can_keep_previous(&root, record, error, |_| false)
+        };
+        assert!(!resume(None, DOWNLOAD_FAILED));
+        assert!(resume(Some(&previous), DOWNLOAD_FAILED));
+        for error in [BUSY, VERIFY_FAILED, MANIFEST_FAILED, DISK_FAILED] {
+            assert!(!resume(Some(&previous), error));
+        }
+        assert!(!can_keep_previous(&root, Some(&previous), DOWNLOAD_FAILED, |_| true));
+        previous.version.push('0');
+        assert!(!resume(Some(&previous), DOWNLOAD_FAILED));
+        let previous = previous_for_play(&root, intent).unwrap();
+        fs::write(root.join("steam.exe"), b"2").unwrap();
+        assert!(!resume(Some(&previous), DOWNLOAD_FAILED));
+    }
+
+    #[test]
     fn maintenance_repairs_only_damaged_archives_and_prunes_after_success() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("steam-runtime");
@@ -1783,6 +1926,38 @@ mod tests {
         install_packages(&root, &raw, |_| false, |_, _| {}, |_, _| panic!("unneeded download")).unwrap();
         assert!(!old.exists() && !archive.exists());
         assert_eq!(fs::read(dir.join(RECEIPT)).unwrap(), before);
+    }
+
+    #[test]
+    fn runtime_without_private_receipt_stays_usable_until_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam-runtime");
+        let dir = root.join("package");
+        let (first, zip) = runtime_fixture(1);
+        install_packages(&root, &first, |_| false, |_, _| {}, |_, part| {
+            fs::write(part, &zip).map_err(|_| DISK_FAILED)
+        }).unwrap();
+        fs::remove_file(dir.join(RECEIPT)).unwrap();
+        assert!(ownership::owned(&root) && is_installed(&root));
+
+        let (next, zip) = runtime_fixture(2);
+        let failed = install_with(&root, &next, |_| false, |_| {}, |archives, _, _| {
+            assert!(!archives.is_empty());
+            assert!(!dir.join(PENDING).exists());
+            Err(DOWNLOAD_FAILED)
+        });
+        assert_eq!(failed, Err(DOWNLOAD_FAILED));
+        assert!(ownership::owned(&root) && is_installed(&root));
+        assert_eq!(fs::read(root.join("steam.exe")).unwrap(), b"1");
+
+        // Once the first replacement lands, interruptions must block launch.
+        let busy = |root: &Path| fs::read(root.join("steam.exe")).unwrap() == b"2";
+        let interrupted = install_packages(&root, &next, busy, |_, _| {}, |_, part| {
+            fs::write(part, &zip).map_err(|_| DISK_FAILED)
+        });
+        assert_eq!(interrupted, Err(BUSY));
+        assert!(dir.join(PENDING).exists());
+        assert!(!is_installed(&root));
     }
 
     #[test]

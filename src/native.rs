@@ -94,6 +94,11 @@ pub fn capacity(letter: char) -> Option<(u64, u64)> {
 }
 pub fn log(event: &str) {
     use std::io::Write;
+    // Simulated network and account failures must not pollute a real
+    // installation's diagnostics (or rotate its log).
+    if cfg!(any(test, feature = "previews")) {
+        return;
+    }
     let dir = crate::library::data_path();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("dash.log");

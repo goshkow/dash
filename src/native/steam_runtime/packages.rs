@@ -340,6 +340,20 @@ async fn download(
     Err(DOWNLOAD_FAILED)
 }
 
+// A process snapshot is expensive relative to a network chunk. The archive
+// handle denies other writers until publication, which rechecks independently.
+fn check_stream_idle(
+    last: &mut Option<Instant>,
+    now: Instant,
+    idle: &dyn Fn() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(100)) {
+        idle()?;
+        *last = Some(now);
+    }
+    Ok(())
+}
+
 async fn once(
     client: &reqwest::Client,
     pkg: &Package,
@@ -368,13 +382,15 @@ async fn once(
         offset,
         pkg.size,
     )?;
+    let mut last_check = None;
     if total != offset {
+        check_stream_idle(&mut last_check, Instant::now(), idle)?;
         reset(file)?;
         report(0);
         hash = Sha256::new();
     }
     while let Some(bytes) = response.chunk().await.map_err(|_| DOWNLOAD_FAILED)? {
-        idle()?;
+        check_stream_idle(&mut last_check, Instant::now(), idle)?;
         total = total.saturating_add(bytes.len() as u64);
         if total > pkg.size {
             return Err(VERIFY_FAILED);
@@ -414,6 +430,25 @@ pub(super) fn cached(path: &Path, pkg: &Package) -> Result<Option<File>, &'stati
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn streaming_checks_first_write_and_detects_a_new_writer_without_scanning_every_chunk() {
+        let start = Instant::now();
+        let mut last = None;
+        let calls = Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { Ok(()) } else { Err(BUSY) }
+        };
+        for ms in 0..100 {
+            check_stream_idle(&mut last, start + Duration::from_millis(ms), &probe).unwrap();
+        }
+        assert_eq!(calls.get(), 1);
+        let later = start + Duration::from_millis(100);
+        assert_eq!(check_stream_idle(&mut last, later, &probe), Err(BUSY));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(last, Some(start));
+    }
 
     #[test]
     fn concurrent_resume_reports_each_byte_once_and_rolls_back_rejected_ranges() {

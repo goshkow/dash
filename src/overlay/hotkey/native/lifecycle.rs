@@ -240,6 +240,7 @@ fn native_overlay_game_panel_lifecycle() {
     window.foreground_for_thread();
     unsafe { ShowWindow(owner.0, SW_SHOWMINNOACTIVE) };
     assert!(game.valid() && !game.visible());
+    verify_process(game, Some(&name));
     assert!(!game.resume_from(panel) && !game.present_panel(panel));
     assert!(game.options().is_none() && game.reminder_options().is_none());
     unsafe { ShowWindow(owner.0, SW_RESTORE) };

@@ -1171,9 +1171,10 @@ impl Launcher {
                     s.games.as_deref()?.iter().find(|g| g.appid == appid)?;
                     Some(s.dlc.get(&appid).cloned().unwrap_or_default())
                 }) {
-                    let msg = "Загрузка на паузе. Steam перестал подтверждать права на игру или дополнение";
-                    self.rt.transfer_msg = msg.to_owned();
-                    self.notice(msg);
+                    // Report the pause in Downloads, as for Epic. A background
+                    // inventory event must not replace the current dialog.
+                    self.rt.transfer_msg =
+                        "Загрузка на паузе. Steam перестал подтверждать права на игру или дополнение".into();
                 }
                 self.rt.revision += 1;
                 self.check_claim_inventory(generation, cx);

@@ -112,7 +112,7 @@ enum Popup {
     Filters,
     Hidden,
     Context(usize),
-    Remove(usize),
+    Remove(usize, u64),
     Add,
     Friend(usize),
     Social(crate::social_actions::View),
@@ -385,6 +385,8 @@ impl Launcher {
                         | "glass-game"
                         | "glass-dock"
                         | "library-news"
+                        | "home-news"
+                        | "compact-home-news"
                         | "friends-shelf"
                         | "home-gift"
                         | "topics"
@@ -991,7 +993,11 @@ impl Launcher {
                     return;
                 }
                 A::Show(D::Delete(i)) => {
-                    self.popup = D::Remove(i);
+                    if let Some(key) = self.removal_key(i) {
+                        self.popup = D::Remove(i, key);
+                    } else {
+                        self.notice("Игра или путь изменились. Выберите игру ещё раз.");
+                    }
                     cx.notify();
                     return;
                 }
@@ -2106,8 +2112,8 @@ fn main() -> Result<()> {
         .eq([std::ffi::OsString::from("--prepare-steam")])
     {
         use std::io::Write;
-        use native::steam_runtime::SetupProgress;
-        let result = native::steam_runtime::ensure_installed_or_updated(true, |stage| {
+        use native::steam_runtime::{SetupIntent, SetupProgress};
+        let progress = |stage| {
             let mut out = std::io::stdout().lock();
             let _ = match stage {
                 SetupProgress::Packages(n, total) => writeln!(out, "packages {n} {total}"),
@@ -2116,7 +2122,10 @@ fn main() -> Result<()> {
                 SetupProgress::Applying => writeln!(out, "applying 0 0"),
             };
             let _ = out.flush();
-        });
+        };
+        let result = native::steam_runtime::ensure_installed_or_updated(
+            SetupIntent::ManualUpdate, progress, || Some(()),
+        );
         if let Err(message) = result {
             native::log(&format!("Steam setup: {message}"));
             std::process::exit(2);
@@ -3564,7 +3573,7 @@ fn main() -> Result<()> {
                         }
                         Some(
                             "glass" | "glass-game" | "glass-dock" | "library-news" | "docs-library"
-                            | "friends-shelf" | "home-gift",
+                            | "friends-shelf" | "home-gift" | "home-news" | "compact-home-news",
                         ) => {
                             let mode = app.snapshot.clone().unwrap();
                             app.rt.prefs.top_nav = true;
@@ -3572,8 +3581,17 @@ fn main() -> Result<()> {
                             if mode == "docs-library" {
                                 app.rt.name = "Player".into();
                             }
-                            if mode == "library-news" || mode == "docs-library" {
-                                app.goto(P::Games);
+                            if mode.ends_with("-news") || mode == "docs-library" {
+                                if mode.ends_with("home-news") {
+                                    app.goto(P::Home);
+                                    app.scroll = std::env::var("DASH_PREVIEW_SCROLL")
+                                        .ok()
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(size_h - 76.);
+                                    app.target = app.scroll;
+                                } else {
+                                    app.goto(P::Games);
+                                }
                                 for g in app.games.iter().filter(|g| g.owned) {
                                     if let Some(&(title, date, _)) = steam_data::news(g.key).first()
                                     {

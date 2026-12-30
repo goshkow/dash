@@ -34,7 +34,7 @@ impl Candidate {
 impl Surface {
     fn launch_area(self) -> Option<i64> {
         let hwnd = self.hwnd as HWND;
-        if self.pid == std::process::id() || !self.visible() || !self.game_surface() {
+        if self.pid == std::process::id() || !self.valid() || !self.game_surface() {
             return None;
         }
         let mut cloaked = 0u32;
@@ -51,6 +51,12 @@ impl Surface {
             {
                 return None;
             }
+        }
+        // A fullscreen game can start minimized behind Big Picture. Its
+        // client rect is then empty. Treat it as a last resort and restore
+        // without activation before re-checking its real size and owner.
+        if unsafe { IsIconic(hwnd) } != 0 {
+            return Some(0);
         }
         let rect = self.client_rect()?;
         let width = i64::from(rect.right) - i64::from(rect.left);
@@ -89,7 +95,7 @@ impl Surface {
             .filter_map(|window| {
                 let area = window.launch_area()?;
                 Some((
-                    target.launch_rank(&window.executable()?, games, area)?,
+                    (area > 0, target.launch_rank(&window.executable()?, games, area)?),
                     window,
                 ))
             })

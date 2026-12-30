@@ -231,7 +231,7 @@ impl Launcher {
             ));
         }
         if entries.is_empty() {
-            if self.rt.shop_refresh || self.rt.shop.as_ref().is_some_and(|s| !s.complete) {
+            if self.rt.shop_refresh {
                 return (d.child(self.loading_rows(0., 160., w, 3)), h);
             }
             return (

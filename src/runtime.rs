@@ -19,10 +19,16 @@ const REPAIR_REQUIRED: &str = "Файл запуска не найден. В м�
 
 // A button can still be in the previous frame when a transfer finishes or
 // switches account. Bind it to the displayed action, never just to its slot.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransferKey {
     index: usize,
     identity: u64,
+}
+
+impl TransferKey {
+    pub(crate) fn identity(self) -> u64 {
+        self.identity
+    }
 }
 
 pub struct CancelKey {
@@ -307,7 +313,8 @@ impl Runtime {
         use library::downloads::Phase;
         let observed = match t.phase {
             Phase::Downloading => {
-                t.download_counter && (t.total > 0 || t.done > 0) || t.staged.is_some()
+                t.download_counter && (t.total > 0 || t.done > 0)
+                    || t.staged.is_some() || t.steam_rate_sample().is_some()
             }
             Phase::Verifying | Phase::Staging => t.staged.is_some(),
             _ => false,
@@ -421,6 +428,12 @@ impl Runtime {
         ))
     }
 
+    pub(crate) fn pending_cancellation(&self) -> Option<&library::downloads::Transfer> {
+        let (pending, title) = self.cancel_download.as_ref()?;
+        let (current, row) = self.cancel_candidate(pending.transfer)?;
+        (row.title == *title && pending.attempt.ptr_eq(&current.attempt)).then_some(row)
+    }
+
     // Only the account that launched this Steam copy can show its local
     // screenshots. A client hand-off to a different Steam user revokes access.
     pub(crate) fn active_capture_owner(&self, appid: u32, uid: &str) -> bool {
@@ -444,9 +457,12 @@ impl Runtime {
 
     fn end_launch(&mut self, uid: &str) {
         self.steam_progress.remove(uid);
-        self.playing.remove(uid);
+        let ended = self.playing.remove(uid);
         self.launch_sources.remove(uid);
         self.steam_launches.remove(uid);
+        if ended && self.playing.is_empty() && self.fingerprint == 0 {
+            self.wake_current_library();
+        }
     }
 
     pub(crate) fn own_steam_activity(&self) -> bool {
@@ -822,7 +838,8 @@ impl Launcher {
         };
         format!("{} ч {} мин", mins / 60, mins % 60)
     }
-    // Files stay busy even when the local Steam client belongs to someone else.
+    // Launches are exclusive per card. For disk operations use game_files_in_use
+    // to distinguish installations of the same title.
     pub(crate) fn game_in_use(&self, g: &Game) -> bool {
         self.rt.observed_game(g)
             || (g.steam != 0 && self.rt.steam_game == g.steam)
@@ -1425,8 +1442,10 @@ impl Launcher {
             return;
         }
         if !self.rt.playing.is_empty() {
-            self.notice("Дождитесь окончания игровой сессии, чтобы обновить библиотеку.");
-            cx.notify();
+            // Forget and discovery settings can change only the preferences,
+            // leaving the on-disk manifest fingerprint unchanged. Keep one
+            // forced rescan pending until the last game releases its session.
+            self.rt.fingerprint = 0;
             return;
         }
         self.rt.loading = true;
@@ -1609,6 +1628,7 @@ impl Launcher {
             .filter(|game| self.public_game(game))
             .map(|game| game.uid.clone());
         if self.rt.profile_key != profile {
+            self.rt.installs.stop_other_profile_removals(profile);
             self.rt.cloud.clear();
             self.rt.captures.clear();
             self.rt.inventory.clear();
@@ -2891,7 +2911,9 @@ impl Launcher {
         }
         self.refresh_wishlist(cx);
         self.refresh_achievements(cx);
-        if self.page == P::Games || (self.rt.couch.active && self.rt.couch.hub_preview()) {
+        if matches!(self.page, P::Games | P::Home)
+            || (self.rt.couch.active && self.rt.couch.hub_preview())
+        {
             self.refresh_library_news(cx);
         }
         if let D::Friend(i) = self.popup {
@@ -3308,12 +3330,14 @@ impl Launcher {
     // Both desktop and Big Picture can keep a menu alive across a library refresh.
     // In particular, changing the primary copy reorders sources in place.
     fn install_folder_key(&self, i: usize, slot: usize) -> Option<u64> {
+        let key = self.game_copy_key(i, slot)?;
+        crate::install::is_local_folder(&self.games[i].sources[slot].dir).then_some(key)
+    }
+
+    pub(crate) fn game_copy_key(&self, i: usize, slot: usize) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let game = self.games.get(i).filter(|game| self.visible(game))?;
         let source = game.sources.get(slot)?;
-        if !crate::install::is_local_folder(&source.dir) {
-            return None;
-        }
         let mut h = DefaultHasher::new();
         (
             self.rt.profile_key,
@@ -3437,9 +3461,12 @@ impl Launcher {
                     }
                 }
             }
-            Remove if self.demo => self.act(A::Delete(i), cx),
-            Remove if store == Store::Local => self.command(Cmd::Forget(i), cx),
-            Remove => self.manage_storage(i, None, cx),
+            Remove(key) if self.removal_key(i) != Some(key) => {
+                self.notice("Игра или путь изменились. Выберите игру ещё раз.");
+            }
+            Remove(_) if self.demo => self.act(A::Delete(i), cx),
+            Remove(_) if store == Store::Local => self.command(Cmd::Forget(i), cx),
+            Remove(_) => self.manage_storage(i, None, cx),
         }
     }
     pub fn wake_transfers(&self) {
@@ -3452,14 +3479,10 @@ impl Launcher {
             return;
         }
         self.popup = D::None;
-        let Some((pending, title)) = self.rt.cancel_download.take() else {
-            return;
-        };
-        if let Some((current, row)) = self.rt.cancel_candidate(pending.transfer) {
-            if row.title == title && pending.attempt.ptr_eq(&current.attempt) {
-                let target = row.target.clone();
-                self.manage_install(&target, true, cx);
-            }
+        let target = self.rt.pending_cancellation().map(|row| row.target.clone());
+        self.rt.cancel_download = None;
+        if let Some(target) = target {
+            self.manage_install(&target, true, cx);
         }
     }
     pub fn poll_seconds(&self) -> u64 {
@@ -3556,7 +3579,7 @@ impl Launcher {
             return;
         };
         let target = row.target.clone();
-        if self.rt.installs.waiting_on_game(row) {
+        if self.rt.installs.game_settings_only(row) {
             self.command(crate::studio::Cmd::SettingsTab(3), cx);
             return;
         }
@@ -4323,12 +4346,10 @@ impl Launcher {
                     start.restore_client(client);
                     use native::steam_client::ReadyState;
                     match ready_res {
-                        Ok(stage @ (ReadyState::Waiting | ReadyState::Updating)) => {
-                            if stage == ReadyState::Updating {
-                                start.mark_updating();
-                            } else {
-                                start.mark_waiting();
-                            }
+                        Ok(stage @ (ReadyState::Waiting
+                        | ReadyState::Updating
+                        | ReadyState::LoadingLibrary)) => {
+                            start.mark_waiting(stage);
                             let _ = weak.update(cx, |app, cx| {
                                 if profile == app.rt.profile_key
                                     && app.rt.set_steam_progress(&uid, serial, stage)
@@ -4748,10 +4769,23 @@ impl Launcher {
         // A single snapshot keeps bytes, total and phase together. The sender
         // closes before the next job starts, including on an early failure.
         let (sender, mut progress) = tokio::sync::watch::channel(None);
+        let write = self.rt.background_games.reserve_steam_write();
+        use native::steam_runtime::SetupIntent;
+        let intent = if manual_check {
+            SetupIntent::ManualUpdate
+        } else if updating {
+            SetupIntent::UpdateBeforePlay
+        } else {
+            SetupIntent::Install
+        };
         let job = cx.background_executor().spawn(async move {
-            native::steam_runtime::ensure_installed_or_updated(updating, |stage| {
-                sender.send_replace(Some(stage));
-            })
+            native::steam_runtime::ensure_installed_or_updated(
+                intent,
+                |stage| {
+                    sender.send_replace(Some(stage));
+                },
+                || write.claim(),
+            )
         });
         cx.spawn(async move |weak, cx| {
             while progress.changed().await.is_ok() {
@@ -4781,6 +4815,10 @@ impl Launcher {
         // play still checks installation integrity and resumes unfinished setups.
         self.rt.steam_update_available = false;
         self.rt.steam_update_probe = Some(Instant::now());
+        if self.rt.background_games.draining() {
+            cx.notify();
+            return;
+        }
         match result {
             Ok(()) => {
                 if foreground {
@@ -5566,6 +5604,38 @@ mod tests {
             assert!(a.rt.shop_refresh && a.rt.shop_updated.is_none());
             a.rt.steam.id = Some(13);
             assert!(!a.shop_profile_ready());
+        });
+    }
+
+    #[gpui::test]
+    fn sync_while_playing_defers_one_forced_scan_until_last_game_exits(cx: &mut TestAppContext) {
+        let entity = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        entity.update(cx, |a, cx| {
+            a.demo = false;
+            let (wake, requests) = async_channel::bounded(1);
+            a.rt.library_wake = Some(wake);
+            a.rt.steam.id = Some(42);
+            a.rt.user = 42;
+            a.rt.profile_key = 42;
+            a.rt.library_owners = a.rt.catalog_owners();
+            a.rt.session = 3;
+            a.rt.fingerprint = 123;
+            a.rt.loading = false;
+            a.popup = D::Profile;
+            a.rt.playing.insert("first".into());
+            a.rt.playing.insert("second".into());
+            a.sync(cx);
+            a.sync(cx);
+            assert!(a.popup == D::Profile && !a.rt.loading);
+            assert_eq!(a.rt.fingerprint, 0);
+            a.rt.end_launch("second");
+            assert!(requests.is_empty());
+            a.rt.end_launch("first");
+            assert_eq!(requests.try_recv(), Ok(()));
+            a.rt.end_launch("first");
+            assert!(requests.is_empty());
+            a.popup = D::None;
+            assert_eq!(a.refresh_ticket().unwrap().2, 0);
         });
     }
 

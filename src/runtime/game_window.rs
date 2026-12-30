@@ -5,6 +5,7 @@ use async_channel::{Receiver, Sender, WeakSender};
 use futures_util::FutureExt;
 use gpui::{App, Task, Window};
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
 
@@ -79,6 +80,16 @@ impl ExitPoll {
     }
 }
 
+// Either the worker takes the guard before unpacking or final exit
+// revokes it during download. Neither side waits on network or UI.
+pub(super) struct SteamWrite(Mutex<Option<Sender<Infallible>>>);
+
+impl SteamWrite {
+    pub(super) fn claim(&self) -> Option<Sender<Infallible>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct BackgroundGames {
     steam_watchers: Vec<WeakSender<Reply>>,
@@ -86,6 +97,7 @@ pub(crate) struct BackgroundGames {
     steam_changed: Option<Sender<Infallible>>,
     games: Activity,
     writes: Activity,
+    steam_write: Weak<SteamWrite>,
     deferred: Option<Task<()>>,
     checking: bool,
     exiting: bool,
@@ -125,6 +137,21 @@ impl BackgroundGames {
     // Explicit Exit ignores games but must still finish a file transaction.
     pub(crate) fn begin_write(&mut self) -> Sender<Infallible> {
         self.writes.begin()
+    }
+
+    // steam_bootstrapping serializes attempts. A failed download drops its
+    // reservation with the worker, even if the GPUI callback no longer runs.
+    pub(super) fn reserve_steam_write(&mut self) -> Arc<SteamWrite> {
+        let lease = Arc::new(SteamWrite(Mutex::new(Some(self.begin_write()))));
+        self.steam_write = Arc::downgrade(&lease);
+        lease
+    }
+
+    fn writes_on_exit(&self) -> Option<Receiver<Infallible>> {
+        if let Some(lease) = self.steam_write.upgrade() {
+            drop(lease.claim());
+        }
+        self.writes.pending().cloned()
     }
 
     pub(crate) fn draining(&self) -> bool {
@@ -259,7 +286,7 @@ pub(crate) fn should_close(window: &mut Window, cx: &mut App) -> bool {
 // Called only at the final close boundary. The last write includes the UI
 // callback persisting the download receipt or committing the verified save.
 fn pending_writes(app: &gpui::Entity<Launcher>, cx: &mut App) -> Option<Receiver<Infallible>> {
-    let pending = app.read(cx).rt.background_games.writes.pending()?.clone();
+    let pending = app.read(cx).rt.background_games.writes_on_exit()?;
     app.update(cx, |a, _| a.rt.installs.stop_for_exit());
     Some(pending)
 }
@@ -354,6 +381,7 @@ fn close_after_writes(
 }
 
 fn park_if_playing(app: &gpui::Entity<Launcher>, window: &mut Window, cx: &mut App) -> bool {
+    #[cfg(any(not(feature = "previews"), test))]
     let handle = app.read(cx).rt.window_handle;
     let Some(pending) = app.read(cx).rt.background_games.pending().cloned() else {
         return false;
@@ -463,6 +491,53 @@ fn after_games(
 mod tests {
     use super::*;
     use async_channel::TryRecvError;
+
+    #[test]
+    fn final_exit_revokes_downloads_but_preserves_claimed_steam_and_other_writes() {
+        let mut jobs = BackgroundGames::default();
+        let download = jobs.reserve_steam_write();
+        assert!(jobs.writes_on_exit().is_none());
+        assert!(download.claim().is_none());
+
+        let game = jobs.begin();
+        let download = jobs.reserve_steam_write();
+        assert!(jobs.active());
+        let publication = download.claim().unwrap();
+        let wait = jobs.writes_on_exit().unwrap();
+        assert!(!wait.is_closed());
+        drop(publication);
+        assert!(wait.is_closed());
+
+        let write = jobs.begin_write();
+        let next = jobs.reserve_steam_write();
+        let wait = jobs.writes_on_exit().unwrap();
+        assert!(next.claim().is_none());
+        assert!(!wait.is_closed());
+        drop(write);
+        assert!(wait.is_closed());
+        drop(game);
+    }
+
+    #[gpui::test]
+    fn final_exit_does_not_reopen_setup_after_the_worker_completes(cx: &mut gpui::TestAppContext) {
+        let (app, ui) =
+            cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        ui.update(|w, cx| {
+            let guard = app.update(cx, |a, _| {
+                a.rt.steam_bootstrapping = true;
+                a.popup = crate::Popup::SteamSetup;
+                a.rt.background_games.reserve_steam_write().claim().unwrap()
+            });
+            assert!(!close_after_writes(&app, w, cx, false));
+            app.update(cx, |a, cx| {
+                a.finish_steam_bootstrap(Ok(()), cx);
+                assert!(a.popup == crate::Popup::None);
+                assert!(!a.rt.steam_bootstrapping);
+            });
+            drop(guard);
+        });
+        cx.run_until_parked();
+    }
 
     #[gpui::test]
     fn tray_exit_wakes_all_steam_watchers_before_dropping_the_window(

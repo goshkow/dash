@@ -210,6 +210,12 @@ fn restart_blocker(a: &Launcher, cx: &gpui::App) -> Option<&'static str> {
         Some("Идёт голосовой звонок Steam")
     } else if a.rt.login.active() {
         Some("Завершите вход в аккаунт")
+    } else if a.agreement.is_some() {
+        // The agreement reader owns its pending launch or install separately
+        // from the normal popup. Reading a long document can look like idle.
+        Some("Открыто соглашение игры")
+    } else if a.rt.steam_bootstrapping || a.rt.installs.steam_component_active {
+        Some("Обновляются компоненты Steam")
     } else if a.rt.transfers.iter().any(|t| {
         matches!(
             t.phase,
@@ -217,6 +223,8 @@ fn restart_blocker(a: &Launcher, cx: &gpui::App) -> Option<&'static str> {
         )
     }) {
         Some("Идёт загрузка игры")
+    } else if a.rt.cloud.copying.is_some() {
+        Some("Работа с облачными сохранениями")
     } else if a.rt.background_games.writes_pending() {
         Some("Идёт запись файлов")
     } else if a.rt.loading {
@@ -414,7 +422,7 @@ fn restart_waits_for_an_uninterrupted_idle_period_after_a_call() {
 #[cfg(all(test, feature = "previews"))]
 #[gpui::test]
 fn restart_checks_live_activity_even_without_a_popup(cx: &mut gpui::TestAppContext) {
-    use crate::{runtime::Runtime, Store, Target};
+    use crate::{cloud::CopyJob, runtime::Runtime, Store, Target};
     use gpui::AppContext;
     use library::downloads::{Phase, Transfer};
 
@@ -423,6 +431,10 @@ fn restart_checks_live_activity_even_without_a_popup(cx: &mut gpui::TestAppConte
         a.rt = Runtime::preview();
         a.rt.contacts[0].store = Store::Steam;
         a.rt.contacts[0].id = 41;
+        assert_eq!(restart_blocker(a, cx), None);
+        a.agreement = Some(crate::agreements::example_dialog());
+        assert_eq!(restart_blocker(a, cx), Some("Открыто соглашение игры"));
+        a.agreement = None;
         assert_eq!(restart_blocker(a, cx), None);
         let uid = a.games[0].uid.clone();
         let token = a.preview_incoming(0);
@@ -440,6 +452,18 @@ fn restart_checks_live_activity_even_without_a_popup(cx: &mut gpui::TestAppConte
         a.rt.steam_game = 42;
         assert_eq!(restart_blocker(a, cx), Some("Игра запущена"));
         a.rt.steam_game = 0;
+        a.rt.steam_bootstrapping = true;
+        assert_eq!(restart_blocker(a, cx), Some("Обновляются компоненты Steam"));
+        a.rt.steam_bootstrapping = false;
+        assert_eq!(restart_blocker(a, cx), None);
+        let mut component = Transfer::pending(Target::Steam(228980), String::new(), None);
+        component.phase = Phase::Downloading;
+        let mut rows = vec![component];
+        a.rt.installs.merge(&mut rows);
+        assert!(rows.is_empty() && a.rt.transfers.is_empty());
+        assert_eq!(restart_blocker(a, cx), Some("Обновляются компоненты Steam"));
+        a.rt.installs.merge(&mut rows);
+        assert_eq!(restart_blocker(a, cx), None);
         a.rt.transfers
             .push(Transfer::pending(Target::Steam(42), String::new(), None));
         for phase in [Phase::Downloading, Phase::Verifying, Phase::Staging] {
@@ -447,6 +471,17 @@ fn restart_checks_live_activity_even_without_a_popup(cx: &mut gpui::TestAppConte
             assert!(restart_blocker(a, cx).is_some());
         }
         a.rt.transfers[0].phase = Phase::Paused;
+        for job in [
+            CopyJob::File(0),
+            CopyJob::Archive,
+            CopyJob::Compare(0),
+            CopyJob::Restore(0),
+        ] {
+            a.rt.cloud.copying = Some(job);
+            assert_eq!(restart_blocker(a, cx), Some("Работа с облачными сохранениями"));
+        }
+        a.rt.cloud.copying = None;
+        assert_eq!(restart_blocker(a, cx), None);
         let write = a.rt.background_games.begin_write();
         assert_eq!(restart_blocker(a, cx), Some("Идёт запись файлов"));
         drop(write);

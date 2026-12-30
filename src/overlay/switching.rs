@@ -309,6 +309,12 @@ impl Launcher {
         if !main.activate_from(from) {
             return false;
         }
+        // A Guide return is explicit even on controllers which do not
+        // update the system's keyboard/mouse input timestamp.
+        self.rt.overlay.switching.handoff = None;
+        if let Some(uid) = self.couch_splash_uid().map(str::to_owned) {
+            self.end_couch_splash(&uid);
+        }
         self.rt.background_games.cancel_close();
         if !self.rt.couch.active && !self.resume_couch_page(cx) {
             self.toggle_couch(cx);

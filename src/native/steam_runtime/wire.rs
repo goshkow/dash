@@ -265,6 +265,16 @@ impl Plan {
         raw: &str,
         packages: &[Package],
     ) -> Result<Prepared, &'static str> {
+        // A runtime update owns the binaries, never a game's per-account data.
+        // Filter before both publication and receipt generation so a changed
+        // save cannot trigger a repair, even with an older retained index.
+        let runtime_entry = |entry: &ExtractedEntry| {
+            !is_protected_user_path(Path::new(&entry.rel_path))
+        };
+        self.inherited.retain(runtime_entry);
+        for entries in self.index.files.values_mut() {
+            entries.retain(runtime_entry);
+        }
         let mut rows: BTreeMap<String, (ExtractedEntry, bool)> = BTreeMap::new();
         let mut old_files: HashSet<String> = HashSet::new();
         let mut old_entries: HashMap<String, ExtractedEntry> = HashMap::new();

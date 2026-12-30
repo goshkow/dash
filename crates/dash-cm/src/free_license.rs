@@ -12,6 +12,7 @@ use std::{
 use steam_cm_protocol::{connection::ConnectionState, message::Packet};
 
 const WAIT: Duration = Duration::from_secs(12);
+const CONNECTION_WAIT: Duration = Duration::from_secs(2);
 const RATE_PAUSE: Duration = Duration::from_secs(60);
 const MAX_REPLY: usize = 2048;
 const MAX_GRANTS: usize = 128;
@@ -140,13 +141,27 @@ fn decode(owner: u64, login: i32, appid: u32, packet: Packet) -> Result<Grant> {
     }
 }
 
+// Wait only for unrelated CM traffic, inside the existing end-to-end deadline.
+// The waiter must not keep an otherwise detached connection alive for a write.
+async fn connection_slot<T>(
+    shared: &Weak<Mutex<T>>,
+    wait: Duration,
+) -> Result<tokio::sync::OwnedMutexGuard<T>> {
+    let connection = shared.upgrade().ok_or(Failure::Disconnected)?;
+    let guard = timeout(wait, connection.lock_owned()).await.map_err(|_| Failure::Busy)?;
+    if shared.strong_count() == 1 {
+        return Err(Failure::Disconnected);
+    }
+    Ok(guard)
+}
+
 impl FreeLicense {
     pub fn same_session(&self, other: &Self) -> bool {
         self.owner == other.owner && self.connection.ptr_eq(&other.connection)
     }
 
     /// Invoke only after the user confirms this exact account and app ID.
-    /// Never queue a grant behind another operation or replay a lost response.
+    /// Never queue a second grant or replay a lost response.
     pub async fn request_confirmed(&self, owner: u64, appid: u32) -> Result<Grant> {
         if owner != self.owner || !is_person(owner) {
             return Err(Failure::Disconnected);
@@ -177,8 +192,7 @@ impl FreeLicense {
 
     async fn submit(&self, appid: u32) -> Result<Grant> {
         let (login, rx) = {
-            let connection = self.connection.upgrade().ok_or(Failure::Disconnected)?;
-            let conn = connection.try_lock().map_err(|_| Failure::Busy)?;
+            let conn = connection_slot(&self.connection, CONNECTION_WAIT).await?;
             let login = session(self.owner, &conn.state_snapshot().await)?;
             let header = CMsgProtoBufHeader {
                 steamid: Some(self.owner),
@@ -328,6 +342,49 @@ mod tests {
         state.client_session_id = Some(LOGIN);
         state.close_reason = Some("closed".into());
         assert_eq!(session(OWNER, &state), Err(Failure::Disconnected));
+    }
+
+    #[tokio::test]
+    async fn unrelated_cm_work_can_finish_without_queuing_a_second_grant() {
+        let api = FreeLicense {
+            owner: OWNER,
+            connection: Weak::new(),
+            pause: Arc::default(),
+        };
+        let connection = Arc::new(Mutex::new(()));
+        let shared = Arc::downgrade(&connection);
+        let held = connection.lock().await;
+        let mut sends = 0;
+        let (first, duplicate) = tokio::join!(
+            biased;
+            api.once(WAIT, async {
+                let _guard = connection_slot(&shared, CONNECTION_WAIT).await?;
+                sends += 1;
+                Ok(Grant::App)
+            }),
+            async {
+                let duplicate = api.clone().request_confirmed(OWNER, APP).await;
+                drop(held);
+                duplicate
+            }
+        );
+        assert_eq!(first, Ok(Grant::App));
+        assert_eq!(duplicate, Err(Failure::Busy));
+        assert_eq!(sends, 1);
+        let held = connection.lock().await;
+        assert!(matches!(
+            connection_slot(&shared, Duration::from_millis(1)).await,
+            Err(Failure::Busy)
+        ));
+        drop(held);
+        assert!(connection.try_lock().is_ok());
+        let held = connection.lock_owned().await;
+        let (result, ()) = tokio::join!(
+            biased;
+            connection_slot(&shared, CONNECTION_WAIT),
+            async { drop(held) }
+        );
+        assert!(matches!(result, Err(Failure::Disconnected)));
     }
 
     #[tokio::test]

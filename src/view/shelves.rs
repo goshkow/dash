@@ -93,9 +93,16 @@ impl Launcher {
         self.save();
     }
 
-    fn news_strip(&self, mut d: Div, w: f32, cx: &mut Cx) -> (Div, f32) {
+    pub(super) fn news_strip(
+        &self,
+        parent: Div,
+        w: f32,
+        h: f32,
+        top: f32,
+        cx: &mut Cx,
+    ) -> (Div, f32) {
         if self.rt.prefs.hide_library_news || self.rt.feed.is_empty() {
-            return (d, 0.);
+            return (parent, 0.);
         }
         let mut items = self
             .games
@@ -105,7 +112,7 @@ impl Launcher {
             .filter(|(_, g, _)| self.public_game(g))
             .collect::<Vec<_>>();
         if items.is_empty() {
-            return (d, 0.);
+            return (parent, 0.);
         }
         let cols = if w >= 1120. {
             4
@@ -123,26 +130,25 @@ impl Launcher {
         let width = ((w + 16.) / count as f32 - 16.).min(480.);
         let height = (width * 0.49).min(191.);
         let total = height + 155.;
-        let pad = self.studio.pad;
-        d = d.child(
-            rect(
-                -pad,
-                -self.studio.inset[1],
-                w + pad * 2.,
-                total + self.studio.inset[1],
-            )
-            .bg(rgb(0x1e1e1f))
-            .child(fade(
-                w + pad * 2.,
-                total + self.studio.inset[1],
-                180.,
-                0x383531a8,
-                0x1e1e1f00,
-                1.,
-            )),
-        );
-        if self.scroll > total + TOP_NAV {
-            return (d, total);
+        if self.scroll > top + total + TOP_NAV || top > self.scroll + h + 30. {
+            return (parent, total);
+        }
+        let mut d = rect(0., top, w, total);
+        if self.page == P::Games {
+            let pad = self.studio.pad;
+            let inset = self.studio.inset[1];
+            d = d.child(
+                rect(-pad, -inset, w + pad * 2., total + inset)
+                    .bg(rgb(0x1e1e1f))
+                    .child(fade(
+                        w + pad * 2.,
+                        total + inset,
+                        180.,
+                        0x383531a8,
+                        0x1e1e1f00,
+                        1.,
+                    )),
+            );
         }
         items.sort_by_key(|(_, _, s)| std::cmp::Reverse(s.timestamp));
         d = d.child(label(0., 40., w - 140., "Что нового", 23., BOLD, WHITE));
@@ -224,7 +230,7 @@ impl Launcher {
                 .hover(|s| s.opacity(0.82)),
             );
         }
-        (d.child(strip), total)
+        (parent.child(d.child(strip)), total)
     }
     pub(super) fn library_rows(&self) -> LibraryRows {
         let query = search::Query::parse(&self.query);
@@ -271,7 +277,7 @@ impl Launcher {
         library: &LibraryRows,
         cx: &mut Cx,
     ) -> (Div, f32) {
-        let (base, offset) = self.news_strip(rect(0., 0., w, h), w, cx);
+        let (base, offset) = self.news_strip(rect(0., 0., w, h), w, h, 0., cx);
         let mut d = rect(0., offset, w, 188.);
         let ids = &library.ids;
         let flat = library.flat;

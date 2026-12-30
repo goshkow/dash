@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use crate::{Error, web_api::content_service::CDNServer};
 
 use super::depot_chunk;
+use super::manifest::{DepotManifest, error::ManifestError};
 use super::throttle::RateLimiter;
 
 /// Tries per chunk, across the pool.
@@ -102,9 +103,15 @@ pub(crate) fn retryable(err: &Error) -> bool {
     }
 }
 
-/// Other 4xx: another host may serve it.
+/// Another host may serve a missing file or return a complete manifest.
 pub(crate) fn host_refused(err: &Error) -> bool {
     matches!(err, Error::HttpStatus(s) if s.is_client_error() && !retryable(err))
+        || matches!(
+            err,
+            Error::Manifest(
+                ManifestError::Protobuf(_) | ManifestError::Eof(_) | ManifestError::MagicMismatch(_)
+            )
+        )
 }
 
 /// 5xx and 429: wait, then retry.
@@ -196,8 +203,14 @@ where
     SFut: std::future::Future<Output = ()>,
 {
     let mut last = Error::Network("no available cdn servers".to_string());
+    // Checking availability must not consume a round-robin slot. Otherwise
+    // each successful transfer skips every other host in an even-sized pool.
+    if host_count == 0 {
+        return Err(last);
+    }
     let mut refused: Vec<usize> = Vec::new();
     let mut refusals = 0;
+    let mut retried_manifest = false;
     for attempt in 0..attempts {
         match fetch(attempt, refused.clone()).await {
             Ok(value) => return Ok(value),
@@ -211,13 +224,21 @@ where
                 }
             }
             Err(Failure { err, host, .. }) if host_refused(&err) => {
+                // A malformed HTTP 200 can be expensive. Try one other host
+                // within the existing request budget, never the same one.
+                if matches!(&err, Error::Manifest(_)) {
+                    if retried_manifest || host.is_none() {
+                        return Err(err);
+                    }
+                    retried_manifest = true;
+                }
                 match host {
                     Some(i) if !refused.contains(&i) => refused.push(i),
                     Some(_) => {}
                     // Unknown host: count the refusal.
                     None => refusals += 1,
                 }
-                if refused.len() + refusals >= host_count.max(1) {
+                if refused.len() + refusals >= host_count {
                     return Err(err);
                 }
                 last = err;
@@ -317,12 +338,7 @@ impl InnerClient {
         self.connection.cell_id()
     }
 
-    /// Next healthy server, round-robin.
-    fn pick_server(&self) -> Result<usize, Error> {
-        self.pick_server_excluding(&[])
-    }
-
-    /// Next healthy server not in `refused`.
+    /// Advance the round-robin cursor once per actual fetch.
     fn pick_server_excluding(&self, refused: &[usize]) -> Result<usize, Error> {
         let strikes: Vec<u32> = self
             .strikes
@@ -331,7 +347,7 @@ impl InnerClient {
             .collect();
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         pick_index_excluding(&strikes, start, refused)
-            .ok_or(Error::Network("no available cdn servers".to_string()))
+            .ok_or_else(|| Error::Network("no available cdn servers".to_string()))
     }
 
     fn record(&self, index: usize, ok: bool) {
@@ -347,20 +363,23 @@ impl InnerClient {
     }
 
     /// One GET on a healthy, unrefused server.
-    async fn fetch_once(
+    async fn fetch_once<T>(
         &self,
         command: &str,
         args: &str,
         manifest_request_code: Option<u64>,
         max_body: usize,
         refused: &[usize],
-    ) -> Result<bytes::Bytes, Failure> {
+        decode: impl FnOnce(bytes::Bytes) -> Result<T, Error>,
+    ) -> Result<T, Failure> {
         let index = self.pick_server_excluding(refused)?;
-        let result = async {
+        let result: Result<T, Failure> = async {
             let response = self
                 .request_on(index, command, args, manifest_request_code)
                 .await?;
-            response_outcome(response, self.limiter().map(|l| l.as_ref()), max_body).await
+            let bytes = response_outcome(response, self.limiter().map(|l| l.as_ref()), max_body)
+                .await?;
+            Ok(decode(bytes)?)
         }
         .await;
         match &result {
@@ -379,28 +398,6 @@ impl InnerClient {
             host: Some(index),
             ..failure
         })
-    }
-
-    /// GET with retries across the pool.
-    async fn get_with_failover(
-        &self,
-        command: &str,
-        args: &str,
-        manifest_request_code: Option<u64>,
-        attempts: u32,
-        max_body: usize,
-    ) -> Result<bytes::Bytes, Error> {
-        self.pick_server()?;
-        retry_with(
-            attempts,
-            self.servers.len(),
-            |_, refused| async move {
-                self.fetch_once(command, args, manifest_request_code, max_body, &refused)
-                    .await
-            },
-            tokio::time::sleep,
-        )
-        .await
     }
 
     pub async fn get_product_info(
@@ -469,21 +466,34 @@ impl InnerClient {
         Ok(response)
     }
 
-    /// Manifest bytes, with failover.
-    pub async fn get_manifest_bytes(
-        &self,
+    /// Decode before crediting a host. Decryption and identity checks remain
+    /// outside transport retries.
+    pub async fn get_manifest(
+        self: &Arc<Self>,
+        app_id: u32,
         depot_id: u32,
         manifest_id: u64,
         request_code: Option<u64>,
         version: usize,
-    ) -> Result<bytes::Bytes, Error> {
-        let args = format!("{depot_id}/manifest/{manifest_id}/{version}");
-        self.get_with_failover(
-            "depot",
-            &args,
-            request_code,
+    ) -> Result<DepotManifest, Error> {
+        let args = &format!("{depot_id}/manifest/{manifest_id}/{version}");
+        let mut hosts = std::collections::HashSet::new();
+        let duplicates = &self.servers.iter().enumerate()
+            .filter_map(|(i, s)| (!hosts.insert((s.host.to_ascii_lowercase(), s.port))).then_some(i))
+            .collect::<Vec<_>>();
+        retry_with(
             CHUNK_ATTEMPTS,
-            MAX_MANIFEST_BODY,
+            hosts.len(),
+            |_, mut refused| async move {
+                refused.extend_from_slice(duplicates);
+                self.fetch_once(
+                    "depot", args, request_code, MAX_MANIFEST_BODY, &refused,
+                    |bytes| Ok(DepotManifest::deserialize(
+                        self.clone(), app_id, depot_id, manifest_id, &bytes,
+                    )?),
+                ).await
+            },
+            tokio::time::sleep,
         )
         .await
     }
@@ -506,13 +516,12 @@ impl InnerClient {
         }
         let args = &format!("{depot_id}/chunk/{chunk_id}");
         let chunk_id = &chunk_id;
-        self.pick_server()?;
         retry_with(
             CHUNK_ATTEMPTS,
             self.servers.len(),
             |_, refused| async move {
                 let bytes = self
-                    .fetch_once("depot", args, None, MAX_CHUNK_BODY, &refused)
+                    .fetch_once("depot", args, None, MAX_CHUNK_BODY, &refused, Ok)
                     .await?;
                 // Corrupt transfers count as failures.
                 let mut bytes = bytes.to_vec();
@@ -917,6 +926,43 @@ mod retry_tests {
             asked.into_inner().unwrap(),
             slept.into_inner().unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn malformed_manifest_only_retries_one_alternate_host() {
+        use steam_vent_proto::{content_manifest::ContentManifestPayload, protobuf::Message};
+        for (pool, good, expected) in [(1, None, 1), (2, Some(1), 2), (3, None, 2)] {
+            let mut asked = Vec::new();
+            let result = retry_with(
+                CHUNK_ATTEMPTS,
+                pool,
+                |_, refused| {
+                    // Pin the cursor so only excluding a malformed host makes progress.
+                    let index = pick_index_excluding(&vec![0; pool], 0, &refused).unwrap();
+                    asked.push(index);
+                    let body: &[u8] = if Some(index) == good { &[] } else { &[0x80] };
+                    std::future::ready(
+                        ContentManifestPayload::parse_from_bytes(body).map_err(|error| Failure {
+                            err: Error::Manifest(error.into()),
+                            retry_after: None,
+                            host: Some(index),
+                        }),
+                    )
+                },
+                |_| async { panic!("format errors must not back off") },
+            ).await;
+            assert_eq!(result.is_ok(), good.is_some());
+            assert_eq!(asked, (0..expected).collect::<Vec<_>>());
+        }
+        assert!(!host_refused(&Error::Manifest(ManifestError::DecryptFilename("bad".into()))));
+        assert!(!host_refused(&Error::Manifest(ManifestError::Decompress("limit".into()))));
+    }
+
+    #[tokio::test]
+    async fn empty_pool_skips_fetch_and_backoff() {
+        let (result, asked, slept) = run_hosts(&[], CHUNK_ATTEMPTS).await;
+        assert!(matches!(result, Err(Error::Network(_))));
+        assert!(asked.is_empty() && slept.is_empty());
     }
 
     #[tokio::test]

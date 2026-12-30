@@ -170,7 +170,9 @@ impl Launcher {
     }
 
     pub(super) fn couch_transfer_label(&self, t: &Transfer) -> &'static str {
-        if let Some(local) = LocalWork::for_transfer(t) {
+        if let Some(status) = self.removal_status(t) {
+            status
+        } else if let Some(local) = LocalWork::for_transfer(t) {
             local.compact_label()
         } else if self.transfer_pending(t) {
             "Подготовка"
@@ -189,6 +191,8 @@ impl Launcher {
     fn couch_transfer_note(&self, t: &Transfer, compact: bool) -> Option<String> {
         if let Some(reason) = self.queued_reason(t) {
             Some(reason)
+        } else if self.rt.installs.is_removing(t) {
+            None
         } else if let Some(at) = steam_schedule(t, library::now()) {
             Some(
                 at.to_zoned(jiff::tz::TimeZone::system())
@@ -205,14 +209,19 @@ impl Launcher {
     }
 
     fn couch_activity(&self, t: &Transfer) -> Option<&Sample> {
-        if t.applying_changes() && t.local_counts().is_none() {
+        if self.rt.installs.is_removing(t)
+            || t.applying_changes() && !t.native_update && t.local_counts().is_none()
+        {
             return None;
         }
         self.rt
             .installs
             .activity(t)
             .or_else(|| self.rt.external_activity(t))
-            .filter(|a| (a.network_available || a.disk_available) && a.history().next().is_some())
+            .filter(|a| {
+                a.steam_rate_estimate.is_some()
+                    || (a.network_available || a.disk_available) && a.history().next().is_some()
+            })
     }
 
     pub(super) fn couch_has_chart(&self, t: &Transfer, l: Layout) -> bool {
@@ -305,21 +314,16 @@ impl Launcher {
         let mut x = edge;
         let bits = self.rt.prefs.network_bits;
         let (done, total) = t.display_counts();
-        let network = local.and_then(|l| l.network(t));
-        for (available, name, tint, rate, as_bits, note) in [
+        let network = local.and_then(|l| activity::local_network_note(t, l, a.received, true));
+        let net = activity::network_text(t, Some(a), bits);
+        for (available, name, tint, value, note) in [
             (
-                (a.network_available || network.is_some()) && !t.applying_changes(),
+                (net.is_some() || network.is_some()) && (!t.applying_changes() || t.native_update),
                 "Сеть",
                 activity::NET,
-                a.network_available.then_some(t.speed),
-                bits,
+                net.unwrap_or_else(|| "—".into()),
                 if local.is_some() {
-                    match t.payload {
-                        Some((n, size)) if n > 0 && n <= size => {
-                            Some(format!("{} / {}", bytes(n), bytes(size)))
-                        }
-                        _ => network,
-                    }
+                    network
                 } else if let Some((received, size)) = t.active_payload() {
                     if t.native_update {
                         Some(format!(
@@ -340,8 +344,7 @@ impl Launcher {
                 a.disk_available,
                 "Диск",
                 activity::FILES,
-                Some(a.file_rate()),
-                false,
+                rate_label(a.file_rate(), false),
                 if t.is_patch() {
                     None
                 } else if files || t.active_payload().is_some() {
@@ -355,6 +358,7 @@ impl Launcher {
             if !available {
                 continue;
             }
+            let size = ((col - 8. * s) / (value.chars().count().max(7) as f32 * 0.63)).min(22. * s);
             d = d
                 .child(
                     rect(x, 82. * s, 9. * s, 9. * s)
@@ -374,8 +378,8 @@ impl Launcher {
                     x,
                     122. * s,
                     col - 8. * s,
-                    rate.map_or_else(|| "—".into(), |n| rate_label(n, as_bits)),
-                    22. * s,
+                    value,
+                    size,
                     BOLD,
                     WHITE,
                 ));
@@ -386,7 +390,7 @@ impl Launcher {
         }
         let chart_w = right - x;
         let chart_h = 70. * s;
-        let peak = if !t.applying_changes() && a.network_available && a.peak() > 0 {
+        let peak = if a.peak() > 0 {
             format!("Пик сети {}", rate_label(a.peak(), bits))
         } else {
             "Сейчас".to_owned()
@@ -417,9 +421,11 @@ impl Launcher {
     pub(super) fn couch_meter(&self, t: &Transfer, slot: Slot, row: f32, s: f32) -> Div {
         let w = slot.width(row, s);
         let status = self.couch_transfer_label(t);
-        let progress = fraction(t);
+        let progress = fraction(t).filter(|_| !self.rt.installs.is_removing(t));
         let local = LocalWork::for_transfer(t);
-        let rate = self.couch_activity(t).map_or(0, |a| match t.phase {
+        let activity = self.couch_activity(t);
+        let estimate = activity.and_then(|a| a.steam_rate_estimate);
+        let rate = activity.map_or(0, |a| match t.phase {
             _ if local.is_some() => {
                 if w >= 320. * s && a.disk_available {
                     a.file_rate()
@@ -428,6 +434,7 @@ impl Launcher {
                 }
             }
             Phase::Downloading if a.network_available => t.speed,
+            Phase::Downloading => estimate.map_or(0, |(rate, _)| rate),
             Phase::Verifying | Phase::Staging if a.disk_available => a.file_rate(),
             _ => 0,
         });
@@ -509,7 +516,9 @@ impl Launcher {
             ));
         }
         if rate > 0 {
-            let name = if local.is_none() && t.phase == Phase::Downloading {
+            let name = if estimate.is_some() {
+                "≈"
+            } else if local.is_none() && t.phase == Phase::Downloading {
                 "Сеть"
             } else {
                 "Диск"
@@ -666,6 +675,22 @@ mod tests {
         assert_eq!(percentage(&t, fraction(&t).unwrap()), "<0,1%");
         t.done = t.total - 1;
         assert_eq!(percentage(&t, fraction(&t).unwrap()), ">99,9%");
+    }
+
+    #[gpui::test]
+    fn removal_has_no_file_count_or_network_chart(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        app.update(cx, |a, _| {
+            let mut t = a.rt.installs.test_removal();
+            t.total = 150_000_000_000;
+            assert_eq!(a.couch_transfer_label(&t), "Удаление файлов");
+            assert!(a.couch_activity(&t).is_none());
+            assert!(a.couch_transfer_detail(&t).is_none());
+            assert!(a.couch_eta(&t).is_none());
+            t.phase = Phase::Queued;
+            assert_eq!(a.couch_transfer_label(&t), "Удаление в очереди");
+            assert!(a.couch_transfer_detail(&t).is_none());
+        });
     }
 
     #[gpui::test]

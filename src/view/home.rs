@@ -287,9 +287,7 @@ impl Launcher {
             && self.rt.selected_profile_key() == self.rt.profile_key
             && self.games.get(i).is_some_and(|g| {
                 self.visible(g)
-                    && !self.game_in_use(g)
-                    && !self.rt.starting.contains(&g.uid)
-                    && self.transfer_for(g).is_none()
+                    && self.files_available(g)
                     && self.game_access(g) == GameAccess::Repair(ticket)
             })
     }
@@ -903,13 +901,14 @@ impl Launcher {
         let [_, _, _, hh] = hero_bounds(w, h, 0.);
         let top = hh + shelf_gap(h);
         let stats = top + tile_height(w, h) + 94.;
-        let (mut d, stats) = self.giveaways(rect(0., 0., w, h), w, stats, cx);
-        let picks = stats + 176.;
+        let (d, stats) = self.giveaways(rect(0., 0., w, h), w, stats, cx);
         if !self.games.iter().any(|g| self.public_game(g)) {
             return (d.child(panel(0.,0.,w,hh,18.).child(label(40.,hh*0.32,w-80.,"В библиотеке пока нет игр",29.,BOLD,WHITE))
             .child(label(40.,hh*0.48,w-80.,"Добавьте игру из файла или обновите библиотеку после установки Steam или Epic Games.",16.,REG,SOFT))
             .child(btn("empty-library",40.,hh*0.65,205.,46.,"В библиотеку","library",A::Go(P::Games),cx))),h);
         }
+        let (mut d, news_height) = self.news_strip(d, w, h, stats + 154., cx);
+        let picks = stats + 176. + news_height;
         let computed;
         let ids = if let Some(row) = &self.rt.home_frame {
             row

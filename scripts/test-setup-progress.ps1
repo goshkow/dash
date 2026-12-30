@@ -28,3 +28,38 @@ foreach ($case in @(@(0, '0,0%'), @(0.00001, '<0,1%'), @(0.25, '25,0%'), @(0.999
     if ($value -ne $case[1]) { throw "Unexpected percentage $value" }
 }
 "Installer progress verified for $($valid.Count) valid messages, $($invalid.Count) invalid messages and 5 percentages."
+
+# Inspect the recovery process definition without starting any process.
+$marker = 'DASH_ROLLED_BACK_VERSION'
+$original = [Environment]::GetEnvironmentVariable($marker)
+$exe = 'C:\DASH fixture\DASH.exe'
+$recovery = $type.GetMethod('RecoveryStart', $flags).Invoke($null, [object[]]@($exe))
+$blocked = $type.GetMethod('RetryBlocked', $flags)
+$version = $type.Assembly.GetName().Version.ToString(3)
+if ($recovery.UseShellExecute -or $recovery.FileName -cne $exe -or $recovery.Arguments -or
+    $recovery.EnvironmentVariables[$marker] -cne $version -or
+    [Environment]::GetEnvironmentVariable($marker) -cne $original) {
+    throw 'Recovery must mark only the relaunched DASH process'
+}
+if (!$blocked.Invoke($null, [object[]]@($recovery.EnvironmentVariables[$marker])) -or
+    $blocked.Invoke($null, [object[]]@('')) -or
+    $blocked.Invoke($null, [object[]]@("$version.1"))) {
+    throw 'Only the failed installer version should be blocked after rollback'
+}
+$upgrade = $type.GetMethod('Upgrade', $flags)
+if ($upgrade.Invoke($null, [object[]]@(-1, $version)) -ne 7) {
+    throw 'A repeat after rollback must signal failure before opening the parent process'
+}
+"Rollback retry guard verified for DASH $version"
+
+# Query the same close policy as the WPF window without running installation.
+$canClose = $type.GetMethod('CanClose', $flags)
+$phaseType = $canClose.GetParameters()[0].ParameterType
+foreach ($phase in 'Choices', 'Installing', 'Removing', 'PreparingSteam', 'Finished') {
+    $value = [Enum]::Parse($phaseType, $phase)
+    $allowed = $phase -in 'Choices', 'PreparingSteam', 'Finished'
+    if ($canClose.Invoke($null, [object[]]@($value)) -ne $allowed) {
+        throw "Unexpected installer close policy during $phase"
+    }
+}
+"Installer close policy verified for all five phases."

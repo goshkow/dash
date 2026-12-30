@@ -369,6 +369,10 @@ pub(super) fn upsert_loginusers(
     node.set_str("WantsOfflineMode", "0");
     node.set_str("SkipOfflineModeWarning", "1");
     node.set_str("AllowAutoLogin", "1");
+    // Steam also records AutoLogin=0 after an unsuccessful sign-in. Only
+    // refresh the selected row when provisioning a new DASH session. Leaving
+    // contradictory flags makes our own preflight reject it before spawn.
+    node.set_str("AutoLogin", "1");
     node.set_str("MostRecent", "1");
     node.set_str("Timestamp", &ts);
     if let VdfValue::Obj(updated) = node {
@@ -467,7 +471,7 @@ pub(super) fn provision_account(
 
 const LIBRARY_ERROR: &str = "Не удалось обновить список библиотек встроенного Steam.";
 
-fn read_library(path: &Path) -> Result<Option<String>, &'static str> {
+fn read_managed_vdf(path: &Path) -> Result<Option<String>, &'static str> {
     use std::{io::{ErrorKind, Read}, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let parent = path.parent().ok_or(LIBRARY_ERROR)?;
@@ -546,7 +550,7 @@ pub(super) fn ensure_library_folder(root: &Path, game_dir: &Path) -> Result<(), 
     }
     let library = apps.parent().and_then(Path::to_str).ok_or(LIBRARY_ERROR)?.replace('/', "\\");
     let paths = ["config", "steamapps"].map(|dir| root.join(dir).join("libraryfolders.vdf"));
-    let old = [read_library(&paths[0])?, read_library(&paths[1])?];
+    let old = [read_managed_vdf(&paths[0])?, read_managed_vdf(&paths[1])?];
     // Validate both files before publishing either. If one is missing, seed
     // it from the sibling in this managed client, never from system Steam.
     let prepare = |i: usize| -> Result<Option<String>, &'static str> {
@@ -557,7 +561,7 @@ pub(super) fn ensure_library_folder(root: &Path, game_dir: &Path) -> Result<(), 
     let updates = [prepare(0)?, prepare(1)?];
     for (i, update) in updates.into_iter().enumerate() {
         if let Some(raw) = update {
-            if read_library(&paths[i])? != old[i] {
+            if read_managed_vdf(&paths[i])? != old[i] {
                 return Err(LIBRARY_ERROR);
             }
             save_atomic(&paths[i], &raw)?;
@@ -566,8 +570,41 @@ pub(super) fn ensure_library_folder(root: &Path, game_dir: &Path) -> Result<(), 
     Ok(())
 }
 
-/// Disable Valve's native in-game overlay for this account and app inside
-/// `<root>\userdata\<account32>\config\localconfig.vdf` (100% VAC-safe).
+const OVERLAY_CONFIG_ERROR: &str = "Не удалось изменить настройку оверлея встроенного Steam.";
+
+// Only add missing keys or change a known flag. A different schema or a
+// duplicate on the target path must never replace a user's settings subtree.
+fn disable_flag(node: &mut VdfValue, path: &[&str]) -> Result<bool, &'static str> {
+    let Some((&key, rest)) = path.split_first() else {
+        return match node {
+            VdfValue::Str(v) if v == "0" => Ok(false),
+            VdfValue::Str(v) if v == "1" => {
+                *v = "0".into();
+                Ok(true)
+            }
+            _ => Err(OVERLAY_CONFIG_ERROR),
+        };
+    };
+    let entries = node.as_obj_mut().ok_or(OVERLAY_CONFIG_ERROR)?;
+    let mut hits = entries.iter().enumerate()
+        .filter_map(|(i, (k, _))| k.eq_ignore_ascii_case(key).then_some(i));
+    if let Some(i) = hits.next() {
+        if hits.next().is_some() {
+            return Err(OVERLAY_CONFIG_ERROR);
+        }
+        return disable_flag(&mut entries[i].1, rest);
+    }
+    let mut child = if rest.is_empty() {
+        VdfValue::Str("0".into())
+    } else {
+        VdfValue::Obj(Vec::new())
+    };
+    disable_flag(&mut child, rest)?;
+    entries.push((key.into(), child));
+    Ok(true)
+}
+
+/// Disable the native overlay without resetting unrelated account or game settings.
 pub(crate) fn disable_steam_overlay_in_localconfig(
     root: &Path,
     owner: u64,
@@ -579,42 +616,32 @@ pub(crate) fn disable_steam_overlay_in_localconfig(
         .join(account32)
         .join("config")
         .join("localconfig.vdf");
-    let mut doc = load_or_new(&path, "UserLocalConfigStore")?;
-    let system = doc.value.ensure_obj("system");
-    let mut sys_node = VdfValue::Obj(std::mem::take(system));
-    sys_node.set_str("EnableGameOverlay", "0");
-    sys_node.set_str("InGameOverlayEnabled", "0");
-    if let VdfValue::Obj(v) = sys_node {
-        *system = v;
+    let read = || read_managed_vdf(&path).map_err(|_| OVERLAY_CONFIG_ERROR);
+    let old = read()?;
+    let mut doc = match old.as_deref() {
+        None => VdfDoc { key: "UserLocalConfigStore".into(), value: VdfValue::Obj(Vec::new()) },
+        Some(raw) => parse_vdf(raw).map_err(|_| OVERLAY_CONFIG_ERROR)?,
+    };
+    if !doc.key.eq_ignore_ascii_case("UserLocalConfigStore") {
+        return Err(OVERLAY_CONFIG_ERROR);
     }
-    let sw = doc.value.ensure_obj("Software");
-    let mut sw_node = VdfValue::Obj(std::mem::take(sw));
-    let valve = sw_node.ensure_obj("Valve");
-    let mut valve_node = VdfValue::Obj(std::mem::take(valve));
-    let steam = valve_node.ensure_obj("Steam");
-    let mut steam_node = VdfValue::Obj(std::mem::take(steam));
-    steam_node.set_str("EnableGameOverlay", "0");
-    let apps = steam_node.ensure_obj("apps");
-    let mut apps_node = VdfValue::Obj(std::mem::take(apps));
-    let app = apps_node.ensure_obj(&appid.to_string());
-    let mut app_node = VdfValue::Obj(std::mem::take(app));
-    app_node.set_str("OverlayAppEnable", "0");
-    if let VdfValue::Obj(v) = app_node {
-        *app = v;
+    let app = appid.to_string();
+    let mut changed = false;
+    for keys in [
+        &["system", "EnableGameOverlay"][..],
+        &["system", "InGameOverlayEnabled"],
+        &["Software", "Valve", "Steam", "EnableGameOverlay"],
+        &["Software", "Valve", "Steam", "apps", &app, "OverlayAppEnable"],
+    ] {
+        changed |= disable_flag(&mut doc.value, keys)?;
     }
-    if let VdfValue::Obj(v) = apps_node {
-        *apps = v;
+    if !changed {
+        return Ok(());
     }
-    if let VdfValue::Obj(v) = steam_node {
-        *steam = v;
+    if read()? != old {
+        return Err(OVERLAY_CONFIG_ERROR);
     }
-    if let VdfValue::Obj(v) = valve_node {
-        *valve = v;
-    }
-    if let VdfValue::Obj(v) = sw_node {
-        *sw = v;
-    }
-    save_atomic(&path, &serialize_vdf(&doc))
+    crate::install::write_metadata(&path, serialize_vdf(&doc).as_bytes())
 }
 
 /// Detect whether the Steam Client Service (needed for VAC in CS2/Deadlock) is installed.
@@ -644,16 +671,23 @@ pub(crate) fn steam_service_installed() -> bool {
 /// Launch `bin\steamservice.exe /install` with UAC elevation.
 #[cfg(not(any(test, feature = "previews")))]
 pub(crate) fn install_steam_service(root: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let exe = root.join("bin").join("steamservice.exe");
-    if !exe.is_file() {
+    if !crate::native::steam_runtime::is_managed_root(root) {
         return false;
     }
+    let Ok(guard) = crate::native::steam_runtime::try_setup_lock(root) else { return false };
+    if !crate::native::steam_runtime::published_for_live_client(root) {
+        return false;
+    }
+    // Keep the verified image open through ShellExecuteW, including the UAC prompt.
+    let Some((exe, _image)) = super::isolation::verified_service(root) else { return false };
+    drop(guard);
     let op: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
-    let file: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let args: Vec<u16> = "/install".encode_utf16().chain([0]).collect();
-    let dir: Vec<u16> = root.to_string_lossy().encode_utf16().chain([0]).collect();
+    let dir: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
     let res = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -670,6 +704,51 @@ pub(crate) fn install_steam_service(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_preserves_game_settings_and_repeated_launch_does_not_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("userdata/42/config/localconfig.vdf");
+        let disable = || disable_steam_overlay_in_localconfig(dir.path(), 0x0110_0001_0000_002a, 1422450);
+        disable().unwrap();
+        let original = r#""UserLocalConfigStore" {
+            "system" { "EnableGameOverlay" "1" "InGameOverlayEnabled" "0" }
+            "Software" { "Valve" { "Steam" {
+                "EnableGameOverlay" "1"
+                "apps" {
+                    "1422450" { "LaunchOptions" "-foo" "Cloud" { "Enabled" "1" } "OverlayAppEnable" "1" }
+                    "730" { "OverlayAppEnable" "1" }
+                }
+            } } }
+        }"#;
+        fs::write(&path, original).unwrap();
+        disable().unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        let expected = original.replace(r#""EnableGameOverlay" "1""#, r#""EnableGameOverlay" "0""#)
+            .replacen(r#""OverlayAppEnable" "1""#, r#""OverlayAppEnable" "0""#, 1);
+        assert_eq!(parse_vdf(&after).unwrap().value, parse_vdf(&expected).unwrap().value);
+        let annotated = format!("// preserve formatting\n{after}");
+        fs::write(&path, &annotated).unwrap();
+        disable().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), annotated);
+    }
+
+    #[test]
+    fn overlay_leaves_unexpected_and_ambiguous_localconfig_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("userdata/42/config/localconfig.vdf");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for raw in [
+            r#""Other" { "Keep" "1" }"#,
+            r#""UserLocalConfigStore" { "Software" "keep" }"#,
+            r#""UserLocalConfigStore" { "system" { "EnableGameOverlay" { "Keep" "1" } } }"#,
+            r#""UserLocalConfigStore" { "system" {} "System" {} }"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            assert!(disable_steam_overlay_in_localconfig(dir.path(), 42, 1422450).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn library_registration_inherits_config_only_index_and_preserves_apps() {
@@ -764,6 +843,37 @@ mod tests {
         );
         assert_eq!(cc.get_str("aaaa11111"), Some("old-blob"));
         assert_eq!(cc.get_str(&key2), Some("new-blob"));
+    }
+
+    #[test]
+    fn fresh_session_repairs_only_the_selected_owners_stale_autologin() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let path = config.join("loginusers.vdf");
+        fs::write(&path, r#""users"
+        {
+            "76561198000000001" {
+                "AccountName" "alpha" "RememberPassword" "1"
+                "AutoLogin" "0" "AllowAutoLogin" "1" "MostRecent" "1"
+            }
+            "76561198000000002" {
+                "AccountName" "beta" "RememberPassword" "1"
+                "AutoLogin" "0" "MostRecent" "0"
+            }
+        }"#).unwrap();
+        let owner = 76561198000000001;
+        let other = 76561198000000002;
+        let resume = |id| super::super::remembered::can_resume(dir.path(), id, false);
+        assert!(!resume(owner));
+        for _ in 0..2 {
+            upsert_loginusers(dir.path(), owner, "alpha", None).unwrap();
+            assert!(resume(owner));
+            assert!(!resume(other));
+        }
+        let mut users = parse_vdf(&fs::read_to_string(path).unwrap()).unwrap().value;
+        let beta = VdfValue::Obj(users.get_obj_mut(&other.to_string()).unwrap().clone());
+        assert_eq!(beta.get_str("AutoLogin"), Some("0"));
     }
 
     #[test]

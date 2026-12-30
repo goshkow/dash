@@ -469,6 +469,20 @@ struct Download {
     client: reqwest::Client,
 }
 
+const MANIFEST_TIMEOUT: &str =
+    "Epic Games не ответил вовремя. Проверьте подключение и продолжите загрузку";
+
+// Bound authorization and all mirror attempts together. A stalled metadata
+// request holds the sole download worker, even when other stores are online.
+async fn bounded_manifest<T>(
+    limit: Duration,
+    request: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, request)
+        .await
+        .map_err(|_| MANIFEST_TIMEOUT)?
+}
+
 async fn game_manifest(
     api: &mut EpicGames,
     app: &str,
@@ -476,7 +490,7 @@ async fn game_manifest(
 ) -> Result<Download> {
     let meta = authorized_assets(api, app).await?;
     let owner = api.user_details().account_id;
-    load_manifest(meta, app, owner.as_deref(), mode).await
+    load_manifest(meta, app, owner.as_deref(), mode, launch::install_manifest).await
 }
 
 fn asset_identity(app: &str) -> Result<(&str, &str, &str)> {
@@ -522,6 +536,7 @@ async fn load_manifest(
     app: &str,
     owner: Option<&str>,
     mode: selection::Mode<'_>,
+    cached: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Download> {
     let name = app.rsplit_once(':').ok_or(PATH_ERROR)?.1;
     // Never pass account headers to the CDN. Stop at the first matching,
@@ -539,10 +554,11 @@ async fn load_manifest(
             urls.push(url);
         }
         let cache_key = pending::key(owner, app, &element);
+        let mut local = cache_key.as_deref();
         for url in &urls {
             // Look up only after retrieving fresh authorization and mirrors.
             // A hit still passes the identical digest, entry and plan checks.
-            let parse = |raw: Vec<u8>| -> Result<Option<Download>> {
+            let parse = |raw: Vec<u8>, from_disk: bool| -> Result<Option<Download>> {
                 let Some((manifest, selected, components)) =
                     checked_selected_manifest(&raw, name, &element, url.clone(), mode)?
                 else {
@@ -552,7 +568,7 @@ async fn load_manifest(
                 if let Some(key) = &cache_key {
                     if components.is_some() {
                         pending::store(key.clone(), raw);
-                    } else {
+                    } else if !from_disk {
                         launch::remember(key, &manifest, raw);
                     }
                 }
@@ -564,12 +580,19 @@ async fn load_manifest(
                     client: client.clone(),
                 }))
             };
-            if matches!(
-                mode,
-                selection::Mode::Confirmed(_) | selection::Mode::Imported(_, _)
-            ) {
-                if let Some(raw) = cache_key.as_deref().and_then(pending::take) {
-                    if let Some(download) = parse(raw)? {
+            if let Some(key) = local.take() {
+                if matches!(
+                    mode,
+                    selection::Mode::Confirmed(_) | selection::Mode::Imported(_, _)
+                ) {
+                    if let Some(raw) = pending::take(key) {
+                        if let Some(download) = parse(raw, false)? {
+                            return Ok(download);
+                        }
+                    }
+                }
+                if let Some(raw) = cached(key) {
+                    if let Some(download) = parse(raw, true)? {
                         return Ok(download);
                     }
                 }
@@ -591,7 +614,7 @@ async fn load_manifest(
                         buf.extend_from_slice(&data)
                     }
                     Ok(None) => {
-                        if let Some(download) = parse(buf)? {
+                        if let Some(download) = parse(buf, false)? {
                             return Ok(download);
                         }
                         break;
@@ -613,6 +636,24 @@ struct VerifiedImage {
 }
 
 impl VerifiedImage {
+    fn for_launch(
+        root: &Path,
+        entry: &Entry,
+        size: u64,
+        hash: &str,
+        installed: Option<(PathBuf, u64, String)>,
+        deadline: launch::Deadline,
+    ) -> Result<Self> {
+        let rel = entry.validate()?;
+        // A pending manual update may still use the installed build, but
+        // only its own executable can be authenticated by the old index.
+        let (size, hash) = match &installed {
+            Some((path, bytes, digest)) if path == &rel => (*bytes, digest.as_str()),
+            _ => (size, hash),
+        };
+        Self::verify(root, rel, size, hash, deadline)
+    }
+
     fn open(root: &Path, rel: &Path) -> Result<fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -684,6 +725,9 @@ impl PreparedGame {
                 .map_err(|_| std::io::ErrorKind::TimedOut)
         };
         check()?;
+        if self.command.get_program() != self.image.root.join(&self.image.rel).as_os_str() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let current = self.image.current()?;
         check()?;
         Ok(current)
@@ -719,33 +763,25 @@ pub(crate) fn prepare_game(
                 super::storage::check_root(&dir)?;
                 let info = launch::descriptor(&mut api, &app, &account, &dir, deadline).await?;
                 deadline.check()?;
-                let (rel, expected_size, expected_hash) = {
-                    let record_match = Record::load(&Target::Epic(app.clone()))
-                        .filter(|r| !r.removed && r.directory == dir)
-                        .and_then(|r| {
-                            let inv = storage::read_index(&r).ok()?;
-                            let rel = r.entry.validate().ok()?;
-                            let (sz, h) = inv
-                                .iter()
-                                .find(|(p, _)| p.as_os_str().eq_ignore_ascii_case(rel.as_os_str()))?
-                                .1
-                                .clone();
-                            Some((rel, sz, h))
-                        });
-                    if let Some((r_rel, r_sz, r_h)) = record_match {
-                        // Prefer the installed DASH Record hash so pending updates
-                        // (with Manual update policy) do not hard-block launching.
-                        (r_rel, r_sz, r_h)
-                    } else {
-                        (info.entry.validate()?, info.size, info.hash.to_owned())
-                    }
-                };
                 let paths = info
                     .entry
                     .resolve(&dir)
                     .ok_or("Не найден файл запуска. Проверьте файлы игры")?;
-                let image =
-                    VerifiedImage::verify(&dir, rel, expected_size, &expected_hash, deadline)?;
+                let installed = Record::load(&Target::Epic(app.clone()))
+                    .filter(|r| !r.removed && r.directory == dir)
+                    .and_then(|r| {
+                        let rel = r.entry.validate().ok()?;
+                        let inv = storage::read_index(&r).ok()?;
+                        let (size, hash) = inv
+                            .iter()
+                            .find(|(p, _)| p.as_os_str().eq_ignore_ascii_case(rel.as_os_str()))?
+                            .1
+                            .clone();
+                        Some((rel, size, hash))
+                    });
+                let image = VerifiedImage::for_launch(
+                    &dir, &info.entry, info.size, &info.hash, installed, deadline,
+                )?;
                 deadline.check()?;
                 let requested = Instant::now();
                 let exchange = api
@@ -923,7 +959,9 @@ pub(super) async fn download(
         mirrors,
         client,
         ..
-    } = game_manifest(&mut api, app, mode).await.map_err(guidance)?;
+    } = bounded_manifest(Duration::from_secs(60), game_manifest(&mut api, app, mode))
+        .await
+        .map_err(guidance)?;
     job.check_offer(&manifest.build_version_string)?;
     let entry = Entry {
         exe: manifest.launch_exe_string.clone(),
@@ -991,6 +1029,23 @@ pub(super) async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_manifest_releases_the_worker_without_masking_epic_errors() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let timeout = Duration::from_millis(5);
+        let stalled = std::future::pending::<Result<()>>();
+        assert_eq!(
+            rt.block_on(bounded_manifest(timeout, stalled)),
+            Err(MANIFEST_TIMEOUT)
+        );
+        let denied = std::future::ready(Err::<(), _>(CHANGED));
+        assert_eq!(rt.block_on(bounded_manifest(timeout, denied)), Err(CHANGED));
+    }
+
     /// Exercise the exact installer parser against an offline installation's
     /// BuildPatch metadata. Reads one manifest, never scans or starts the game.
     #[test]
@@ -1152,7 +1207,7 @@ mod tests {
         let image =
             VerifiedImage::verify(root.path(), "Game.exe".into(), 3, &hash, deadline).unwrap();
         let mut prepared = PreparedGame {
-            command: std::process::Command::new("not-executed"),
+            command: std::process::Command::new(&path),
             image,
             deadline,
         };
@@ -1161,6 +1216,42 @@ mod tests {
         assert_eq!(
             prepared.ready().unwrap_err().kind(),
             std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn epic_changed_executable_uses_the_new_digest_and_locks_the_launched_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let old = dir.join("Old.exe");
+        let new = dir.join("New.exe");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new, b"bad").unwrap();
+        let installed = || ("Old.exe".into(), 3, format!("{:x}", Sha1::digest(b"old")));
+        let deadline = launch::Deadline::start();
+        let verify = |exe: &str| {
+            let entry = Entry {
+                exe: exe.into(),
+                ..Default::default()
+            };
+            let hash = format!("{:x}", Sha1::digest(b"new"));
+            VerifiedImage::for_launch(dir, &entry, 3, &hash, Some(installed()), deadline)
+        };
+        assert!(verify("Old.exe").is_ok());
+        assert!(verify("New.exe").is_err());
+        fs::write(&new, b"new").unwrap();
+        let mut prepared = PreparedGame {
+            command: std::process::Command::new(&new),
+            image: verify("New.exe").unwrap(),
+            deadline,
+        };
+        assert_eq!(prepared.executable(), Path::new("New.exe"));
+        assert!(prepared.ready().is_ok());
+        assert!(fs::OpenOptions::new().write(true).open(&new).is_err());
+        prepared.command = std::process::Command::new(&old);
+        assert_eq!(
+            prepared.ready().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
         );
     }
 

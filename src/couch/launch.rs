@@ -36,13 +36,22 @@ pub(super) fn copy_label(game: &Game, n: usize) -> String {
 // on the same drive or change the pending owner request.
 #[derive(PartialEq, Eq)]
 pub(super) enum Copies {
-    Sources(Vec<Scope>),
+    Sources {
+        scopes: Vec<Scope>,
+        states: Vec<SourceState>,
+    },
     Primary(Vec<(std::path::PathBuf, Option<u64>)>),
     Owners {
         source: Scope,
         request: Option<install::Request>,
         owners: Vec<(u64, Option<String>)>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceState {
+    Access(GameAccess),
+    Download,
 }
 
 pub(crate) struct Panel {
@@ -99,6 +108,35 @@ impl Sheet {
 }
 
 impl Launcher {
+    pub(super) fn couch_source_state(&self, source: &Launch) -> SourceState {
+        if self.rt.transfers.iter().any(|row| row.matches(&source.target)) {
+            SourceState::Download
+        } else {
+            SourceState::Access(self.installed_source_access(source))
+        }
+    }
+
+    // PICS and Epic catalog replies can change access without changing the
+    // account generation. Replace the painted sheet before accepting input.
+    pub(super) fn sync_couch_sources(&mut self) {
+        let D::Choose(i, true) = self.popup else { return };
+        let Some(sheet) = self.rt.couch.sheet.as_ref().filter(|s| s.native == self.popup) else {
+            return;
+        };
+        let Some(Copies::Sources { states, .. }) = &sheet.copies else { return };
+        let Some(game) = self.games.get(i) else { return };
+        if sheet.game.as_ref().is_none_or(|bound| !bound.matches(game))
+            || game.sources.iter()
+                .map(|s| self.couch_source_state(s))
+                .eq(states.iter().copied())
+        {
+            return;
+        }
+        let mut next = self.couch_native_sheet();
+        next.selected = sheet.selected.min(next.choices.len().saturating_sub(1));
+        self.rt.couch.sheet = Some(next);
+    }
+
     pub(super) fn couch_owner_copies(&self, i: usize) -> Option<Copies> {
         let (slot, copy) = self.owner_source(i)?;
         Some(Copies::Owners {
@@ -111,12 +149,13 @@ impl Launcher {
     }
 
     fn primary_copies(&self, game: &Game) -> Option<Copies> {
+        // As in the desktop library, this only changes the preferred target.
+        // Transfers stay bound to their own copy and owner across a reorder.
         (self.visible(game)
             && game.sources.len() > 1
             && !self.rt.loading
             && !self.game_in_use(game)
-            && !self.rt.starting.contains(&game.uid)
-            && !game.sources.iter().any(|s| self.rt.installs.contains(&s.target)))
+            && !self.rt.starting.contains(&game.uid))
             .then(|| Copies::Primary(game.sources.iter()
                 .map(|s| (s.dir.clone(), self.rt.preferred_owner(&s.target)))
                 .collect()))
@@ -128,7 +167,7 @@ impl Launcher {
                 if sheet.native != D::Choose(i, install) {
                     return false;
                 }
-                let Some(Copies::Sources(scopes)) = &sheet.copies else {
+                let Some(Copies::Sources { scopes, .. }) = &sheet.copies else {
                     return false;
                 };
                 let Some(source) = self.games.get(i).and_then(|game| game.sources.get(n)) else {
@@ -178,17 +217,31 @@ impl Launcher {
             && self.transfer_for(game).is_none()
     }
 
+    // Components and DLC address a particular installation, not whichever
+    // store currently owns the Play button. Recheck on confirmation as well.
+    pub(super) fn couch_copy_idle(&self, game: &Game, slot: usize) -> bool {
+        use crate::native::activity_index::normalized;
+        let Some(copy) = game.sources.get(slot) else { return false };
+        !self.game_files_in_use(game, &copy.target, &copy.dir)
+            && !game.sources.iter().any(|other| {
+                (self.rt.installs.contains(&other.target)
+                    || self.rt.transfers.iter().any(|t| t.matches(&other.target)))
+                    && (copy.target == other.target
+                        || normalized(&copy.dir).zip(normalized(&other.dir))
+                            .is_none_or(|(a, b)| a.starts_with(&b) || b.starts_with(&a)))
+            })
+    }
+
     pub(super) fn couch_launch_rows(&self, i: usize, sheet: &mut Sheet) {
         if self.rt.loading {
             return;
         }
         let game = &self.games[i];
-        let idle = self.couch_game_idle(game);
         sheet.copies = self.primary_copies(game);
         for (n, source) in game.sources.iter().enumerate() {
             let store = source.target.store();
             let copy = copy_label(game, n);
-            let launch = self.play_scope(i, n).filter(|_| idle);
+            let launch = self.play_scope(i, n).filter(|_| self.couch_copy_idle(game, n));
             if n != 0 && sheet.copies.is_some() {
                 sheet.action(
                     store.icon(),
@@ -220,7 +273,7 @@ impl Launcher {
             && sheet.binding == Some(settings::Binding::new(self))
             && self.play_scope(scope.game, scope.source) == Some(scope)
             && sheet.controller_game(self) == Some(scope.game)
-            && (self.couch_game_idle(&self.games[scope.game])
+            && (self.couch_copy_idle(&self.games[scope.game], scope.source)
                 || self.is_playing(&self.games[scope.game]))
     }
 
@@ -694,6 +747,97 @@ mod tests {
         let n = s.choices.iter().position(|row| target(row.2)).unwrap();
         s.simulate_paint();
         a.couch_sheet_pick(s.id, Some(n), cx);
+    }
+
+    #[gpui::test]
+    fn source_picker_refreshes_after_pics_and_ignores_the_previous_click(cx: &mut TestAppContext) {
+        let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        e.update(cx, |a, cx| {
+            a.rt = runtime::Runtime::default();
+            game_menu(a, cx);
+            a.demo = false;
+            a.games[0].sources.swap(0, 1);
+            let _rx = a.rt.steam.test_update_catalog(42, 1);
+            a.rt.accounts.invalidate_owners();
+            a.rt.steam.licenses_changing = true;
+            a.popup = D::Choose(0, true);
+            a.couch_sync_popup();
+            a.couch_input(Pad::Down, cx);
+            let old = sheet(a).id;
+            assert!(matches!(sheet(a).choices[1].2, Order::AwaitSource));
+            sheet(a).simulate_paint();
+            a.couch_input(Pad::A, cx);
+            assert_eq!(sheet(a).id, old);
+            a.rt.steam.licenses_changing = false;
+            a.couch_sheet_pick(old, Some(1), cx);
+            assert_ne!(sheet(a).id, old);
+            assert_eq!(sheet(a).selected, 1);
+            assert!(matches!(
+                sheet(a).choices[1].2,
+                Order::Act(A::Ui(Cmd::SelectSource(0, 1, true)))
+            ));
+            assert!(a.popup == D::Choose(0, true) && a.rt.starting.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn source_picker_never_toggles_a_transfer_that_started_after_paint(cx: &mut TestAppContext) {
+        let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        e.update(cx, |a, cx| {
+            game_menu(a, cx);
+            a.games[0].sources.swap(0, 1);
+            a.popup = D::Choose(0, true);
+            a.couch_sync_popup();
+            let old = sheet(a).id;
+            sheet(a).simulate_paint();
+            let target = Target::Steam(42);
+            let mut row =
+                library::downloads::Transfer::pending(target.clone(), "Test".into(), Some('D'));
+            row.phase = Phase::Downloading;
+            a.rt.installs.preview_running(row.clone());
+            a.rt.transfers = vec![row];
+            let (owner, job) = a.rt.installs.attempt(&target).unwrap();
+            a.couch_sheet_pick(old, Some(1), cx);
+            assert_ne!(sheet(a).id, old);
+            select(a, |order| matches!(order, Order::Act(A::Go(P::Downloads))), cx);
+            assert!(a.rt.couch.tab == Tab::Downloads && a.popup == D::None);
+            assert!(matches!(a.games[0].sources[0].target, Target::Epic(_)));
+            let (current_owner, current_job) = a.rt.installs.attempt(&target).unwrap();
+            assert!(owner == current_owner && job.ptr_eq(&current_job));
+        });
+    }
+
+    #[gpui::test]
+    fn preferred_copy_switch_keeps_the_other_stores_transfer(cx: &mut TestAppContext) {
+        let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        e.update(cx, |a, cx| {
+            game_menu(a, cx);
+            a.games[0].sources[1].dir = r"E:\Epic\Test".into();
+            let steam = Target::Steam(42);
+            let mut row = library::downloads::Transfer::pending(steam.clone(), "Test".into(), Some('D'));
+            row.phase = Phase::Downloading;
+            a.rt.installs.preview_running(row.clone());
+            a.rt.transfers = vec![row];
+            let (owner, job) = a.rt.installs.attempt(&steam).unwrap();
+            a.rt.couch.sheet = Some(a.couch_game_sheet(0));
+            let options = |a: &Launcher| {
+                a.couch_game_sheet(0).choices.into_iter().filter_map(|row| match row.2 {
+                    Order::Launch(scope, Edit::Open) => Some(scope.source),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            assert_eq!(options(a), vec![1]);
+            select(a, |order| matches!(order, Order::Act(A::Ui(Cmd::Primary(0, 1)))), cx);
+            assert_eq!(a.games[0].sources[0].target, Target::Epic("test-epic".into()));
+            assert!(a.transfer_for(&a.games[0]).is_none());
+            assert_eq!(options(a), vec![0]);
+            a.games[0].sources[0].dir = r"d:\games\test\sub".into();
+            assert!(options(a).is_empty());
+            let (current_owner, current_job) = a.rt.installs.attempt(&steam).unwrap();
+            assert!(owner == current_owner && job.ptr_eq(&current_job));
+            a.rt.starting.insert(a.games[0].uid.clone());
+            assert!(a.primary_copies(&a.games[0]).is_none());
+        });
     }
 
     fn running_game(a: &mut Launcher, cx: &mut Cx) {

@@ -21,10 +21,43 @@ pub fn image_cache(u: &str) -> Option<PathBuf> {
 // Artwork needs a real decode. A cached 200 placeholder or partial JPEG must
 // neither shadow a fresh copy forever nor prevent trying the CDN mirror.
 pub(crate) fn checked_art<T>(u: &str, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
-    load_picture(u, |path, bytes| match bytes {
-        Some(buf) => decode(buf),
-        None => decode(&fs::read(path).ok()?),
-    })
+    load_picture(u, |path, bytes| decode_art(path, bytes, &decode))
+}
+
+fn decode_art<T>(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    match bytes {
+        Some(buf) if buf.len() <= crate::art::ART_LIMIT => decode(buf),
+        Some(_) => None,
+        None => decode(&crate::art::local_bytes(path, crate::art::ART_LIMIT)?),
+    }
+}
+
+#[test]
+fn oversized_cached_art_is_replaced_without_decoding_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized.img");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(crate::art::ART_LIMIT as u64 + 1)
+        .unwrap();
+    let check = |file: &Path, bytes: Option<&[u8]>| {
+        decode_art(file, bytes, |buf| {
+            assert!(buf == b"valid");
+            Some(buf.len())
+        })
+    };
+    assert_eq!(
+        cached_picture(&path, 79, check, || Some((b"valid".to_vec(), 5))),
+        Some(5)
+    );
+    assert_eq!(
+        cached_picture(&path, 79, check, || panic!("duplicate download")),
+        Some(5)
+    );
 }
 
 fn load_picture<T>(u: &str, check: impl Fn(&Path, Option<&[u8]>) -> Option<T>) -> Option<T> {
@@ -2075,14 +2108,7 @@ pub(crate) fn browse_items(ids: &[u32], cc: &str) -> Vec<Value> {
         "api.steampowered.com",
         &format!("/IStoreBrowseService/GetItems/v1/?input_json={query}"),
     );
-    let rows = result
-        .map(|mut v| {
-            v["response"]["store_items"]
-                .as_array_mut()
-                .map(std::mem::take)
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+    let rows = result.map(browse_rows).unwrap_or_default();
     for row in &rows {
         if let Some(id) = row["appid"].as_u64().and_then(|n| u32::try_from(n).ok()) {
             art::remember_steam_icon(id, text(&row["assets"]["community_icon"]));
@@ -2090,6 +2116,31 @@ pub(crate) fn browse_items(ids: &[u32], cc: &str) -> Vec<Value> {
     }
     rows
 }
+
+// An uncached failure may be valid JSON with an unexpected top-level type.
+// IndexMut on that response would panic and leave wishlist cards pending.
+fn browse_rows(mut data: Value) -> Vec<Value> {
+    data.pointer_mut("/response/store_items")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
+#[test]
+fn malformed_store_browse_responses_do_not_abort_card_loading() {
+    use serde_json::json;
+    for bad in [
+        json!([]),
+        json!("unavailable"),
+        json!({"response":false}),
+        json!({"response":{"store_items":"busy"}}),
+    ] {
+        assert!(browse_rows(bad).is_empty());
+    }
+    let rows = browse_rows(json!({"response":{"store_items":[{"appid":7}]}}));
+    assert_eq!(rows, [json!({"appid":7})]);
+}
+
 // A landscape-only release still has a separate full-size background. Keep
 // the offer's poster marker accurate while registering the hero by appid.
 fn register_art(item: &Value, id: u32) -> Option<&'static str> {
@@ -2142,6 +2193,13 @@ impl Storefront {
             .retain(|_, price| price.ends.is_none_or(|end| end > at));
         self.epic_original
             .retain(|key, _| self.epic_prices.contains_key(key));
+        // A faster giveaway feed or a newer listing can supersede a paid
+        // chart quote. Keep that game in its own section, off the paid shelf.
+        self.chart.retain(|rank| {
+            rank.offer.sale < 100
+                && crate::product::paid_label(&rank.offer.cost)
+                && !self.gift_terms.get(&rank.offer.id).is_some_and(|t| t.live(at))
+        });
         for row in self
             .offers
             .iter_mut()
@@ -2149,7 +2207,6 @@ impl Storefront {
             .chain(&mut self.best)
             .chain(&mut self.coming)
             .chain(&mut self.sale)
-            .chain(self.chart.iter_mut().map(|rank| &mut rank.offer))
             .chain(&mut self.recommended)
             .chain(&mut self.extra)
         {
@@ -2211,6 +2268,9 @@ pub(crate) fn major_releases(cc: &str) -> Vec<Ranked> {
     ranked_offers(cc).0
 }
 
+// Unlike the library's calendar-month history, the home shelves use elapsed days.
+const RELEASE_DAY: u64 = 86_400;
+
 fn ranked_offers(cc: &str) -> (Vec<Ranked>, HashMap<u32, String>) {
     let at = now();
     // Stable URLs let successive launches share the two-hour storefront cache.
@@ -2218,11 +2278,11 @@ fn ranked_offers(cc: &str) -> (Vec<Ranked>, HashMap<u32, String>) {
     let input = serde_json::json!({
         "context": {"country_code": cc.to_ascii_uppercase(), "language": "russian"},
         "query": {"count": 100, "sort": 10, "filters": {
-            "global_long_term_top_n_sellers": 100,
+            "global_long_term_top_n_sellers": 300,
             "released_only": true, "type_filters": {"include_games": true},
             "content_descriptors_excluded": [3,4],
             "release_date_filter": {"release_date_type": 1,
-                "start_date": *release_window(bucket).start(), "end_date": bucket+7200}
+                "start_date": bucket.saturating_sub(90 * RELEASE_DAY), "end_date": bucket+7200}
         }},
         "data_request": {"include_assets":true, "include_release":true,"include_reviews":true,
             "include_tag_count":8, "include_basic_info":true, "include_all_purchase_options":true}
@@ -2297,17 +2357,19 @@ fn paid_base_game(row: &Value) -> bool {
 
 // Neither an update, nor a store relisting, nor graduation from early
 // access may reset the original release date of the game.
-fn first_launch(row: &Value) -> Option<u64> {
+fn first_launch(row: &Value) -> Option<(u64, u64, u64)> {
+    let summary = &row["reviews"]["summary_filtered"];
+    let reviews = summary["review_count"].as_u64()?;
+    let positive = summary["percent_positive"].as_u64()?;
     if row["type"] != 0
         || row["item_type"] != 0
         || row["visible"] != true
         || row["is_coming_soon"] == true
+        || row["is_early_access"] == true
         || row["parent_appid"].as_u64().unwrap_or(0) > 0
         || !paid_base_game(row)
-        || row["reviews"]["summary_filtered"]["review_count"]
-            .as_u64()
-            .unwrap_or_default()
-            < 1000
+        || reviews < 1000
+        || !(75..=100).contains(&positive)
         || row["content_descriptorids"]
             .as_array()
             .into_iter()
@@ -2316,7 +2378,7 @@ fn first_launch(row: &Value) -> Option<u64> {
     {
         return None;
     }
-    original_launch(&row["release"])
+    Some((original_launch(&row["release"])?, reviews, positive))
 }
 
 fn original_launch(release: &Value) -> Option<u64> {
@@ -2338,33 +2400,90 @@ fn original_launch(release: &Value) -> Option<u64> {
     Some(launch)
 }
 
+// Compare regular prices only within this regional result. For a small sample
+// the upper tail is unstable. Cap it against the upper quartile for larger sets.
+fn release_price_anchor(prices: &mut [u64]) -> u64 {
+    if prices.len() < 8 {
+        return 0;
+    }
+    prices.sort_unstable();
+    let last = prices.len() - 1;
+    prices[last * 9 / 10].min(prices[last * 3 / 4].saturating_mul(2))
+}
+
 fn releases(rows: &Value, at: u64, cc: &str) -> (Vec<Ranked>, HashMap<u32, String>) {
+    struct Candidate<'a> {
+        row: &'a Value,
+        id: u32,
+        name: &'a str,
+        released: u64,
+        cost: String,
+        sale: u32,
+        original: Option<String>,
+        price: u64,
+        acclaimed: bool,
+        rank: i64,
+    }
+
     let mut ids = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
     let mut originals = HashMap::new();
-    let dates = release_window(at);
-    let list = rows
+    let mut candidates: Vec<_> = rows
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|row| {
+        .enumerate()
+        .filter_map(|(position, row)| {
             let id = u32::try_from(row["appid"].as_u64()?).ok()?;
             let name = text(&row["name"]).trim();
-            let released = first_launch(row)?;
+            let (released, reviews, positive) = first_launch(row)?;
+            let age = at.checked_sub(released)?;
+            let option = &row["best_purchase_option"];
+            let (cost, sale) = steam_prices::paid(cc, option)?;
+            let original = steam_prices::original(cc, row, sale, None);
+            // Only a validated original in this market can raise the price
+            // used for selection. The card still displays today's sale.
+            let price = if original.is_some() {
+                &option["original_price_in_cents"]
+            } else {
+                &option["final_price_in_cents"]
+            };
+            let price = price.as_u64().or_else(|| price.as_str()?.parse().ok())?;
             if id == 0
                 || name.is_empty()
                 || hardware(name)
-                || !dates.contains(&released)
+                || age >= 90 * RELEASE_DAY
                 || row["release"]["steam_release_date"].as_u64()? > at
                 || !ids.insert(id)
                 || !names.insert(crate::model::normalize(name))
             {
                 return None;
             }
+            // Steam supplies the sales ordering. Give well-reviewed titles
+            // a bounded boost, with diminishing returns for very large counts.
+            let score = positive + 3 * u64::from(reviews.ilog2().min(17));
+            Some(Candidate {
+                row, id, name, released, cost, sale, original, price,
+                acclaimed: positive >= 90 && reviews >= 5000,
+                rank: position as i64 - score as i64,
+            })
+        })
+        .collect();
+    let mut prices: Vec<_> = candidates.iter().map(|c| c.price).collect();
+    let anchor = release_price_anchor(&mut prices);
+    // Keep acclaimed independent releases down to 22% of the local anchor,
+    // after the main releases (40% and up) in each date window.
+    let main = (u128::from(anchor) * 40).div_ceil(100) as u64;
+    let indie = (u128::from(anchor) * 22).div_ceil(100) as u64;
+    candidates.retain(|c| c.price >= main || (c.acclaimed && c.price >= indie));
+    candidates.sort_by_key(|c| (at - c.released >= 30 * RELEASE_DAY, c.price < main, c.rank));
+    let list = candidates
+        .into_iter()
+        .map(|candidate| {
+            let Candidate { row, id, name, released, cost, sale, original, .. } = candidate;
             art::remember_steam_icon(id, text(&row["assets"]["community_icon"]));
             let cover = art::remote_choices(format!("release-{id}"), store_urls(row, id));
-            let (cost, sale) = steam_prices::paid(cc, &row["best_purchase_option"])?;
-            if let Some(price) = steam_prices::original(cc, row, sale, None) {
+            if let Some(price) = original {
                 originals.insert(id, price);
             }
             let offer = Offer {
@@ -2383,11 +2502,11 @@ fn releases(rows: &Value, at: u64, cc: &str) -> (Vec<Ranked>, HashMap<u32, Strin
                     .filter_map(|v| v.as_u64().map(|t| t as u32))
                     .collect(),
             };
-            Some(Ranked {
+            Ranked {
                 offer,
                 released,
                 date: release_label(released),
-            })
+            }
         })
         .collect();
     (list, originals)
@@ -2407,12 +2526,13 @@ pub(crate) fn release_label(stamp: u64) -> String {
 fn ranking_uses_original_launch_and_only_popular_full_games() {
     use serde_json::json;
     let at = 1717113600u64; // 31 May 2024
-    let min = *release_window(at).start();
-    assert_eq!(min, 1709164800);
-    assert_eq!(release_label(min), "29 фев");
+    let calendar = *release_window(at).start();
+    assert_eq!(calendar, 1709164800);
+    assert_eq!(release_label(calendar), "29 фев");
+    let min = at - 90 * RELEASE_DAY + 1;
     let row = |id: u32, time: u64| {
         json!({"appid":id,"name":format!("Game {id}"),"type":0,"item_type":0,
-        "visible":true,"best_purchase_option":{"packageid":55,"final_price_in_cents":"1999","formatted_final_price":"19,99 €"},"release":{"steam_release_date":time},"reviews":{"summary_filtered":{"review_count":1000}}})
+        "visible":true,"best_purchase_option":{"packageid":55,"final_price_in_cents":"1999","formatted_final_price":"19,99 €"},"release":{"steam_release_date":time},"reviews":{"summary_filtered":{"review_count":1000,"percent_positive":75}}})
     };
     let mut rows = vec![
         row(7, min),
@@ -2428,10 +2548,17 @@ fn ranking_uses_original_launch_and_only_popular_full_games() {
         ("/item_type", json!(2)),
         ("/release/is_coming_soon", json!(true)),
         ("/release/is_early_access", json!(true)),
+        ("/is_early_access", json!(true)),
         ("/release/release_from_early_access_date", json!(at)),
         ("/release/original_release_date", json!(min - 10)),
         ("/release/original_steam_release_date", json!(min - 10)),
         ("/reviews/summary_filtered/review_count", json!(999)),
+        ("/reviews/summary_filtered/percent_positive", json!(74)),
+        ("/reviews/summary_filtered/percent_positive", json!(101)),
+        ("/reviews/summary_filtered/percent_positive", json!("95")),
+        ("/reviews/summary_filtered/percent_positive", Value::Null),
+        ("/reviews/summary_filtered", json!({"review_count":50000})),
+        ("/best_purchase_option/currency_code", json!("USD")),
         ("/parent_appid", json!(101)),
         ("/name", json!("A Game: Demo")),
         ("/name", json!("Пролог - игра")),
@@ -2466,8 +2593,45 @@ fn ranking_uses_original_launch_and_only_popular_full_games() {
     rows[0]["best_purchase_option"]["original_price_in_cents"] = json!("3999");
     let (list, originals) = releases(&json!(rows), at, "nl");
     assert_eq!(originals[&7], "39,99 €");
-    assert_eq!(list.iter().map(|r| r.offer.id).collect::<Vec<_>>(), [7, 3]);
-    assert!(!release_window(at + 1).contains(&min));
+    assert_eq!(list.iter().map(|r| r.offer.id).collect::<Vec<_>>(), [3, 7]);
+    assert!(!release_window(at + 1).contains(&calendar));
+}
+
+#[test]
+fn ranking_uses_local_regular_prices_and_keeps_acclaimed_indies() {
+    use serde_json::json;
+    assert_eq!(release_price_anchor(&mut [999; 7]), 0);
+    assert_eq!(release_price_anchor(&mut [100, 100, 100, 100, 100, 100, 9999, u64::MAX]), 200);
+    let at = 1_800_000_000;
+    let row = |id: u32, days: u64, price: u64, reviews: u64, positive: u64| {
+        json!({
+            "appid":id, "name":format!("Game {id}"), "type":0, "item_type":0, "visible":true,
+            "best_purchase_option":{"packageid":id, "final_price_in_cents":price,
+                "formatted_final_price":format!("{} ₴", price / 100)},
+            "release":{"steam_release_date":at-days*RELEASE_DAY},
+            "reviews":{"summary_filtered":{"review_count":reviews, "percent_positive":positive}}
+        })
+    };
+    let mut sale = row(9, 29, 10000, 2000, 80);
+    let offer = &mut sale["best_purchase_option"];
+    offer["discount_pct"] = json!(90);
+    offer["original_price_in_cents"] = json!("100000");
+    offer["formatted_original_price"] = json!("1000 ₴");
+    let rows = json!([
+        row(1, 1, 8900, 60000, 99),
+        row(2, 30, 100000, 1000, 75),
+        row(3, 30, 100000, 20000, 95),
+        row(4, 30, 22000, 5000, 90),
+        row(5, 1, 21999, 90000, 99),
+        row(6, 1, 39999, 4999, 90),
+        row(7, 1, 39999, 5000, 89),
+        row(8, 30, 40000, 1000, 75),
+        sale
+    ]);
+    let (list, originals) = releases(&rows, at, "ua");
+    assert_eq!(list.iter().map(|r| r.offer.id).collect::<Vec<_>>(), [9, 3, 2, 8, 4]);
+    assert_eq!(originals[&9], "1000 ₴");
+    assert_eq!(list[0].offer.cost, "100 ₴");
 }
 
 fn featured(region: Region) -> Storefront {
@@ -2927,6 +3091,13 @@ mod profile_tests {
             offers: vec![row(10, 100, "Бесплатно"), row(11, 0, "Бесплатно")],
             extra: vec![row(10, 0, "Бесплатно"), row(12, 100, "Бесплатно")],
             recommended: vec![row(10, 50, "49 ₴")],
+            chart: [
+                row(10, 50, "49 ₴"),
+                row(11, 0, "29 ₴"),
+                row(12, 100, "Бесплатно"),
+                row(13, 0, "Бесплатно"),
+                row(14, 30, "99 ₴"),
+            ].map(|offer| Ranked { offer, released: 1, date: String::new() }).to_vec(),
             upcoming: Some((120, None)),
             gift_terms: [
                 (
@@ -2942,6 +3113,7 @@ mod profile_tests {
             ..Default::default()
         };
         page.refresh_offers(100);
+        assert_eq!(page.chart.iter().map(|r| r.offer.id).collect::<Vec<_>>(), [14]);
         assert_eq!(page.next_offer_change, Some(120));
         assert_eq!(page.extra[1].sale, 0);
         assert_ne!(page.extra[1].cost, "Бесплатно");

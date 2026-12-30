@@ -138,8 +138,22 @@ static class Setup {
         } catch(Exception) { return false; }
     }
 
+    // Older launchers also check for updates on every start. Mark only the
+    // recovery process so it cannot repeatedly commit this same failed build.
+    const string RolledBackVersion = "DASH_ROLLED_BACK_VERSION";
+    static readonly string SetupVersion = typeof(Setup).Assembly.GetName().Version.ToString(3);
+    static bool RetryBlocked(string version) { return version==SetupVersion; }
+    static ProcessStartInfo RecoveryStart(string exe) {
+        var start=new ProcessStartInfo(exe){UseShellExecute=false};
+        start.EnvironmentVariables[RolledBackVersion]=SetupVersion;
+        return start;
+    }
+
     // Only a live DASH process can commit an upgrade over its inherited pipe.
-    static int Upgrade(int pid) {
+    static int Upgrade(int pid, string failedVersion) {
+        // Fail before extraction and before the ready byte. The caller treats
+        // EOF as a failed update and keeps the running launcher open.
+        if(RetryBlocked(failedVersion)) return 7;
         using(var parent=Process.GetProcessById(pid)){
             var exe=parent.MainModule.FileName;
             var old=FileVersionInfo.GetVersionInfo(exe);
@@ -158,14 +172,14 @@ static class Setup {
                         try { File.Replace(staged,exe,backup);replaced=true;break; }
                         catch(IOException){ System.Threading.Thread.Sleep(120); }
                     }
-                    if(!replaced) {Process.Start(exe);return 5;}
+                    if(!replaced) {Process.Start(RecoveryStart(exe));return 5;}
                     using(var child=Process.Start(exe)){
                         if(child.WaitForExit(4000) && child.ExitCode!=0)
                             throw new IOException("DASH failed to start");
                     }
                 } catch {
                     if(replaced && File.Exists(backup)) File.Replace(backup,exe,null);
-                    Process.Start(exe);
+                    Process.Start(RecoveryStart(exe));
                     return 6;
                 }
                 if(String.Equals(exe,Exe,StringComparison.OrdinalIgnoreCase)) Register();
@@ -178,6 +192,11 @@ static class Setup {
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int size);
 
+    enum Phase { Choices, Installing, Removing, PreparingSteam, Finished }
+    static bool CanClose(Phase phase) {
+        return phase!=Phase.Installing && phase!=Phase.Removing;
+    }
+
     internal static Window Create(bool installed, bool removeOnly) {
         Window window;
         using(var xml=Assembly.GetExecutingAssembly().GetManifestResourceStream("Setup.xaml"))
@@ -187,7 +206,8 @@ static class Setup {
             DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(window).Handle,33,ref rounded,4);
         };
         ((FrameworkElement)window.FindName("Header")).MouseLeftButtonDown+=delegate {window.DragMove();};
-        ((Button)window.FindName("Exit")).Click+=delegate {window.Close();};
+        var exit=(Button)window.FindName("Exit");
+        exit.Click+=delegate {window.Close();};
         window.KeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Escape)window.Close();};
         var install=(RadioButton)window.FindName("Install");
         var remove=(RadioButton)window.FindName("Remove");
@@ -204,7 +224,16 @@ static class Setup {
         var desktop=(CheckBox)window.FindName("Desktop");
         var menu=(CheckBox)window.FindName("StartMenu");
         bool fresh=!installed && !removeOnly;
-        bool done=false, closed=false;
+        bool closed=false;
+        var phase=Phase.Choices;
+        Action<Phase> setPhase=value=>{
+            phase=value;
+            exit.IsEnabled=CanClose(phase);
+            next.IsEnabled=phase==Phase.Choices || phase==Phase.Finished;
+        };
+        // Closing the last window ends the background worker. Protect the
+        // entire file/shortcut/registry change, including Escape and Alt+F4.
+        window.Closing+=(s,e)=>{if(!CanClose(phase))e.Cancel=true;};
         steamOption.Visibility=fresh?Visibility.Visible:Visibility.Collapsed;
         window.Closed+=delegate {closed=true;};
         var dispatcher=window.Dispatcher;
@@ -245,12 +274,12 @@ static class Setup {
                 choices.Visibility=Visibility.Visible;
                 links.Visibility=uninstall?Visibility.Collapsed:Visibility.Visible;
                 hint.Visibility=uninstall?Visibility.Visible:Visibility.Collapsed;
-                next.IsEnabled=true;
+                setPhase(Phase.Choices);
                 MessageBox.Show(window,"Закройте DASH и повторите попытку.\n"+error.Message,"DASH");
             };
             try {
-                if(done){if(!uninstall)Process.Start(Exe);window.Close();return;}
-                next.IsEnabled=false;
+                if(phase==Phase.Finished){if(!uninstall)Process.Start(Exe);window.Close();return;}
+                setPhase(uninstall?Phase.Removing:Phase.Installing);
                 choices.Visibility=links.Visibility=hint.Visibility=Visibility.Collapsed;
                 result.Visibility=progress.Visibility=Visibility.Visible;
                 status.Text=uninstall?"Удаляем DASH…":installed?"Обновляем DASH…":"Устанавливаем DASH…";
@@ -267,6 +296,7 @@ static class Setup {
                     bool ready=false;
                     if(prepare) {
                         post(delegate {
+                            setPhase(Phase.PreparingSteam);
                             hint.Text="DASH установлен";
                             hint.Visibility=detail.Visibility=Visibility.Visible;
                             status.Text="Загрузка модуля Steam";
@@ -298,13 +328,12 @@ static class Setup {
                         }));
                     }
                     post(delegate {
-                        done=true;
                         progress.Visibility=hint.Visibility=Visibility.Collapsed;
                         status.Text=uninstall?"DASH удалён":"DASH установлен";
                         if(prepare) detail.Text=ready?"Файлы модуля Steam подготовлены. Вход в Steam выполняется отдельно.":
                             "Не удалось подготовить модуль Steam. Повторить загрузку можно в настройках DASH.";
                         next.Content=uninstall?"Закрыть":"Запустить";
-                        next.IsEnabled=true;
+                        setPhase(Phase.Finished);
                         next.Focus();
                     });
                 }));
@@ -312,7 +341,7 @@ static class Setup {
                 worker.SetApartmentState(ApartmentState.STA);
                 worker.Start();
             } catch(Exception e){
-                if(done) MessageBox.Show(window,"Не удалось открыть DASH.\n"+e.Message,"DASH");
+                if(phase==Phase.Finished) MessageBox.Show(window,"Не удалось открыть DASH.\n"+e.Message,"DASH");
                 else failed(e);
             }
         };
@@ -323,7 +352,7 @@ static class Setup {
         bool silent=args.Length==2;
         try {
             if(silent && args[0]=="--extract" && !File.Exists(args[1])){Extract(args[1]);return 0;}
-            if(silent && args[0]=="--upgrade") return Upgrade(int.Parse(args[1]));
+            if(silent && args[0]=="--upgrade") return Upgrade(int.Parse(args[1]),Environment.GetEnvironmentVariable(RolledBackVersion));
             if(silent)return 1;
             var app=new Application();
             bool removeOnly=Assembly.GetExecutingAssembly().GetManifestResourceInfo("DASH.exe")==null;

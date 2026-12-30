@@ -2,6 +2,25 @@
 //! short-lived splash. Never transfer focus from a different application.
 use super::*;
 
+fn input_stamp() -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut stamp = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    (unsafe { GetLastInputInfo(&mut stamp) } != 0).then_some(stamp.dwTime)
+}
+
+fn automatic_return(initial: Option<u32>, current: Option<u32>) -> bool {
+    initial.is_some() && initial == current
+}
+
+fn trace(event: &str) {
+    if !cfg!(any(test, feature = "previews")) {
+        crate::native::log(event);
+    }
+}
+
 enum Next {
     Stop,
     Wait,
@@ -19,6 +38,7 @@ struct Handoff {
     main: Surface,
     target: Candidate,
     focused: Option<Surface>,
+    first_input: Option<u32>,
     deadline: Option<Instant>,
     attempts: u8,
 }
@@ -56,10 +76,11 @@ impl Handoff {
     fn acquired(&mut self, app: &mut Launcher, game: Surface, cx: &mut Cx) {
         if self.focused.is_none() {
             self.deadline = Some(Instant::now() + Duration::from_secs(45));
+            self.first_input = input_stamp();
+            trace("couch focus: game foreground");
             self.hide(app, cx);
         }
         self.focused = Some(game);
-        self.attempts = 0;
     }
 
     fn front(&self) -> Front {
@@ -67,9 +88,12 @@ impl Handoff {
             return Front::BetweenWindows;
         };
         if front == self.main {
-            // Alt-Tab or Guide returned to DASH while the game still exists.
-            // Only a *vanished* splash permits a new search.
-            if self.main.visible() && !self.focused.is_some_and(Surface::valid) {
+            // Switching video modes can return focus to DASH with the splash
+            // HWND still alive. Only follow that transition in the absence
+            // of user input. Alt-Tab, clicks and a manual Guide return win.
+            if self.main.visible()
+                && (self.focused.is_none() || automatic_return(self.first_input, input_stamp()))
+            {
                 return Front::Launcher;
             }
         } else if self.focused == Some(front) || self.target.owns_surface(front) {
@@ -88,8 +112,14 @@ impl Handoff {
                 self.acquired(app, game, cx);
                 return Next::Wait;
             }
-            Front::UserSwitched => return Next::Stop,
-            Front::Launcher if self.attempts >= 3 => return Next::Stop,
+            Front::UserSwitched => {
+                trace("couch focus: user switched");
+                return Next::Stop;
+            }
+            Front::Launcher if self.attempts >= 4 => {
+                trace("couch focus: activation limit");
+                return Next::Stop;
+            }
             Front::Launcher => {}
         }
         if app.rt.starting.contains(&self.target.session.uid) {
@@ -114,7 +144,17 @@ impl Handoff {
         let games = app.window_candidates();
         if games.contains(&self.target) && game.launch_target(&self.target, &games) {
             self.attempts += 1;
-            game.activate_from(self.main);
+            if !game.visible() {
+                // The next scan checks the restored size, identity and focus.
+                game.show_game_inactive(self.main);
+                trace("couch focus: restoring minimized game");
+                return;
+            }
+            if game.activate_from(self.main) {
+                trace("couch focus: activation requested");
+            } else {
+                trace("couch focus: activation refused");
+            }
             if game.visible_foreground() {
                 self.acquired(app, game, cx);
                 app.observe_game(&self.target.session, game);
@@ -139,6 +179,7 @@ impl Launcher {
             .find(|g| g.uid == uid)
             .and_then(|g| self.window_candidate(g, source));
         let (Some(main), Some(target)) = (main, target) else {
+            trace("couch focus: no window binding");
             // Some packaged games expose no verifiable executable. Show the
             // launch animation briefly, but never guess a window by title.
             let uid = uid.to_owned();
@@ -156,17 +197,18 @@ impl Launcher {
             main,
             target,
             focused: None,
+            first_input: None,
             deadline: None,
             attempts: 0,
         };
         self.rt.overlay.switching.handoff = Some(cx.spawn(async move |owner, cx| {
-            let start = Instant::now();
+            let mut first_scan = None;
             loop {
-                let delay = if handoff.focused.is_some() || start.elapsed() > Duration::from_secs(8)
-                {
-                    800
-                } else {
-                    350
+                // Time spent signing in to Steam is not part of game startup.
+                let delay = match first_scan {
+                    Some(start) if Instant::now() - start < Duration::from_secs(5) => 150,
+                    Some(_) => 600,
+                    None => 250,
                 };
                 cx.background_executor()
                     .timer(Duration::from_millis(delay))
@@ -181,6 +223,10 @@ impl Launcher {
                     Next::Scan(games) => games,
                 };
                 let target = handoff.target.clone();
+                if first_scan.is_none() {
+                    first_scan = Some(Instant::now());
+                    trace("couch focus: scanning");
+                }
                 let game = cx
                     .background_executor()
                     .spawn(async move { Surface::launch_window(&target, &games) })
@@ -224,6 +270,7 @@ mod tests {
                 main: Surface::PREVIEW,
                 target: app.window_candidate(&app.games[0], &source).unwrap(),
                 focused: None,
+                first_input: None,
                 deadline: None,
                 attempts: 0,
             };
@@ -257,7 +304,7 @@ mod tests {
                 handoff.next(app, cx, Front::UserSwitched),
                 Next::Stop
             ));
-            handoff.attempts = 3;
+            handoff.attempts = 4;
             assert!(matches!(handoff.next(app, cx, Front::Launcher), Next::Stop));
             handoff.attempts = 0;
             handoff.deadline = Some(Instant::now());
@@ -267,5 +314,13 @@ mod tests {
             app.clear_couch_return();
             assert!(!handoff.current(app));
         });
+    }
+
+    #[test]
+    fn automatic_focus_retry_stops_on_new_input_or_unknown_state() {
+        assert!(automatic_return(Some(41), Some(41)));
+        assert!(!automatic_return(Some(41), Some(42)));
+        assert!(!automatic_return(None, None));
+        assert!(!automatic_return(Some(41), None));
     }
 }

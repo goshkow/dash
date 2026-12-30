@@ -549,20 +549,30 @@ pub(super) fn plan_file<T>(
         output(stage, rel)?;
     }
 
-    if let Some(Prior {
+    let mut next = old;
+    let mut scan_start = 0;
+    while let Some(Prior {
         file: mut old,
         root,
         rel: old_rel,
         lengths,
-    }) = old.filter(|_| !needed.is_empty())
+    }) = next.take().filter(|_| !needed.is_empty())
     {
+        // A rename hint comes from an earlier index. Only read the file at
+        // the actual destination if the hinted source could not supply it.
+        let alternate = !old_rel.as_os_str().eq_ignore_ascii_case(rel.as_os_str());
+        let scan_end = if alternate { size / 2 } else { size };
         let source = &mut old;
-        let prior = source.metadata().map_err(|_| DISK_ERROR)?.len();
+        let prior_len = match source.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) if alternate => 0,
+            Err(_) => return Err(DISK_ERROR),
+        };
         let base = Arc::new(root.to_owned());
         let old_rel = Arc::new(old_rel.to_owned());
         let mut shifted_first = false;
-        let lengths =
-            lengths.filter(|sizes| sizes.iter().map(|&len| u64::from(len)).sum::<u64>() == prior);
+        let lengths = lengths
+            .filter(|sizes| sizes.iter().map(|&len| u64::from(len)).sum::<u64>() == prior_len);
         let slots = if let Some(lengths) = lengths {
             // A previous manifest can have entirely different boundaries.
             // The lengths only guide reads. Every hit must pass the new SHA-1.
@@ -607,15 +617,17 @@ pub(super) fn plan_file<T>(
             .map(|&(_, width, _)| u64::from(width))
             .sum::<u64>();
         let mut cursor = 0u64;
-        blocks(0);
+        blocks(scan_start);
         let mut misses = 0usize;
         let count = slots.len();
-        for (index, (start, width, fallback)) in slots.into_iter().enumerate() {
+        'slots: for (index, (start, width, fallback)) in slots.into_iter().enumerate() {
             if needed.is_empty() {
                 break;
             }
             cursor += u64::from(width);
-            let position = (u128::from(cursor) * u128::from(size) / u128::from(span.max(1))) as u64;
+            let position = scan_start
+                + (u128::from(cursor) * u128::from(scan_end - scan_start)
+                    / u128::from(span.max(1))) as u64;
             if fallback.is_some_and(|id| !needed.contains_key(&id)) {
                 blocks(position);
                 continue;
@@ -624,16 +636,16 @@ pub(super) fn plan_file<T>(
             // read by hash. Also try the distance from EOF after insertions
             // or deletions, preferring the alignment that matched last.
             let len = u64::from(width);
-            let direct = Some(start).filter(|offset| *offset + len <= prior);
+            let direct = Some(start).filter(|offset| *offset + len <= prior_len);
             // Don't scan an entirely repacked archive twice. After a run of
             // misses, sample for a shifted suffix every few blocks. Direct
             // matches remain eligible at every offset.
             let shifted = size
                 .checked_sub(start)
-                .and_then(|remaining| prior.checked_sub(remaining))
+                .and_then(|remaining| prior_len.checked_sub(remaining))
                 .filter(|_| {
                     lengths.is_none()
-                        && prior != size
+                        && prior_len != size
                         && (misses < 4 || misses % 16 == 0 || count - index <= 16)
                 });
             let mut candidates = [direct, shifted];
@@ -642,7 +654,11 @@ pub(super) fn plan_file<T>(
             }
             misses += 1;
             for offset in candidates.into_iter().flatten() {
-                let id = read_id(source, offset, width, &mut buf, progress)?;
+                let id = match read_id(source, offset, width, &mut buf, progress) {
+                    Ok(id) => id,
+                    Err(DISK_ERROR) if alternate => break 'slots,
+                    Err(error) => return Err(error),
+                };
                 // This old block may now belong to a different file.
                 // Batch::missing reopens it and verifies its SHA-1 again.
                 requests.local.entry(id).or_insert_with(|| Local {
@@ -665,6 +681,10 @@ pub(super) fn plan_file<T>(
                 break;
             }
             blocks(position);
+        }
+        if alternate && !needed.is_empty() {
+            scan_start = scan_end;
+            next = prior(root, rel, None, None)?;
         }
     }
     blocks(size);
@@ -772,6 +792,50 @@ where
 mod patch_tests {
     use super::*;
     use crate::install::tests::progress;
+
+    #[test]
+    fn steam_delta_patch_stale_rename_uses_both_files_before_download() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rel = Path::new("a");
+        let renamed = Path::new("b");
+        for (alternate, download, reads) in [
+            (b"".as_slice(), 3, 8),
+            (b"xx", 3, 8),
+            (b"xxxxYYYY", 3, 16),
+            (b"xxxxBBBB", 0, 12),
+            (b"AAAABBBB", 0, 8),
+        ] {
+            let game = tempfile::tempdir().unwrap();
+            let stage = tempfile::tempdir().unwrap();
+            fs::write(game.path().join(rel), b"AAAAxxxx").unwrap();
+            fs::write(game.path().join(renamed), alternate).unwrap();
+            let parts = [b"AAAA", b"BBBB"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| Part {
+                    id: (4, Sha1::digest(data).into()),
+                    offset: i as u64 * 4,
+                    compressed: 3,
+                    fetch: data,
+                })
+                .collect();
+            let p = progress();
+            let mut batch = Batch::default();
+            let source = prior(game.path(), rel, Some(renamed), None).unwrap();
+            plan_file(stage.path(), rel, source, 8, parts, &p, &mut batch).unwrap();
+            assert_eq!(p.processed.load(Ordering::Relaxed), reads);
+            rt.block_on(transfer(stage.path(), batch, &p, |block| {
+                assert_eq!(block, b"BBBB");
+                std::future::ready(Ok(block.to_vec()))
+            }))
+            .unwrap();
+            assert_eq!(p.payload(), Some((download, download)));
+            assert_eq!(p.done.load(Ordering::Relaxed), 8);
+            assert_eq!(fs::read(stage.path().join(rel)).unwrap(), b"AAAABBBB");
+            assert_eq!(fs::read(game.path().join(rel)).unwrap(), b"AAAAxxxx");
+            assert_eq!(fs::read(game.path().join(renamed)).unwrap(), alternate);
+        }
+    }
 
     #[test]
     fn steam_delta_patch_network_credit_survives_write_failure_but_resume_rechecks_files() {

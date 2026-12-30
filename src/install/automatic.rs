@@ -183,6 +183,7 @@ impl Offer {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: Some(self),
         })
     }
@@ -206,8 +207,7 @@ impl Offer {
         }) else {
             return false;
         };
-        if app.game_in_use(g)
-            || rt.starting.contains(&g.uid)
+        if app.game_files_in_use(g, &self.target, &self.directory)
             || g.sources
                 .iter()
                 .any(|s| s.target == self.target && s.dir == self.directory && app.needs_repair(s))
@@ -311,6 +311,16 @@ impl Install {
             return Err(CHANGED);
         }
         Ok(())
+    }
+}
+
+impl Queue {
+    fn next_offer(&self, waiting_for_steam: bool, ready: impl Fn(&Offer) -> bool) -> Option<usize> {
+        self.offers.iter().position(|o| {
+            (!waiting_for_steam || matches!(o.target, Target::Epic(_)))
+                && !self.contains(&o.target)
+                && ready(o)
+        })
     }
 }
 
@@ -432,11 +442,7 @@ impl Launcher {
         {
             return;
         }
-        let Some(n) = queue
-            .offers
-            .iter()
-            .position(|o| !queue.contains(&o.target) && o.ready(self))
-        else {
+        let Some(mut n) = queue.next_offer(false, |o| o.ready(self)) else {
             return;
         };
         // Keep the offer in place until the scoped lookup has completed. In
@@ -444,10 +450,17 @@ impl Launcher {
         let offer = &queue.offers[n];
         let gate = if let Target::Steam(app) = offer.target {
             let (dir, owner) = (offer.directory.clone(), offer.owner);
-            let Some(gate) = self.update_agreements(app, &dir, owner, cx) else {
-                return;
-            };
-            gate
+            if let Some(gate) = self.update_agreements(app, &dir, owner, cx) {
+                gate
+            } else {
+                // Leave Steam pending. A slow agreement lookup must not
+                // starve an independent, already authorized Epic update.
+                let Some(epic) = self.rt.installs.next_offer(true, |o| o.ready(self)) else {
+                    return;
+                };
+                n = epic;
+                Gate::Ready
+            }
         } else {
             Gate::Ready
         };
@@ -644,6 +657,36 @@ mod tests {
         );
         assert!(check_steam_build("1", None, None, None).is_ok());
     }
+    #[test]
+    fn pending_agreements_allow_only_ready_epic_offers_to_pass() {
+        let offer = |target| Offer {
+            target,
+            owner: 5,
+            identity: "77".into(),
+            profile: 77,
+            directory: PathBuf::from(r"D:\Games\Demo"),
+            before: "49".into(),
+            after: "51".into(),
+            transaction: "a".into(),
+            external: None,
+            scanned: Instant::now(),
+        };
+        let queue = Queue {
+            offers: vec![
+                offer(Target::Steam(42)),
+                offer(Target::Steam(43)),
+                offer(Target::Epic("ns:item:stale".into())),
+                offer(Target::Epic("ns:item:ready".into())),
+            ],
+            ..Default::default()
+        };
+        let ready = |o: &Offer| !matches!(&o.target, Target::Epic(app) if app.ends_with("stale"));
+        assert_eq!(queue.next_offer(false, ready), Some(0));
+        assert_eq!(queue.next_offer(true, ready), Some(3));
+        assert_eq!(queue.next_offer(true, |_| false), None);
+        assert_eq!(queue.next_offer(false, ready), Some(0));
+    }
+
     #[test]
     fn guards_use_exact_build_revision_and_location() {
         let mut o = Offer {
@@ -936,6 +979,7 @@ mod tests {
                 operation: Operation::Install,
                 resume: false,
                 run_now: false,
+                play_during_session: false,
                 background: Some(offer.clone()),
             });
             a.rt.installs.running = true;
@@ -1160,6 +1204,7 @@ mod tests {
                 operation: Operation::Install,
                 resume: false,
                 run_now: false,
+                play_during_session: false,
                 background: None,
             });
             a.manage_install(&target, true, cx);

@@ -54,7 +54,7 @@ impl Queue {
                 continue;
             }
             job.resume = false;
-            job.run_now = false;
+            job.clear_manual_resume();
             if self.running && index == 0 {
                 changed |= !job.stop.swap(true, Ordering::AcqRel);
             } else if job.row.phase != super::Phase::Paused {
@@ -105,6 +105,7 @@ impl Queue {
             }
         }
         job.resume = false;
+        job.clear_manual_resume();
         p.stop.store(true, Ordering::Release);
         true
     }
@@ -128,6 +129,7 @@ pub(super) mod tests {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
         };
         Queue {
@@ -178,6 +180,8 @@ pub(super) mod tests {
         let mut q = queue();
         let p = q.active_steam.clone().unwrap();
         p.select_dlc(&[(20, 21)]).unwrap();
+        q.jobs[0].run_now = true;
+        q.jobs[0].play_during_session = true;
         q.licenses_changing(9);
         assert!(p.confirm_access().is_ok());
         q.licenses_changing(7);
@@ -186,10 +190,12 @@ pub(super) mod tests {
         assert!(!q.recheck_steam(7, |id| (id == 10).then_some(vec![20, 31])));
         assert!(p.confirm_access().is_ok());
         assert!(!q.recheck_steam(7, |_| Some(vec![20])));
+        assert!(q.jobs[0].run_now && q.jobs[0].play_during_session);
         q.jobs[0].resume = true;
         assert!(q.recheck_steam(7, |_| Some(vec![])));
         assert!(p.confirm_access().is_err());
         assert!(!q.jobs[0].resume);
+        assert!(!q.jobs[0].run_now && !q.jobs[0].play_during_session);
     }
     #[test]
     fn revoked_before_metadata_reply_is_also_enforced() {

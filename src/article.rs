@@ -83,7 +83,7 @@ impl Launcher {
     pub(crate) fn article_origin_game(&self, page: P) -> Option<usize> {
         match page {
             P::Game(i) if i < self.games.len() => Some(i),
-            P::Games => self
+            P::Games | P::Home => self
                 .rt
                 .article_source
                 .as_ref()
@@ -290,6 +290,117 @@ mod tests {
             assert_eq!(a.rt.opened, [url]);
             a.go_back();
             assert!(a.page == P::Games);
+        });
+    }
+
+    #[gpui::test]
+    fn home_news_images_open_after_paging_and_back_restores_the_row(cx: &mut TestAppContext) {
+        use gpui::{point, px, size, Modifiers};
+
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+            window.focus(&a.focus, cx);
+            a.rt = Runtime::preview();
+            a.rt.prefs.top_nav = true;
+            a.rt.prefs.hide_library_news = false;
+            a.motion = false;
+            #[cfg(feature = "previews")]
+            {
+                a.snapshot = None;
+            }
+            for (n, key) in ["arc", "cs2", "cyberpunk", "rust", "deadlock", "finals"]
+                .into_iter()
+                .enumerate()
+            {
+                let g = &a.games[a.index(key)];
+                let mut post = story(&format!(
+                    "https://store.steampowered.com/news/app/{}/view/123",
+                    g.steam
+                ));
+                post.timestamp -= n as u64;
+                if matches!(key, "deadlock" | "finals") {
+                    post.image = Some(
+                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("assets")
+                            .join(key)
+                            .join("news2.jpg"),
+                    );
+                }
+                a.rt.feed.insert(g.uid.clone(), post);
+            }
+            a
+        });
+        let pos = |x, y| point(px(x), px(y));
+        ui.simulate_resize(size(px(1315.), px(781.)));
+        ui.run_until_parked();
+        // The playtime link scrolls to statistics above the news carousel.
+        ui.simulate_click(pos(136., 92.), Modifiers::default());
+        ui.run_until_parked();
+        let scroll = app.read_with(ui, |a, _| a.scroll);
+        assert!(scroll > 0.);
+        ui.simulate_click(pos(1259., 280.), Modifiers::default());
+        ui.run_until_parked();
+        assert_eq!(app.read_with(ui, |a, _| a.studio.news_cursor), 4);
+        for (x, key) in [(180., "deadlock"), (500., "finals")] {
+            ui.simulate_click(pos(x, 382.), Modifiers::default());
+            ui.run_until_parked();
+            app.read_with(ui, |a, _| {
+                assert!(a.page == P::Article, "click on {key}");
+                assert_eq!(a.article_game().unwrap().key, key);
+                assert!(a.rt.opened.is_empty());
+            });
+            ui.simulate_click(pos(218., 103.), Modifiers::default());
+            ui.run_until_parked();
+            app.read_with(ui, |a, _| {
+                assert!(a.page == P::Home);
+                assert_eq!(a.studio.news_cursor, 4);
+                assert_eq!(a.scroll, scroll);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn home_news_reserves_space_only_for_visible_stories_and_returns_to_the_row(
+        cx: &mut TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.rt = Runtime::preview();
+            a.goto(P::Home);
+            a.motion = true;
+            a.rt.prefs.hide_library_news = false;
+            a.rt.feed.clear();
+            let i = a.index("arc");
+            let uid = a.games[i].uid.clone();
+            let height = a.body(1240., 700., cx).1;
+            a.rt.feed.insert(
+                uid.clone(),
+                story("https://store.epicgames.com/ru/news/demo"),
+            );
+            let expanded = a.body(1240., 700., cx).1;
+            assert!(expanded > height + 155.);
+            a.rt.prefs.hide_library_news = true;
+            assert_eq!(a.body(1240., 700., cx).1, height);
+            a.rt.prefs.hide_library_news = false;
+            // Hiding the game also changes recommendation rows. Compare
+            // the two news states with the same set of visible games.
+            a.rt.prefs.private.insert(uid.clone());
+            let private_height = a.body(1240., 700., cx).1;
+            a.rt.prefs.hide_library_news = true;
+            assert_eq!(a.body(1240., 700., cx).1, private_height);
+            a.rt.prefs.hide_library_news = false;
+            a.rt.prefs.private.remove(&uid);
+            a.scroll = 680.;
+            assert_eq!(a.body(1240., 700., cx).1, expanded);
+            let source = [40., 275., 320., 155.];
+            a.studio.origin = Some(source);
+            a.act(A::FeedArticle(i), cx);
+            assert!(a.page == P::Article);
+            assert_eq!(a.studio.article_turn.unwrap().from, source);
+            a.studio.progress = 1.;
+            a.go_back();
+            assert!(a.page == P::Home && a.studio.article_turn.unwrap().closing);
+            assert_eq!(a.scroll, 680.);
         });
     }
 

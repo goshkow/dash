@@ -167,7 +167,7 @@ impl Addons {
         let (i, slot) = app.installed_parent(parent)?;
         (i == self.index()
             && self.install_dir.as_ref() == Some(&app.games[i].sources[slot].dir)
-            && app.couch_game_idle(&app.games[i]))
+            && app.couch_copy_idle(&app.games[i], slot))
         .then_some(owner)
     }
 }

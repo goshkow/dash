@@ -719,13 +719,13 @@ impl Launcher {
                     Value(&limit_label),
                     A::Ui(Cmd::DownloadLimit(true)),
                 ),
-                ("Скорость сети в битах", Switch(14), A::Ui(Cmd::NetworkBits)),
-                ("Проверять обновления игр", Switch(5), A::Ui(Cmd::AutoCheck)),
                 (
-                    "Приостанавливать во время игры",
+                    "Загружать во время игры",
                     Switch(6),
                     A::Ui(Cmd::PauseWhilePlaying),
                 ),
+                ("Скорость сети в битах", Switch(14), A::Ui(Cmd::NetworkBits)),
+                ("Проверять обновления игр", Switch(5), A::Ui(Cmd::AutoCheck)),
                 (
                     "Автообновление игр",
                     Value(prefs.game_updates.label()),
@@ -818,7 +818,7 @@ impl Launcher {
         } else if current == 3 {
             if steam {
                 rows.insert(
-                    3,
+                    4,
                     (
                         "Язык файлов Steam",
                         Value(prefs.steam_files(None).1),
@@ -827,9 +827,9 @@ impl Launcher {
                         ))),
                     ),
                 );
-                4
+                5
             } else {
-                3
+                4
             }
         } else {
             rows.len()
@@ -858,6 +858,14 @@ impl Launcher {
             let disabled = matches!(control, Checking)
                 || matches!(action, A::Ui(Cmd::ChatAlertPreview { .. })) && prefs.disable_chat_alerts;
             let note = match action {
+                A::Ui(Cmd::PauseWhilePlaying) if prefs.pause_while_playing => {
+                    Some(if width < 510. {
+                        "Для загрузки нажмите «Продолжить»."
+                    } else {
+                        "Пауза до выхода из игры. Для загрузки нажмите «Продолжить»."
+                    })
+                }
+                A::Ui(Cmd::PauseWhilePlaying) => Some("Игра не ставит очередь DASH на паузу."),
                 A::Ui(Cmd::AutoDiscover) => Some("Games, GOG Games, Xbox и добавленные папки."),
                 A::Ui(Cmd::ChatAlerts(_)) => Some("В DASH и на рабочем столе."),
                 A::Ui(Cmd::ChatSounds(_)) => Some("В режиме «Не беспокоить» сигналы отключены."),
@@ -1338,6 +1346,34 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[cfg(feature = "previews")]
+    #[gpui::test]
+    fn download_during_game_switch_maps_saved_pause_in_both_layouts(cx: &mut gpui::TestAppContext) {
+        let (app, ui) = cx.add_window_view(|_, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), std::time::Instant::now());
+            a.motion = false;
+            a.rt.prefs.top_nav = true;
+            a.rt.prefs.pause_while_playing = true;
+            a.command(Cmd::SettingsTab(3), cx);
+            a
+        });
+        for (width, enabled) in [(820., true), (1440., false)] {
+            ui.simulate_resize(gpui::size(px(width), px(900.)));
+            ui.run_until_parked();
+            let pos = app.read_with(ui, |a, _| {
+                let layout = Layout::new(width - 2. * a.studio.pad);
+                let y = a.studio.inset[1] + layout.offset + 74. + 2. * 56. + 28.;
+                gpui::point(px(width - a.studio.pad - 45.), px(y))
+            });
+            ui.simulate_click(pos, Default::default());
+            ui.run_until_parked();
+            app.read_with(ui, |a, _| {
+                assert_eq!(!a.rt.prefs.pause_while_playing, enabled);
+                assert_eq!(a.studio.switches[6], if enabled { 1. } else { 0. });
+            });
+        }
     }
 
     #[cfg(feature = "previews")]

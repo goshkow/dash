@@ -144,6 +144,15 @@ fn glyph(x: f32, mid: f32, name: &str, s: f32, c: u32) -> Div {
     rect(x, mid - s / 2., s, s).child(icon(name, s, c))
 }
 fn click(id: impl Into<SharedString>, d: Div, a: A, cx: &mut Cx) -> Button {
+    // GPUI carries a pending mouse-down across frames by element ID. A new
+    // job or a different command in the same slot must require a fresh click.
+    let id = id.into();
+    let id = match a {
+        A::Ui(Cmd::Transfer(key) | Cmd::AskCancel(key)) => {
+            SharedString::from(format!("{id}-{}", key.identity()))
+        }
+        _ => id,
+    };
     anchored_click(id, d, a, cx, None)
 }
 
@@ -1320,6 +1329,45 @@ impl Launcher {
 #[cfg(test)]
 mod layout_tests {
     use super::{caption_rect, navigation, page_padding, sidebar_width};
+
+    #[gpui::test]
+    fn replacing_a_queue_row_cannot_inherit_a_cancel_click(cx: &mut gpui::TestAppContext) {
+        use super::{Launcher, Target, D, P, TOP_NAV};
+        use crate::library::downloads::{Phase, Transfer};
+        use gpui::{point, px, size, MouseButton};
+
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), std::time::Instant::now());
+            window.focus(&a.focus, cx);
+            a.rt = crate::runtime::Runtime::preview();
+            a.rt.prefs.top_nav = true;
+            a.motion = false;
+            a.page = P::Downloads;
+            for id in [42, 43] {
+                let mut row = Transfer::pending(Target::Steam(id), format!("Game {id}"), Some('D'));
+                row.phase = Phase::Queued;
+                a.rt.installs.preview_running(row.clone());
+                a.rt.transfers.push(row);
+            }
+            a
+        });
+        ui.simulate_resize(size(px(1280.), px(720.)));
+        ui.run_until_parked();
+        let pos = point(px(1280. - page_padding(1280.) - 89.), px(TOP_NAV + 244.));
+        ui.simulate_mouse_down(pos, MouseButton::Left, Default::default());
+        app.update(ui, |a, cx| {
+            a.rt.transfers.swap(0, 1);
+            cx.notify();
+        });
+        ui.run_until_parked();
+        ui.simulate_mouse_up(pos, MouseButton::Left, Default::default());
+        assert!(app.read_with(ui, |a, _| a.popup == D::None && a.rt.cancel_download.is_none()));
+        ui.simulate_click(pos, Default::default());
+        app.read_with(ui, |a, _| {
+            assert!(a.popup == D::CancelDownload);
+            assert_eq!(a.rt.cancel_download.as_ref().unwrap().1, "Game 43");
+        });
+    }
 
     #[gpui::test]
     fn steam_wallpaper_extends_under_the_blurred_navigation(cx: &mut gpui::TestAppContext) {

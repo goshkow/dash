@@ -11,7 +11,7 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileRenameInfo, MoveFileExW, SetFileInformationByHandle, DELETE,
     FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
 const RECOVERY: &str =
@@ -106,6 +106,11 @@ pub(super) fn stage(dir: &Path, target: &Target) -> Result<PathBuf> {
     checked(dir, Path::new(&format!(".dash-{}.partial", key(target))))
 }
 
+mod steam_files;
+pub(super) mod removal;
+#[cfg(any(test, not(feature = "previews")))]
+mod steam_busy;
+
 type Stamp = (u64, String);
 
 #[derive(Serialize, Deserialize)]
@@ -174,6 +179,52 @@ pub(super) struct Payload {
     pub epic_packages: epic::Packages,
     reused: std::collections::BTreeMap<PathBuf, Option<Locked>>,
     pinned: std::collections::BTreeSet<(u64, PathBuf)>,
+    // Unchanged Steam data is outside the patch. This is not a checksum:
+    // explicit integrity checks always use examine(), even for these paths.
+    unchanged: std::collections::BTreeMap<PathBuf, (FileId, FileTimes)>,
+    steam_files: steam_files::Snapshot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileTimes([i64; 3]);
+
+impl FileTimes {
+    fn read(file: &fs::File) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+        };
+        let mut info = FILE_BASIC_INFO::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(), FileBasicInfo,
+                std::ptr::from_mut(&mut info).cast(), size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        let times = [info.CreationTime, info.LastWriteTime, info.ChangeTime];
+        (ok != 0 && times.iter().all(|t| *t > 0)).then_some(Self(times))
+    }
+
+    fn precedes(self, installed: std::time::SystemTime) -> bool {
+        let Ok(elapsed) = installed.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let cutoff = elapsed.as_nanos() / 100 + 116_444_736_000_000_000;
+        self.0.iter().all(|&t| t > 0 && (t as u128) < cutoff)
+    }
+}
+
+fn is_asset_container(rel: &Path, size: u64) -> bool {
+    let ext = rel.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    // Generic .bin and .dat files can be programs. Accept only known
+    // asset names for these extensions, and always hash the launch file.
+    let name = rel.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let bundle = name.ends_with(".bundle.bin") || matches!(name.as_str(),
+        "_.index.bin" | "_.index.high.bin" | "_.index.low.bin");
+    size != 0 && (bundle || matches!(ext.to_ascii_lowercase().as_str(),
+        "pak" | "vpk" | "ucas" | "utoc" | "bundle" | "ggpk" | "archive"
+        | "pck" | "rpf" | "bsa" | "ba2" | "forge" | "cas" | "cpk" | "assets"
+        | "res" | "resource" | "wem" | "bank" | "bnk" | "bik" | "bk2" | "webm"
+        | "mp4" | "dds" | "ogg" | "wav" | "texture" | "stream" | "idx"))
 }
 
 impl Payload {
@@ -194,6 +245,32 @@ impl Payload {
         self.reused.insert(rel.to_owned(), pin.then_some(file));
     }
 
+    // Only ordinary asset containers with matching old and new manifest
+    // entries qualify. Never trust metadata for code, launchers or scripts.
+    pub fn reuse_steam_data(
+        &mut self,
+        root: &Path,
+        rel: &Path,
+        size: u64,
+        hash: &str,
+        installed: std::time::SystemTime,
+        p: &Progress,
+    ) -> Result<bool> {
+        p.check()?;
+        if !is_asset_container(rel, size) {
+            return Ok(false);
+        }
+        let Some((id, times)) = self.steam_files.take(root, rel, size) else {
+            return Ok(false);
+        };
+        if !times.precedes(installed) {
+            return Ok(false);
+        }
+        self.inventory.insert(rel.to_owned(), (size, hash.to_owned()));
+        self.unchanged.insert(rel.to_owned(), (id, times));
+        Ok(true)
+    }
+
     pub fn examine(
         &mut self,
         rel: &Path,
@@ -205,6 +282,7 @@ impl Payload {
         p.check()?;
         self.inventory
             .insert(rel.to_owned(), (size, hash.to_owned()));
+        self.unchanged.remove(rel);
         if let Some(Some(file)) = self.reused.remove(rel) {
             self.pinned.remove(&(file.len, rel.to_owned()));
         }
@@ -244,6 +322,19 @@ impl Payload {
             }
             guard.push(current.file);
         }
+        // Like DepotDownloader, unchanged manifest entries are not part of
+        // the transaction. We never write, remove or move these assets. A
+        // fresh NTFS listing detects changes during transfer without holding
+        // tens of thousands of handles. Every file touched by the journal
+        // still needs its locked handle and full content check.
+        let mut snapshot = steam_files::Snapshot::default();
+        for (rel, &stamp) in &self.unchanged {
+            p.check()?;
+            let size = self.inventory.get(rel).ok_or(PATH_ERROR)?.0;
+            if snapshot.take(root, rel, size) != Some(stamp) {
+                return Err("Файлы игры изменились во время обновления. Повторите проверку.");
+            }
+        }
         Ok(guard)
     }
 }
@@ -252,7 +343,7 @@ impl Locked {
     fn open(path: &Path, expected: Option<FileId>, modify: bool) -> Result<Self> {
         let file = fs::OpenOptions::new()
             .read(true)
-            .access_mode(FILE_GENERIC_READ | if modify { DELETE } else { 0 })
+            .access_mode(FILE_GENERIC_READ | if modify { DELETE | FILE_WRITE_ATTRIBUTES } else { 0 })
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
@@ -382,10 +473,9 @@ pub(crate) fn clear_readonly_handle(file: &fs::File) {
 pub(crate) fn discard_open(file: &fs::File) -> Result<()> {
     // Handle FILE_ATTRIBUTE_READONLY safely so read-only files in updates and
     // uninstalls do not fail with ERROR_ACCESS_DENIED and leak into .dash-backup-*.
-    clear_readonly_handle(file);
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // Mark only the open file for deletion on close.
-    let ok = unsafe {
+    let mark = || unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfo,
@@ -393,8 +483,11 @@ pub(crate) fn discard_open(file: &fs::File) -> Result<()> {
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     };
-    if ok == 0 {
-        return Err(DISK_ERROR);
+    if mark() == 0 {
+        clear_readonly_handle(file);
+        if mark() == 0 {
+            return Err(DISK_ERROR);
+        }
     }
     Ok(())
 }
@@ -431,6 +524,27 @@ impl Journal {
         checked(&self.source, Path::new(&self.backup_name()))
     }
 
+    fn check_clients(&self) -> Result<()> {
+        #[cfg(not(any(test, feature = "previews")))]
+        if let Target::Steam(app) = self.target {
+            if steam_busy::busy(app, &self.source, self.destination.as_deref(), || {
+                crate::native::steam_client::game_writer(app)
+            }) {
+                return Err(BUSY);
+            }
+        }
+        #[cfg(not(any(test, feature = "previews")))]
+        if crate::native::active(&self.source)
+            || self
+                .destination
+                .as_ref()
+                .is_some_and(|dir| dir != &self.source && crate::native::active(dir))
+        {
+            return Err(BUSY);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         if self.id.is_empty()
             || self.id.len() > 64
@@ -449,28 +563,7 @@ impl Journal {
             epic::check_write_root(dir)?;
         }
         let steam = steam_protection::Guard::new(&self.source, self.destination.as_deref())?;
-        #[cfg(not(any(test, feature = "previews")))]
-        if let Target::Steam(_) = self.target {
-            if let Some(lib_root) = self
-                .source
-                .ancestors()
-                .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steamapps")))
-                .and_then(Path::parent)
-            {
-                if crate::native::steam_client::downloads_may_run(lib_root) {
-                    return Err(BUSY);
-                }
-            }
-        }
-        #[cfg(not(any(test, feature = "previews")))]
-        if crate::native::active(&self.source)
-            || self
-                .destination
-                .as_ref()
-                .is_some_and(|dir| dir != &self.source && crate::native::active(dir))
-        {
-            return Err(BUSY);
-        }
+        self.check_clients()?;
         let update = self.destination.as_ref() == Some(&self.source);
         for c in &self.changes {
             if relative(c.path.to_str().ok_or(PATH_ERROR)?)? != c.path
@@ -727,6 +820,8 @@ impl Journal {
         // Recheck the live roots before making the first persistent change.
         if prepared.incoming.iter().any(Option::is_some) {
             self.validate()?;
+        } else {
+            self.check_clients()?;
         }
         // Resolve a racing pause before creating the durable journal.
         p.begin_publication()?;
@@ -735,7 +830,11 @@ impl Journal {
             &serde_json::to_vec(operation).map_err(|_| PATH_ERROR)?,
             false,
         )?;
-        let result = self.apply(p, &prepared).and_then(|()| commit(&self.id));
+        let result = self.apply(p, &prepared).and_then(|()| {
+            p.check()?;
+            self.check_clients()?;
+            commit(&self.id)
+        });
         if result.is_ok() {
             match self.finish(&operation.ids, Some((&prepared, p))) {
                 Ok(false) => {}
@@ -829,14 +928,7 @@ mod tests {
         let mut perms = fs::metadata(&path).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(&path, perms).unwrap();
-        let file = fs::File::options()
-            .access_mode(
-                windows_sys::Win32::Storage::FileSystem::DELETE
-                    | windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES
-                    | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
-            )
-            .open(&path)
-            .unwrap();
+        let file = Locked::open(&path, None, true).unwrap().file;
         discard_open(&file).unwrap();
         drop(file);
         assert!(!path.exists());
@@ -976,6 +1068,32 @@ mod tests {
         journal.source = root.path().join("com.epicgames.eglv2/settings");
         fs::create_dir_all(&journal.source).unwrap();
         assert!(journal.validate().is_err());
+    }
+
+    #[test]
+    fn steam_patch_skips_only_unchanged_data_and_rechecks_identity_at_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let rel = Path::new("base.pak");
+        let archive = root.path().join(rel);
+        fs::write(&archive, b"game").unwrap();
+        fs::write(root.path().join("game.exe"), b"game").unwrap();
+        let mut payload = Payload::default();
+        let p = progress();
+        let updated = std::time::SystemTime::now() + Duration::from_secs(2);
+        let hash = "a".repeat(40);
+        assert!(!payload.reuse_steam_data(root.path(), rel, 4, &hash, std::time::UNIX_EPOCH, &p).unwrap());
+        assert!(!payload.reuse_steam_data(root.path(), rel, 5, &hash, updated, &p).unwrap());
+        assert!(!payload.reuse_steam_data(root.path(), Path::new("game.exe"), 4, &hash, updated, &p).unwrap());
+        assert!(payload.reuse_steam_data(root.path(), rel, 4, &hash, updated, &p).unwrap());
+        let locks = payload.lock_reused(root.path(), &p).unwrap();
+        assert!(locks.is_empty());
+        assert_eq!(p.processed.load(Ordering::Relaxed), 0);
+        drop(locks);
+        fs::rename(&archive, root.path().join("old.pak")).unwrap();
+        fs::write(&archive, b"swap").unwrap();
+        assert!(payload.lock_reused(root.path(), &p).is_err());
+        assert!(!payload.examine(rel, &archive, 4, &hash, &p).unwrap());
+        assert!(payload.lock_reused(root.path(), &p).unwrap().is_empty());
     }
 
     #[test]

@@ -706,14 +706,7 @@ impl Launcher {
         }
         let state = &self.rt.wishlist;
         match action {
-            Action::Retry => {
-                if state.busy || state.pending() || state.epic.busy {
-                    return;
-                }
-                self.rt.wishlist.attempted.clear();
-                self.rt.wishlist.asked = None;
-                self.retry_epic_wishes();
-            }
+            Action::Retry => self.rt.wishlist.retry_idle(),
             Action::Page(n) => {
                 let (_, pages) = self.wish_keys();
                 self.rt.wishlist.page = n.min(pages.saturating_sub(1));

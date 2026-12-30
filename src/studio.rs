@@ -25,7 +25,7 @@ pub enum GameAction {
     Files(usize, u64),
     Client,
     Properties(Option<crate::install::play::Scope>),
-    Remove,
+    Remove(u64),
     Group(usize),
     Create,
 }
@@ -900,7 +900,7 @@ impl Launcher {
                             .first()
                             .is_some_and(|s| self.account_owns(&s.target))
                 }) {
-                    self.queue_install(i, None, cx);
+                    self.queue_selection(i, 0, crate::install::Request::Verify, None, cx);
                 }
             }
             Cmd::PickInstallFolder => self.pick_install_folder(cx),
@@ -1043,6 +1043,13 @@ impl Launcher {
                 let Some(source) = self.games[i].sources.get(n) else {
                     return;
                 };
+                // A source picker is not a pause/resume button. A task may
+                // have appeared while the picker was open.
+                if install && self.rt.transfers.iter().any(|t| t.matches(&source.target)) {
+                    self.popup = D::None;
+                    self.goto(P::Downloads);
+                    return;
+                }
                 let destination = if install {
                     None
                 } else {

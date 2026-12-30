@@ -752,7 +752,7 @@ impl Launcher {
             self.tint,
             !prefs.disable_discovery,
             !prefs.disable_update_scan,
-            prefs.pause_while_playing,
+            !prefs.pause_while_playing,
             prefs.startup_couch,
             !prefs.disable_overlay,
             prefs.schedule.enabled,
@@ -791,13 +791,13 @@ impl Launcher {
         animating |= tick(&mut s.tab_enter, 0.17);
         animating |= tick(&mut s.media_fade, 0.2);
         animating |= tick(&mut s.filter_enter, 0.16);
-        for (track, page) in [
-            (&mut s.news_motion, P::Games),
-            (&mut s.chart_motion, P::Shop),
-            (&mut s.deals_motion, P::Shop),
-            (&mut s.home_motion, P::Home),
+        for (track, active) in [
+            (&mut s.news_motion, matches!(self.page, P::Games | P::Home)),
+            (&mut s.chart_motion, self.page == P::Shop),
+            (&mut s.deals_motion, self.page == P::Shop),
+            (&mut s.home_motion, self.page == P::Home),
         ] {
-            if !self.motion || self.page != page {
+            if !self.motion || !active {
                 *track = Default::default();
             } else if track.offset != 0. || track.velocity != 0. {
                 let tick = if track.velocity == 0. {

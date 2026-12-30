@@ -48,6 +48,22 @@ fn page_slug(slug: &str) -> String {
         .to_ascii_lowercase()
 }
 
+impl super::State {
+    // Steam membership, Epic membership and public artwork have independent
+    // requests. Retry a failed store even while the other one is syncing.
+    pub(super) fn retry_idle(&mut self) {
+        if !self.busy {
+            self.asked = None;
+            if !self.pending() {
+                self.attempted.clear();
+            }
+        }
+        if !self.epic.busy {
+            self.epic.requested = None;
+        }
+    }
+}
+
 impl Book {
     pub(super) fn matches(&self, user: &accounts::epic::Epic) -> bool {
         self.generation == user.generation
@@ -300,10 +316,6 @@ impl Launcher {
         })
         .detach()
     }
-    pub(super) fn retry_epic_wishes(&mut self) {
-        self.rt.wishlist.epic.requested = None;
-    }
-
     // Merge only unambiguous matches. Editions with different, explicit product
     // slugs must keep their own card, price and action.
     pub(super) fn append_epic_wishes(&self, keys: &mut Vec<Key>) {
@@ -538,6 +550,36 @@ mod tests {
     use super::*;
     use crate::{wishlist::Action, Product, P};
     use gpui::AppContext;
+    #[test]
+    fn wishlist_retry_does_not_wait_for_another_store_or_its_artwork() {
+        let mut state = crate::wishlist::State::default();
+        let at = Some(Instant::now());
+        state.asked = at;
+        state.failed = true;
+        state.epic.busy = true;
+        state.epic.requested = at;
+        state.fetching = Some(Arc::new(()));
+        state.attempted.insert(42, 8);
+        state.retry_idle();
+        assert!(state.asked.is_none());
+        assert_eq!(state.epic.requested, at);
+        assert!(state.epic.busy && state.pending());
+        assert_eq!(state.attempted.get(&42), Some(&8));
+
+        state.busy = true;
+        state.asked = at;
+        state.epic.busy = false;
+        state.epic.failed = true;
+        state.retry_idle();
+        assert!(state.epic.requested.is_none());
+        assert!(state.busy && state.pending());
+        assert_eq!(state.asked, at);
+        state.busy = false;
+        state.fetching = None;
+        state.retry_idle();
+        assert!(state.attempted.is_empty());
+    }
+
     fn row(id: &str, title: &str) -> epic::Item {
         epic::Item {
             namespace: "test".into(),

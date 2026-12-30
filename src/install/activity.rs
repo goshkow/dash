@@ -52,6 +52,9 @@ pub(crate) struct Sample {
     done: u64,
     pub received: u64,
     pub network_available: bool,
+    // Client-wide estimate and its age. Never count it as file progress,
+    // an ETA sample, a per-game peak or a new point on each chart refresh.
+    pub steam_rate_estimate: Option<(u64, u64)>,
     pub disk_available: bool,
     peak: u64,
     pace: Option<(Phase, f64, Instant)>,
@@ -333,7 +336,9 @@ impl ClientCounter {
             return None;
         }
         if bytes == before {
-            if span >= self.hold_for {
+            // Until the first delta the client may simply not have flushed
+            // its counters yet. Only a previously measured rate can stall.
+            if self.rate.is_some() && span >= self.hold_for {
                 self.rate = Some(0);
             }
             return None;
@@ -405,6 +410,11 @@ impl ExternalActivity {
         row.speed = self.network.rate.unwrap_or_default();
         self.sample.received = received.unwrap_or_default();
         self.sample.network_available = self.network.rate.is_some();
+        self.sample.steam_rate_estimate = if row.phase == Phase::Downloading && self.network.rate.is_none() {
+            row.steam_rate_sample()
+        } else {
+            None
+        };
         self.sample.disk_available = self.files.rate.is_some();
         let (span, rate) = if row.phase == Phase::Staging {
             (file_span, self.files.rate)
@@ -621,6 +631,59 @@ mod tests {
         t.phase = Phase::Downloading;
         t.total = 1_000_000;
         t
+    }
+
+    #[test]
+    fn steam_first_delta_and_revised_patch_do_not_invent_zero_rates() {
+        let mut rt = Runtime::default();
+        let start = Instant::now();
+        let mut rows = [downloading(Target::Steam(252490))];
+        rows[0].external_update = true;
+        rows[0].total = 148_345_344;
+        rows[0].staged = Some((0, 5_821_369_503));
+        for sec in 0..=2 {
+            rt.sample_external(&mut rows, start + Duration::from_secs(sec));
+            let sample = rt.external_activity(&rows[0]).unwrap();
+            assert!(!sample.network_available && !sample.disk_available);
+            assert!(sample.history().next().is_none());
+            assert!(sample.estimate(&rows[0]).is_none());
+        }
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        rows[0].steam_rate = Some((3_000_000, unix - 10));
+        rt.sample_external(&mut rows, start + Duration::from_secs(3));
+        let sample = rt.external_activity(&rows[0]).unwrap();
+        assert_eq!(sample.steam_rate_estimate.map(|s| s.0), Some(3_000_000));
+        assert!(!sample.network_available);
+        assert_eq!((sample.peak(), sample.received, rows[0].speed), (0, 0, 0));
+        assert!(sample.history().next().is_none());
+        assert!(sample.estimate(&rows[0]).is_none());
+        rows[0].done = 4_000_000;
+        rt.sample_external(&mut rows, start + Duration::from_secs(4));
+        let sample = rt.external_activity(&rows[0]).unwrap();
+        assert!(sample.network_available && sample.steam_rate_estimate.is_none());
+        assert_eq!(rows[0].speed, 1_000_000);
+        // A stale log estimate must never hide a measured stall.
+        rt.sample_external(&mut rows, start + Duration::from_secs(8));
+        let sample = rt.external_activity(&rows[0]).unwrap();
+        assert!(sample.network_available && sample.steam_rate_estimate.is_none());
+        assert_eq!(rows[0].speed, 0);
+        rows[0].phase = Phase::Staging;
+        rows[0].total = 5_821_369_503;
+        rows[0].done = 0;
+        rt.sample_external(&mut rows, start + Duration::from_secs(9));
+        let sample = rt.external_activity(&rows[0]).unwrap();
+        assert!(sample.steam_rate_estimate.is_none());
+        assert_eq!(rows[0].display_counts(), (0, 0));
+        rows[0].phase = Phase::Downloading;
+        rows[0].total = 872_501_376;
+        rows[0].done = 78_409_120;
+        rows[0].steam_rate = Some((3_000_000, unix - 120));
+        rt.sample_external(&mut rows, start + Duration::from_secs(10));
+        let sample = rt.external_activity(&rows[0]).unwrap();
+        assert!(sample.steam_rate_estimate.is_none());
+        assert!(!sample.network_available && sample.estimate(&rows[0]).is_none());
+        assert_eq!(rows[0].display_counts(), (78_409_120, 872_501_376));
     }
 
     #[test]

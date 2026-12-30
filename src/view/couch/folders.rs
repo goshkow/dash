@@ -306,9 +306,9 @@ impl Launcher {
             .items_center()
             .justify_between()
             .child(left);
-        if let Some(Entry::Game(i, _)) = state.focused() {
+        if let Some(entry @ Entry::Game(i, _)) = state.focused() {
             let game = &self.games[*i];
-            if let Some(t) = self.display_transfer(game) {
+            if let Some(t) = self.couch_transfer(entry) {
                 footer = footer.child(self.couch_meter(t, transfer::Slot::Footer, width, s));
             } else {
                 let mut note = game.title.clone();

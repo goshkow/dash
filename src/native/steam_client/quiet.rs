@@ -11,7 +11,7 @@ pub(super) fn explicitly_zero(key: &str, value: &str) -> bool {
     }
 }
 
-#[cfg(not(any(test, feature = "previews")))]
+#[cfg(any(test, not(feature = "previews")))]
 fn registry_value_missing(key: &str, value: &str) -> bool {
     use windows_sys::Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -46,7 +46,7 @@ fn registry_value_missing(key: &str, value: &str) -> bool {
     code == ERROR_FILE_NOT_FOUND
 }
 
-#[cfg(any(test, feature = "previews"))]
+#[cfg(all(not(test), feature = "previews"))]
 fn registry_value_missing(_key: &str, _value: &str) -> bool {
     true
 }

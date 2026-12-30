@@ -439,6 +439,7 @@ impl Launcher {
         let mut management = Vec::new();
         let mut folders = Vec::new();
         let mut versions = Vec::new();
+        let cancel = self.cancel_prompt();
         let (title, height) = match self.popup {
             D::Choose(i, _) => {
                 versions = self.source_choices(i);
@@ -457,7 +458,7 @@ impl Launcher {
             D::Context(i) => return self.context_menu(i, w, h, cx),
             D::Filters => ("Фильтры библиотеки", 409.),
             D::Hidden => ("Скрытые игры", (h - 64.).min(520.)),
-            D::Remove(_) => ("Удаление игры", 264.),
+            D::Remove(..) => ("Удаление игры", 294.),
             D::Profile => ("Мой профиль", 411.),
             D::Add => ("Добавить игру", if self.demo { 436. } else { 492. }),
             D::Social(view) => return self.social_popup(view, w, h, cx),
@@ -540,7 +541,7 @@ impl Launcher {
                 self.components_height(i, h),
             ),
             D::Prices(_) => ("Выберите магазин", 341.),
-            D::CancelDownload => ("Отменить загрузку?", 268.),
+            D::CancelDownload => (cancel.title, 268.),
             D::InstallDisk(i) => (
                 if self.games[i].installed() {
                     "Куда перенести игру?"
@@ -758,21 +759,23 @@ impl Launcher {
                 .child(line(350., "с проверенными файлами и известным владельцем."))
             }
             D::CancelDownload => {
-                let title = self
-                    .rt
-                    .cancel_download
-                    .as_ref()
-                    .map(|(_, title)| title.clone())
-                    .unwrap_or_default();
-                d.child(line(86., title))
-                    .child(line(121., "Скачанные файлы сохранятся для продолжения."))
+                let d = d
+                    .child(line(86., cancel.game.to_owned()))
+                    .child(line(121., cancel.help[0]))
+                    .child(line(146., cancel.help[1]));
+                let Some(confirm) = cancel.confirm else {
+                    return rect(0., 0., w, h)
+                        .child(scrim)
+                        .child(d.child(primary(183., cancel.back, A::Dismiss, cx)));
+                };
+                d
                     .child(btn(
                         "keep-download",
                         28.,
                         183.,
                         INNER * 0.48,
                         49.,
-                        "Оставить",
+                        cancel.back,
                         "",
                         A::Dismiss,
                         cx,
@@ -783,7 +786,7 @@ impl Launcher {
                         183.,
                         INNER * 0.48,
                         49.,
-                        "Отменить загрузку",
+                        confirm,
                         "x",
                         A::Ui(Cmd::ConfirmCancel),
                         cx,
@@ -878,7 +881,9 @@ impl Launcher {
                     .overflow_y_scroll();
                 for (j, (store, scope)) in versions.into_iter().enumerate() {
                     let source = &game.sources[scope.source];
+                    let task = install && self.rt.transfers.iter().any(|t| t.matches(&source.target));
                     let detail = match self.installed_source_access(source) {
+                        _ if task => "Загрузки",
                         GameAccess::Missing(_) | GameAccess::Retry => "Нет подтверждённой лицензии",
                         GameAccess::SignIn(_) => "Нужен вход",
                         GameAccess::Checking => "Проверка лицензии",
@@ -914,15 +919,18 @@ impl Launcher {
                             .text_align(TextAlign::Right),
                     );
                     let button = bound_click(
-                        format!("choose-{j}"),
+                        format!("choose-{j}-{task}"),
                         button,
                         action,
                         cx,
                         None,
                         move |app| {
-                            app.source_choices(i)
-                                .contains(&(store, scope))
-                                .then_some(action)
+                            if !app.source_choices(i).contains(&(store, scope)) {
+                                return None;
+                            }
+                            let selected = &app.games[i].sources[scope.source].target;
+                            let busy = install && app.rt.transfers.iter().any(|t| t.matches(selected));
+                            (task == busy).then_some(action)
                         },
                     )
                     .hover(|el| el.bg(rgb(0x414141)));
@@ -1156,10 +1164,12 @@ impl Launcher {
                         .hover(|e| e.bg(rgb(HOVER))),
                     );
                 }
-                let local = g.store == Store::Local;
-                let (title, icon, action) = if local {
+                let mut actions = Vec::new();
+                if let Some(folder) = self.folder_shortcut(i) {
+                    actions.push(("Папка игры", "folder", folder));
+                }
+                if g.store == Store::Local {
                     d = d.child(line(height - 115., "Файлы игры останутся на компьютере."));
-                    ("Убрать ярлык", "bin", A::Ui(Cmd::Forget(i)))
                 } else {
                     if self.needs_update_check(i) && self.update_setting(i).is_some() {
                         d = d
@@ -1183,35 +1193,24 @@ impl Launcher {
                             "Для запуска используется выбранная копия игры.",
                         ));
                     }
-                    ("Хранилище", "disk", A::Go(P::Storage))
-                };
-                if let Some(folder) = self.folder_shortcut(i) {
-                    let width = (INNER - 10.) / 2.;
-                    d.child(btn(
-                        "game-folder",
-                        28.,
+                    actions.push(("Хранилище", "disk", A::Go(P::Storage)));
+                }
+                actions.extend(self.removal_row(i));
+                let step = (INNER + 8.) / actions.len().max(1) as f32;
+                for (n, (title, icon, action)) in actions.into_iter().enumerate() {
+                    d = d.child(btn(
+                        format!("game-{icon}"),
+                        28. + n as f32 * step,
                         height - 79.,
-                        width,
-                        46.,
-                        "Открыть папку",
-                        "folder",
-                        folder,
-                        cx,
-                    ))
-                    .child(btn(
-                        "game-disk",
-                        38. + width,
-                        height - 79.,
-                        width,
+                        step - 8.,
                         46.,
                         title,
                         icon,
                         action,
                         cx,
-                    ))
-                } else {
-                    d.child(primary(height - 79., title, action, cx))
+                    ));
                 }
+                d
             }
             D::Settings => d
                 .child(line(80., "Оформление и прокрутка"))
@@ -1368,24 +1367,31 @@ impl Launcher {
                 ))
                 .child(rows)
             }
-            D::Remove(i) => {
-                let g = &self.games[i];
-                let (help, button) = if g.store == Store::Local {
-                    ("Файлы игры останутся на компьютере.", "Убрать ярлык")
-                } else {
-                    (
-                        "DASH сохранит изменённые файлы и сохранения.",
-                        "Удалить файлы игры",
-                    )
-                };
-                d.child(line(91., g.title.clone()))
-                    .child(line(136., help))
-                    .child(primary(
-                        190.,
+            D::Remove(i, key) => {
+                let prompt = self.removal_prompt(i, key);
+                d = d
+                    .child(label(28., 85., INNER, prompt.game, 17., MED, WHITE))
+                    .child(line(112., prompt.copy))
+                    .child(line(156., prompt.help[0]))
+                    .child(line(181., prompt.help[1]));
+                if let Some((button, icon, action)) = prompt.next {
+                    d.child(btn(
+                        "keep-game", 28., 220., 150., 46., "Отмена", "back", A::Dismiss, cx,
+                    ))
+                    .child(btn(
+                        format!("remove-{icon}-{key}"),
+                        188.,
+                        220.,
+                        INNER - 160.,
+                        46.,
                         button,
-                        A::Ui(Cmd::Game(i, GameAction::Remove)),
+                        icon,
+                        action,
                         cx,
                     ))
+                } else {
+                    d.child(primary(220., "Закрыть", A::Dismiss, cx))
+                }
             }
             D::Profile => {
                 d = d
@@ -1881,6 +1887,32 @@ mod source_choice_tests {
             a.games[0].sources.swap(2, 4);
             a.games[0].sources[0].dir = r"D:\Games\Standalone".into();
             assert!(!a.source_choices(0).contains(&selected));
+        });
+    }
+
+    #[gpui::test]
+    fn choosing_an_updating_copy_opens_downloads_without_touching_the_queue(cx: &mut TestAppContext) {
+        use crate::library::downloads::{Phase, Transfer};
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = true;
+            a.goto(P::Games);
+            a.games[0].owned = true;
+            let file = local(r"D:\Fixture\Standalone\Play.exe");
+            let steam = Launch {
+                target: Target::Steam(42),
+                dir: Default::default(),
+                bytes: 0,
+            };
+            let mut active = Transfer::pending(steam.target.clone(), "Fixture".into(), None);
+            active.phase = Phase::Downloading;
+            a.rt.transfers = vec![active];
+            a.games[0].sources = vec![file.clone(), steam];
+            a.popup = D::Choose(0, true);
+            a.command(Cmd::SelectSource(0, 1, true), cx);
+            assert!(a.page == P::Downloads && a.popup == D::None);
+            assert!(a.rt.transfers[0].phase == Phase::Downloading);
+            assert_eq!(a.games[0].sources[0].target, file.target);
         });
     }
 

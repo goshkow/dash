@@ -440,9 +440,10 @@ impl Launcher {
         let first = self.studio.product_news.min(items.len() - count);
         let height = (width * 0.49).min(225.);
         let h = height + 158.;
+        let extent = h + 26.;
         let mut d = rect(0., 0., w, h);
         if viewport.0 > h + 40. || viewport.0 + viewport.1 < -40. {
-            return (d, h + 24.);
+            return (d, extent);
         }
         d = d.child(label(
             0.,
@@ -576,7 +577,7 @@ impl Launcher {
                 .hover(|a| a.bg(rgb(HOVER))),
             );
         }
-        (d, h + 26.)
+        (d, extent)
     }
 }
 

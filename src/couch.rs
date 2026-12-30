@@ -39,7 +39,7 @@ pub(crate) use sound::Device as SoundDevice;
 pub(crate) use splash::Splash;
 pub(crate) use wishes::{WishBrowser, WishPress, WishTile};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Hash)]
 pub(crate) enum Tab {
     #[default]
     Home,
@@ -185,6 +185,7 @@ pub(crate) enum Order {
     ResumeGame,
     AskCloseGame,
     CloseGame,
+    AwaitSource,
     Dismiss,
     Exit,
 }
@@ -217,7 +218,7 @@ struct Presented {
 
 // The same library entry can be rebound to a different edition while a scan
 // completes. Never apply an old source, disk or license choice to the new one.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct BoundGame {
     index: usize,
     uid: String,
@@ -247,7 +248,7 @@ impl BoundGame {
 
 // Hold the action the user saw. The same row can switch from pause to
 // resume, or disappear and expose a play button before the next frame.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ActionBinding {
     session: u64,
     account: (u64, u64),
@@ -1642,7 +1643,7 @@ impl Launcher {
     fn couch_transfer_button(&self, n: usize) -> Option<(&'static str, &'static str)> {
         let t = self.rt.transfers.get(n)?;
         ((self.rt.installs.can_control(t) || t.phase == Phase::Update)
-            && !self.rt.installs.waiting_on_game(t))
+            && !self.rt.installs.game_settings_only(t))
         .then(|| self.rt.transfer_command(t))
     }
 
@@ -1665,7 +1666,7 @@ impl Launcher {
         } else {
             let t = &self.rt.transfers[n];
             let note = if self.rt.installs.waiting_on_game(t) {
-                "Загрузка продолжится после выхода из игры. Чтобы загружать во время игры, отключите паузу в настройках загрузок."
+                "Операция в очереди до выхода из игры. Паузу на время игры можно изменить в настройках загрузок."
             } else if self.rt.installs.contains(&t.target) {
                 self.rt.installs.label(t)
             } else {
@@ -1679,9 +1680,7 @@ impl Launcher {
                     "gear",
                     "Настройки загрузок",
                     Order::Settings(
-                        if self.rt.installs.waiting_on_game(t)
-                            || self.rt.installs.waiting_on_schedule(t)
-                        {
+                        if self.rt.installs.waiting_on_schedule(t) {
                             settings::Group::Schedule
                         } else {
                             settings::Group::Downloads
@@ -2029,10 +2028,14 @@ impl Launcher {
                         }
                     }
                     D::Choose(_, install) => {
+                        use launch::SourceState::{Access, Download};
                         menu.title = "Выберите источник".into();
                         menu.binding = Some(settings::Binding::new(self));
                         let mut scopes = Vec::new();
+                        let mut states = Vec::new();
                         for (n, source) in g.sources.iter().enumerate() {
+                            let state = self.couch_source_state(source);
+                            states.push(state);
                             if !matches!(source.target, Target::Xbox(_)) {
                                 let Some(scope) = self.source_choice_scope(i, n) else {
                                     continue;
@@ -2040,8 +2043,6 @@ impl Launcher {
                                 scopes.push(scope);
                             }
                             let store = source.target.store();
-                            let access = self.installed_source_access(source);
-                            let verb = Self::couch_access_label(access, source.dir.is_absolute());
                             let mut label = if matches!(source.target, Target::File(_)) {
                                 format!("Локальная   ·   {}", launch::copy_label(g, n))
                             } else {
@@ -2049,19 +2050,25 @@ impl Launcher {
                             };
                             if install {
                                 label.push_str("   ·   ");
-                                label.push_str(verb);
+                                label.push_str(match state {
+                                    Access(access) => {
+                                        Self::couch_access_label(access, source.dir.is_absolute())
+                                    }
+                                    Download => "Загрузки",
+                                });
                             }
-                            let action = match (install, access) {
-                                (true, GameAccess::Missing(_) | GameAccess::SignIn(_)) => {
+                            let action = match (install, state) {
+                                (true, Download) => Order::Act(A::Go(P::Downloads)),
+                                (true, Access(GameAccess::Missing(_) | GameAccess::SignIn(_))) => {
                                     Order::Act(A::Show(D::Connect(store)))
                                 }
-                                (true, GameAccess::Checking) => Order::Dismiss,
-                                (true, GameAccess::Retry) => Order::Act(A::Ui(Cmd::Sync)),
+                                (true, Access(GameAccess::Checking)) => Order::AwaitSource,
+                                (true, Access(GameAccess::Retry)) => Order::Act(A::Ui(Cmd::Sync)),
                                 _ => Order::Act(A::Ui(Cmd::SelectSource(i, n, install))),
                             };
                             menu.push(store.icon(), label, action);
                         }
-                        menu.copies = Some(launch::Copies::Sources(scopes));
+                        menu.copies = Some(launch::Copies::Sources { scopes, states });
                         if menu.choices.is_empty() {
                             menu.note = "Библиотека изменилась. Выберите игру заново.".into();
                         }
@@ -2125,16 +2132,36 @@ impl Launcher {
                 }
                 menu
             }
+            D::Remove(i, key) => {
+                let prompt = self.removal_prompt(i, key);
+                let mut menu = Sheet::new(
+                    "Удаление игры",
+                    format!("{}\n{}\n{}\n{}", prompt.game, prompt.help[0], prompt.help[1], prompt.copy),
+                );
+                menu.push("back", "Отмена", Order::Dismiss);
+                if let Some((title, icon, action)) = prompt.next {
+                    menu.bind(i, &self.games[i]);
+                    menu.push(icon, title, Order::Act(action));
+                }
+                menu
+            }
+            D::Delete(i) if self.demo && i < self.games.len() => {
+                let mut menu = Sheet::new("Снять отметку об установке?", &self.games[i].title);
+                menu.bind(i, &self.games[i]);
+                menu.push("back", "Отмена", Order::Dismiss);
+                menu.push("bin", "Снять отметку в макете", Order::Act(A::Delete(i)));
+                menu
+            }
             D::CancelDownload => {
-                let title = self
-                    .rt
-                    .cancel_download
-                    .as_ref()
-                    .map(|(_, title)| title.as_str())
-                    .unwrap_or_default();
-                let mut menu = Sheet::new("Отменить загрузку?", title);
-                menu.push("back", "Оставить", Order::Dismiss);
-                menu.action("x", "Отменить загрузку", Cmd::ConfirmCancel);
+                let prompt = self.cancel_prompt();
+                let mut menu = Sheet::new(
+                    prompt.title,
+                    format!("{}\n{}\n{}", prompt.game, prompt.help[0], prompt.help[1]),
+                );
+                menu.push("back", prompt.back, Order::Dismiss);
+                if let Some(confirm) = prompt.confirm {
+                    menu.action("x", confirm, Cmd::ConfirmCancel);
+                }
                 menu
             }
             D::FreeLicense(ticket) => {
@@ -2219,6 +2246,7 @@ impl Launcher {
         self.sync_game_options();
         self.sync_couch_basket();
         self.sync_couch_settings();
+        self.sync_couch_sources();
         self.sync_couch_launch();
         self.sync_couch_download_history();
         let shown = self.rt.couch.sheet.as_ref().map_or(D::None, |s| s.native);
@@ -2312,6 +2340,10 @@ impl Launcher {
             Order::GameProperties | Order::ResumeGame | Order::AskCloseGame | Order::CloseGame => {
                 self.choose_game_option(sheet, order, cx)
             }
+            Order::Act(A::Go(P::Downloads)) => {
+                self.couch_dismiss(cx);
+                self.couch_tab(Tab::Downloads, cx);
+            }
             Order::Act(action) => {
                 if matches!(self.popup, D::Friend(_) | D::Prices(_)) {
                     self.popup = D::None;
@@ -2385,7 +2417,7 @@ impl Launcher {
             Order::LaunchKey(n) => self.type_launch_key(sheet, n, cx),
             Order::ManageComponents(scope) => {
                 if self.current_launch(&sheet, scope)
-                    && self.couch_game_idle(&self.games[scope.game])
+                    && self.couch_copy_idle(&self.games[scope.game], scope.source)
                     && self.can_change_components(scope.game, scope.source)
                 {
                     self.act(A::Ui(Cmd::ManageComponents(scope.game, scope.source)), cx);
@@ -2402,6 +2434,7 @@ impl Launcher {
             Order::Search => self.open_couch_search(cx),
             Order::Wishes => self.open_couch_wishes(cx),
             Order::Exit => self.toggle_couch(cx),
+            Order::AwaitSource => self.rt.couch.sheet = Some(sheet),
             Order::Dismiss => self.couch_dismiss(cx),
         }
     }

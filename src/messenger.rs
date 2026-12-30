@@ -76,9 +76,9 @@ impl State {
                 .window
                 .and_then(|window| window.read(cx).ok())
                 .is_some_and(|chat| {
-                    chat.drafts
-                        .iter()
-                        .any(|(&peer, draft)| !draft.text.is_empty() || chat.epic_posting(peer))
+                    chat.drafts.iter().any(|(&peer, draft)| {
+                        !draft.text.trim().is_empty() || chat.epic_posting(peer)
+                    })
                 })
     }
 
@@ -532,6 +532,7 @@ struct Messenger {
     highlight: Option<Peer>,
     dragging: bool,
     drafts: HashMap<Peer, Editor>,
+    recovery: layout::Recovery,
     list: UniformListScrollHandle,
     thread: history::Thread,
     epic: Option<epic::History>,
@@ -676,6 +677,7 @@ impl Messenger {
             highlight: None,
             dragging: false,
             drafts: HashMap::new(),
+            recovery: Default::default(),
             list: UniformListScrollHandle::new(),
             thread: history::Thread::default(),
             epic: None,
@@ -702,6 +704,7 @@ impl Messenger {
                     self.index_error = false;
                 } else {
                     self.epic_recent.clear();
+                    self.recovery = Default::default();
                 }
                 self.drafts.retain(|key, _| key.0 != store);
                 self.search = Editor::default();
@@ -717,6 +720,9 @@ impl Messenger {
         }
         self.accounts.epic.1 = app.rt.egs.generation;
         self.accounts.profile = app.rt.profile_key;
+        if self.recovery.peer != 0 && app.peer_index((Store::Epic, self.recovery.peer)).is_some() {
+            self.recovery = Default::default();
+        }
         self.epic_recent
             .retain(|&peer, h| h.current(app, Some(peer)));
         self.limit_epic_pages(app.rt.prefs.epic_chat_autoload());
@@ -1665,10 +1671,13 @@ mod tests {
         cx.run_until_parked();
         let handle = app.read_with(cx, |app, _| app.rt.messenger.window.unwrap());
         assert!(!app.read_with(cx, |app, cx| app.rt.messenger.has_unsent_messages(cx)));
-        cx.write_to_clipboard(ClipboardItem::new_string("Привет 🙂".into()));
-        cx.simulate_keystrokes(handle.into(), "ctrl-v shift-enter x enter");
-        // No live transport. Enter must leave the unsent draft intact.
         let chat = handle.entity(cx).unwrap();
+        cx.simulate_keystrokes(handle.into(), "space shift-enter");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.drafts[&steam].text, " \n"));
+        assert!(!app.read_with(cx, |app, cx| app.rt.messenger.has_unsent_messages(cx)));
+        cx.write_to_clipboard(ClipboardItem::new_string("Привет 🙂".into()));
+        cx.simulate_keystrokes(handle.into(), "ctrl-a ctrl-v shift-enter x enter");
+        // No live transport. Enter must leave the unsent draft intact.
         chat.read_with(cx, |chat, _| {
             assert_eq!(chat.drafts[&steam].text, "Привет 🙂\nx")
         });

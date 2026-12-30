@@ -14,6 +14,30 @@ const STAR: u32 = 0xffd184;
 
 struct ChatHint(&'static str);
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Recovery {
+    pub(super) peer: u64,
+    copied: bool,
+    confirming: bool,
+}
+
+// A stale button must not act on a different profile, draft or confirmation.
+#[derive(Clone, PartialEq, Eq)]
+struct MissingDraft {
+    profile: u64,
+    account: (String, u64),
+    state: Recovery,
+    next: u64,
+    text: String,
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryAction {
+    Next,
+    Copy,
+    Delete,
+}
+
 impl Render for ChatHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -686,6 +710,157 @@ impl Messenger {
             .child(call.buttons(width - 16., cx).left(px(8.)).top(px(50.)))
     }
 
+    fn missing_draft(&self, app: &Launcher) -> Option<MissingDraft> {
+        let rt = &app.rt;
+        if rt.epic_live
+            || rt.egs.id.is_empty()
+            || rt.egs.session.is_none()
+            || rt.profile_key == 0
+            || rt.profile_key != rt.selected_profile_key()
+            || rt.login.active()
+            || app.changing_profile()
+            || self.accounts.changed(app, Store::Epic)
+        {
+            return None;
+        }
+        let mut ids = self
+            .drafts
+            .iter()
+            .filter_map(|(&peer, draft)| {
+                (peer.0 == Store::Epic
+                    && peer.1 != 0
+                    && !draft.text.trim().is_empty()
+                    && !self.epic_posting(peer)
+                    && app.peer_index(peer).is_none())
+                .then_some(peer.1)
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let first = *ids.first()?;
+        let index = ids.binary_search(&self.recovery.peer).unwrap_or(0);
+        let peer = ids[index];
+        let state = if self.recovery.peer == peer {
+            self.recovery
+        } else {
+            Recovery {
+                peer,
+                ..Default::default()
+            }
+        };
+        Some(MissingDraft {
+            profile: rt.profile_key,
+            account: self.accounts.epic.clone(),
+            state,
+            next: ids.get(index + 1).copied().unwrap_or(first),
+            text: self.drafts[&(Store::Epic, peer)].text.clone(),
+        })
+    }
+
+    fn recover_missing(
+        &mut self,
+        shown: &MissingDraft,
+        action: RecoveryAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.missing_draft(self.owner.read(cx)).as_ref() != Some(shown) {
+            return;
+        }
+        let peer = shown.state.peer;
+        self.recovery = match action {
+            RecoveryAction::Next => Recovery {
+                peer: shown.next,
+                ..Default::default()
+            },
+            RecoveryAction::Copy => {
+                cx.write_to_clipboard(ClipboardItem::new_string(shown.text.clone()));
+                Recovery {
+                    peer,
+                    copied: true,
+                    confirming: false,
+                }
+            }
+            RecoveryAction::Delete if shown.state.confirming => {
+                self.drafts.remove(&(Store::Epic, peer));
+                Default::default()
+            }
+            RecoveryAction::Delete => Recovery {
+                confirming: true,
+                ..shown.state
+            },
+        };
+        cx.notify();
+    }
+
+    fn recovery_card(&self, draft: MissingDraft, y: f32, width: f32, cx: &Context<Self>) -> Div {
+        use RecoveryAction::*;
+        let click = |action| {
+            let shown = draft.clone();
+            cx.listener(move |me, event: &ClickEvent, _, cx| {
+                if event.click_count() == 1 {
+                    me.recover_missing(&shown, action, cx);
+                }
+            })
+        };
+        let copy = if draft.state.copied {
+            "Скопировано"
+        } else {
+            "Скопировать"
+        };
+        let delete = if draft.state.confirming {
+            "Точно?"
+        } else {
+            "Удалить"
+        };
+        let preview = draft.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut card = rect(10., y, width, 90.)
+            .rounded(px(13.))
+            .bg(rgb(0x282a2f))
+            .child(rect(11., 9., 16., 16.).child(icon("epic", 16., WHITE)))
+            .child(line(32., 17., width - 62., "Черновик без контакта", 11., SUBTLE))
+            .child(line(11., 39., width - 22., preview, 13., WHITE));
+        if draft.next != draft.state.peer {
+            card = card.child(
+                rect(width - 29., 4., 25., 26.)
+                    .id("next-missing-draft")
+                    .role(Role::Button)
+                    .aria_label("Следующий черновик")
+                    .cursor_pointer()
+                    .rounded(px(7.))
+                    .hover(|d| d.bg(rgb(0x404040)))
+                    .child(rect(5., 5., 16., 16.).child(icon("right", 16., WHITE)))
+                    .on_click(click(Next)),
+            );
+        }
+        for (id, x, span, title, action, color) in [
+            ("copy-missing-draft", 8., width - 88., copy, Copy, WHITE),
+            (
+                "delete-missing-draft",
+                width - 74.,
+                66.,
+                delete,
+                Delete,
+                0xffb3ad,
+            ),
+        ] {
+            card = card.child(
+                rect(x, 54., span, 28.)
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(title)
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .bg(rgb(0x373a41))
+                    .hover(|d| d.bg(rgb(0x494d56)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(text(title, 12., color))
+                    .on_click(click(action)),
+            );
+        }
+        card
+    }
+
     fn sidebar(
         &self,
         app: &Launcher,
@@ -768,6 +943,10 @@ impl Messenger {
         if let Some(call) = ongoing {
             panel = panel.child(self.call_banner(app, call, width, cx));
             list_top += 100.;
+        }
+        if let Some(draft) = self.missing_draft(app) {
+            panel = panel.child(self.recovery_card(draft, list_top, width, cx));
+            list_top += 98.;
         }
         if count == 0 {
             panel = panel.child(line(
@@ -2248,8 +2427,88 @@ impl Render for Messenger {
     }
 }
 
-#[cfg(all(test, feature = "previews"))]
+#[cfg(test)]
 use ::core::prelude::v1::test;
+
+#[cfg(test)]
+#[gpui::test]
+fn missing_epic_drafts_follow_contacts_and_reject_stale_profile_clicks(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+    use RecoveryAction::*;
+
+    let (id, roster) = crate::accounts::epic_social::Roster::preview();
+    let friend = roster.contacts[0].clone();
+    let peer = (Store::Epic, friend.id);
+    let other = (Store::Epic, friend.id + 1);
+    let steam = (Store::Steam, peer.1);
+    let owner = cx.new(|cx| {
+        let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+        a.demo = false;
+        a.rt.egs.id = id;
+        a.rt.egs.session = Some(std::sync::Arc::new(egs_api::EpicGames::new()));
+        a.rt.profile_key = a.rt.selected_profile_key();
+        a.rt.contacts.push(friend.clone());
+        a
+    });
+    let chat = cx.new(|cx| Messenger::build(owner.clone(), cx));
+    chat.update(cx, |m, cx| {
+        m.validate(owner.read(cx));
+        m.select(Some(peer), owner.read(cx));
+        m.drafts.get_mut(&peer).unwrap().text = "  Привет!\nКак дела? ".into();
+        m.drafts.entry(steam).or_default().text = "Steam".into();
+        assert!(m.missing_draft(owner.read(cx)).is_none());
+    });
+    owner.update(cx, |a, _| a.rt.contacts.clear());
+    let stale = chat.update(cx, |m, cx| {
+        m.validate(owner.read(cx));
+        assert!(m.selected.is_none());
+        m.drafts.entry(other).or_default().text = "Второй".into();
+        let current = m.missing_draft(owner.read(cx)).unwrap();
+        assert_eq!(current.state.peer, peer.1);
+        m.recover_missing(&current, Next, cx);
+        let second = m.missing_draft(owner.read(cx)).unwrap();
+        assert_eq!(second.state.peer, other.1);
+        m.recover_missing(&second, Delete, cx);
+        let confirm = m.missing_draft(owner.read(cx)).unwrap();
+        assert!(confirm.state.confirming && m.drafts.contains_key(&other));
+        m.recover_missing(&confirm, Delete, cx);
+        assert!(!m.drafts.contains_key(&other));
+        let current = m.missing_draft(owner.read(cx)).unwrap();
+        m.recover_missing(&current, Copy, cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("  Привет!\nКак дела? ")
+        );
+        let copied = m.missing_draft(owner.read(cx)).unwrap();
+        m.recover_missing(&copied, Delete, cx);
+        m.missing_draft(owner.read(cx)).unwrap()
+    });
+    owner.update(cx, |a, _| a.rt.contacts.push(friend));
+    chat.update(cx, |m, cx| {
+        m.validate(owner.read(cx));
+        m.recover_missing(&stale, Delete, cx);
+        assert!(m.missing_draft(owner.read(cx)).is_none());
+        assert_eq!(m.drafts[&peer].text, stale.text);
+    });
+    owner.update(cx, |a, _| {
+        a.rt.contacts.clear();
+        a.rt.profile_key += 1;
+    });
+    chat.update(cx, |m, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("без изменений".into()));
+        assert!(m.missing_draft(owner.read(cx)).is_none());
+        m.recover_missing(&stale, Copy, cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("без изменений")
+        );
+        m.validate(owner.read(cx));
+        assert!(!m.drafts.contains_key(&peer));
+        assert_eq!(m.drafts[&steam].text, "Steam");
+    });
+}
 
 #[cfg(all(test, feature = "previews"))]
 #[gpui::test]

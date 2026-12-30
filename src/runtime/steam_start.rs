@@ -4,7 +4,7 @@ use super::{library, Launcher};
 use crate::{
     install::{play::Settings, Entry},
     model::{Launch, Target},
-    native::steam_client::{self, Client, TIMEOUT},
+    native::steam_client::{self, Client, ReadyState, TIMEOUT},
 };
 use std::{
     path::PathBuf,
@@ -345,6 +345,7 @@ struct Wait {
     began: Instant,
     phase: Instant,
     updating: bool,
+    library_started: bool,
 }
 impl Wait {
     fn new(now: Instant) -> Self {
@@ -352,13 +353,19 @@ impl Wait {
             began: now,
             phase: now,
             updating: false,
+            library_started: false,
         }
     }
-    fn observe(&mut self, now: Instant, updating: bool) {
-        if self.updating != updating {
+    fn observe(&mut self, now: Instant, stage: ReadyState) {
+        let updating = stage == ReadyState::Updating;
+        // A late successful sign-in still needs time to load the library.
+        // Allow this transition once, even if ActiveUser briefly drops out.
+        let library = stage == ReadyState::LoadingLibrary;
+        if self.updating != updating || (library && !self.library_started) {
             self.phase = now;
             self.updating = updating;
         }
+        self.library_started |= library;
     }
     fn check(&self, now: Instant, hidden: bool, owns: bool) -> Result<(), &'static str> {
         let limit = if self.updating {
@@ -456,11 +463,8 @@ impl Start {
         self.client = Some(client);
     }
 
-    pub(super) fn mark_updating(&mut self) {
-        self.wait.observe(Instant::now(), true);
-    }
-    pub(super) fn mark_waiting(&mut self) {
-        self.wait.observe(Instant::now(), false);
+    pub(super) fn mark_waiting(&mut self, stage: ReadyState) {
+        self.wait.observe(Instant::now(), stage);
     }
 
     pub(super) fn check_pre_poll(
@@ -1015,28 +1019,48 @@ fn steam_setup_manual_check_supersedes_a_deferred_error(cx: &mut gpui::TestAppCo
 }
 
 #[test]
+fn late_login_allows_library_loading_once_within_launch_deadline() {
+    let now = Instant::now();
+    let at = |s| now + Duration::from_secs(s);
+    let mut wait = Wait::new(now);
+    wait.observe(at(95), ReadyState::LoadingLibrary);
+    assert_eq!(wait.check(at(126), true, true), Ok(()));
+    wait.observe(at(140), ReadyState::LoadingLibrary);
+    wait.observe(at(170), ReadyState::Waiting);
+    wait.observe(at(180), ReadyState::LoadingLibrary);
+    assert_eq!(
+        wait.check(at(195), true, true),
+        Err(steam_client::LOGIN_DELAYED)
+    );
+
+    let mut capped = Wait::new(now);
+    capped.observe(at(1190), ReadyState::LoadingLibrary);
+    assert!(capped.check(at(1200), true, true).is_err());
+}
+
+#[test]
 fn steam_update_and_restart_give_login_its_own_deadline() {
     let now = Instant::now();
     let at = |s| now + Duration::from_secs(s);
     let mut wait = Wait::new(now);
-    wait.observe(at(8), true);
-    wait.observe(at(110), true);
+    wait.observe(at(8), ReadyState::Updating);
+    wait.observe(at(110), ReadyState::Updating);
     assert_eq!(wait.check(at(239), true, true), Ok(()));
-    wait.observe(at(240), false);
+    wait.observe(at(240), ReadyState::Waiting);
     assert_eq!(wait.check(at(266), true, true), Ok(()));
-    wait.observe(at(332), false);
+    wait.observe(at(332), ReadyState::Waiting);
     assert_eq!(
         wait.check(at(340), true, true),
         Err(steam_client::LOGIN_DELAYED)
     );
     assert_eq!(wait.check(at(340), true, false), Err(TIMEOUT));
     assert_eq!(wait.check(at(340), false, true), Ok(()));
-    wait.observe(at(350), true);
-    wait.observe(at(1190), false);
+    wait.observe(at(350), ReadyState::Updating);
+    wait.observe(at(1190), ReadyState::Waiting);
     assert!(wait.check(at(1201), true, true).is_err());
     let mut stuck = Wait::new(now);
-    stuck.observe(at(1), true);
-    stuck.observe(at(295), true);
+    stuck.observe(at(1), ReadyState::Updating);
+    stuck.observe(at(295), ReadyState::Updating);
     assert_eq!(stuck.check(at(302), true, true), Ok(()));
     assert_eq!(
         stuck.check(at(902), true, true),

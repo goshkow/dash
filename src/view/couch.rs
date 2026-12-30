@@ -255,21 +255,29 @@ enum Press {
     Wish(u64, WishPress),
 }
 
-fn control(id: impl Into<SharedString>, node: Div, press: Press, cx: &mut Cx) -> Button {
-    // GPUI keeps the pressed state by element ID until mouse-up. A new
-    // listing in the same slot must not inherit the previous listing's press.
-    let id = id.into();
-    let offer = match &press {
+// GPUI keeps the pressed state by element ID until mouse-up. A new action
+// in the same slot must not inherit the previous action's press.
+fn press_key(press: &Press) -> Option<u64> {
+    match press {
+        Press::Bound(_, binding) | Press::Select(_, _, _, Some(binding)) => {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut key = DefaultHasher::new();
+            binding.hash(&mut key);
+            Some(key.finish())
+        }
         Press::Shelf(_, _, listing)
-        | Press::Select(_, _, Entry::Offer(listing), _)
+        | Press::Select(_, _, Entry::Offer(listing), None)
         | Press::Search(SearchPress::Result(_, Entry::Offer(listing))) => {
             Some(listing.control_key())
         }
-        Press::Bound(_, binding) => binding.offer,
         Press::Product(token, ..) => Some(*token),
         _ => None,
-    };
-    let id = match offer {
+    }
+}
+
+fn control(id: impl Into<SharedString>, node: Div, press: Press, cx: &mut Cx) -> Button {
+    let id = id.into();
+    let id = match press_key(&press) {
         Some(key) => format!("{id}-{key}").into(),
         None => id,
     };
@@ -1249,7 +1257,12 @@ impl Launcher {
                 }
             }
         }
-        let lines = if dropdown || note.contains('\n') {
+        let lines = if matches!(self.popup, D::Remove(..)) {
+            let measured = note.lines()
+                .map(|line| product_page::lines(line, inner, 17. * s, REG, cx).max(1))
+                .sum();
+            removal_lines(measured, l)
+        } else if dropdown || note.contains('\n') {
             product_page::lines(&note, inner, 17. * s, REG, cx).clamp(1, 4)
         } else {
             note.chars().count().div_ceil(53).clamp(1, 4)
@@ -1574,6 +1587,14 @@ impl Launcher {
             overlay.child(content)
         }
     }
+}
+
+fn removal_lines(measured: usize, layout: Layout) -> usize {
+    // The path follows the game title and explanation. Allow wrapping while
+    // keeping both Cancel and the confirmation visible on short screens.
+    let fixed = 99. + 2. * 58. + 125.;
+    let limit = ((layout.h / layout.scale - fixed) / 25.).floor().clamp(4., 12.);
+    measured.clamp(1, limit as usize)
 }
 
 fn choice_name(symbol: &str, name: &str, order: Order, prices: &[(&str, String)]) -> String {
@@ -2169,7 +2190,7 @@ impl Launcher {
             ));
             if let Some(stage) = self.rt.steam_launch_status(&game.uid) {
                 actions = actions.child(font(stage, 18. * s, MED, SILVER));
-            } else if let Some(t) = self.display_transfer(game) {
+            } else if let Some(t) = self.couch_transfer(&entry) {
                 actions = actions.gap(px(18. * s)).child(self.couch_meter(
                     t,
                     transfer::Slot::Product,
@@ -2282,6 +2303,45 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn download_press_survives_progress_but_not_a_rebound_action(cx: &mut gpui::TestAppContext) {
+        use crate::library::downloads::Transfer;
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, _| {
+            a.rt.couch.tab = Tab::Downloads;
+            let mut active = Transfer::pending(Target::Steam(123), "Active".into(), Some('D'));
+            active.phase = Phase::Downloading;
+            active.total = 100;
+            a.rt.transfers = vec![active];
+            let keys = |a: &Launcher| {
+                let entry = Entry::Download(0, a.rt.transfers[0].target.clone());
+                let binding = Rc::new(a.couch_action_binding(&entry));
+                let button = Press::Bound(Pad::A, binding.clone());
+                let tile = Press::Select(Tab::Downloads, 0, entry, Some(binding));
+                [press_key(&button).unwrap(), press_key(&tile).unwrap()]
+            };
+            let pressed = keys(a);
+            a.rt.transfers[0].done = 15;
+            assert_eq!(pressed, keys(a));
+            a.rt.transfers[0].phase = Phase::Paused;
+            assert_ne!(pressed, keys(a));
+            a.rt.transfers[0].phase = Phase::Downloading;
+            a.rt.transfers[0].target = Target::Steam(456);
+            assert_ne!(pressed, keys(a));
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn removal_prompt_fits_wrapped_path_and_both_actions() {
+        for (w, h) in [(740., 450.), (1280., 720.), (1920., 1080.)] {
+            let l = Layout::new(w, h, Tab::Library);
+            assert_eq!(removal_lines(7, l), 7);
+            let lines = removal_lines(100, l);
+            assert!((99. + lines as f32 * 25. + 2. * 58. + 74.) * l.scale <= h);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn couch_local_icon_never_replaces_independent_banner_or_logo() {

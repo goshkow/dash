@@ -4,12 +4,12 @@ use super::{fs, installed_source, is_local_folder, relative, Path, PathBuf};
 use std::{io::Read, os::windows::io::AsRawHandle};
 use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 
-const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
 
 // installed_source validates the depot path, rejects links and opens read-only
 // with normal Windows sharing. Check the actual handle too: an ancestor could
 // have been replaced between validating its attributes and opening the file.
-fn source(base: &Path, rel: &Path) -> Option<fs::File> {
+pub(super) fn source(base: &Path, rel: &Path) -> Option<fs::File> {
     let file = installed_source(base, rel.to_str()?).ok()??;
     let canon_base = fs::canonicalize(base).ok()?;
     let canon_base = canon_base
@@ -51,7 +51,7 @@ pub(super) fn find(game_dir: &Path, appid: u32) -> Option<PathBuf> {
     })
 }
 
-fn steamapps(game_dir: &Path) -> Option<&Path> {
+pub(super) fn steamapps(game_dir: &Path) -> Option<&Path> {
     let common = game_dir.parent()?;
     let apps = common.parent()?;
     (common.file_name()?.eq_ignore_ascii_case("common")

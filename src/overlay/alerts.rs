@@ -697,6 +697,51 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "previews")]
+    #[gpui::test]
+    fn timer_expiry_preserves_pending_chat_and_visible_shortcut(cx: &mut gpui::TestAppContext) {
+        let owner = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        owner.update(cx, |app, cx| {
+            let source = Launch {
+                target: Target::Steam(1),
+                dir: r"D:\Games\Demo".into(),
+                bytes: 42,
+            };
+            let game = Candidate::new(app.rt.profile_key, &app.games[0], &source).unwrap();
+            let active = binding();
+            app.rt.loading = false;
+            app.rt.prefs.disable_overlay = false;
+            for shown in [false, true] {
+                let start = Instant::now();
+                app.demo = true;
+                clock::attach(app, &game.session, Surface::PREVIEW);
+                clock::command(app, &game.session, clock::Command::ToggleTimer, start);
+                assert!(clock::read(app, &game.session).timer.running());
+                let alarm = start + clock::read(app, &game.session).limit();
+                let ticket = alarm - BURST;
+                let scope = || Scope {
+                    steam: Some((7, 9)),
+                    epic: None,
+                    instance: start,
+                    binding: std::sync::Arc::downgrade(&active),
+                };
+                let hit = Incoming { received: ticket, ..event(42, 1) };
+                let alerts = &mut app.rt.overlay.alerts;
+                *alerts = Alerts::default();
+                assert!(alerts.record(ticket, scope(), hit));
+                if shown {
+                    assert!(alerts.presented(ticket, alarm));
+                }
+                app.demo = false;
+                clock::tick_at(app, std::slice::from_ref(&game), alarm, |_| true, cx);
+                assert!(!clock::read(app, &game.session).timer.running());
+                let alerts = &app.rt.overlay.alerts;
+                assert_eq!(alerts.delivery(hit.key(), ticket), Some((ticket, shown)));
+                assert_eq!(alerts.destination(alarm, alarm, &scope(), |_| true).is_some(), shown);
+            }
+        });
+    }
+
     #[test]
     fn delivery_releases_an_unopened_popup_on_focus_loss_or_timeout() {
         let active = binding();

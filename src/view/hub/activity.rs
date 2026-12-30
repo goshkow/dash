@@ -1,4 +1,5 @@
 use super::*;
+use crate::install::Sample;
 
 pub(in crate::view) const NET: u32 = 0x79c4ff;
 pub(in crate::view) const FILES: u32 = 0x94dbab;
@@ -62,34 +63,77 @@ fn speed(rate: Option<u64>, bits: bool) -> String {
     rate.map_or_else(|| "—".into(), |n| rate_label(n, bits))
 }
 
-fn metrics(w: f32, t: &Transfer, sample: Option<&crate::install::Sample>, bits: bool) -> Div {
-    let measured = sample.filter(|a| a.network_available);
-    let net = measured
-        .map(|_| t.speed)
-        .or_else(|| (t.speed > 0).then_some(t.speed));
-    let peak = sample
-        .filter(|a| a.peak() > 0 || a.network_available)
-        .map(|a| a.peak());
+// A native patch can spend minutes reading existing files before the
+// downloader has a payload. A measured zero during a download is different.
+pub(in crate::view) fn network_text(
+    t: &Transfer,
+    sample: Option<&Sample>,
+    bits: bool,
+) -> Option<String> {
+    if let Some((rate, _)) = sample.and_then(|a| a.steam_rate_estimate) {
+        return Some(format!("≈ {}", rate_label(rate, bits)));
+    }
+    if t.native_update && t.speed == 0 {
+        if let Some(local) = LocalWork::for_transfer(t) {
+            let status = if local.applying {
+                if t.payload == Some((0, 0)) {
+                    "Не требуется"
+                } else {
+                    "Завершено"
+                }
+            } else if local.manifest {
+                "Подготовка"
+            } else {
+                "После проверки"
+            };
+            return Some(status.into());
+        }
+    }
+    (t.speed > 0 || sample.is_some_and(|a| a.network_available)).then(|| rate_label(t.speed, bits))
+}
+
+fn metrics(w: f32, t: &Transfer, sample: Option<&Sample>, bits: bool) -> Div {
+    let net = network_text(t, sample, bits).unwrap_or_else(|| "—".into());
+    let peak = sample.map(Sample::peak).filter(|&n| n > 0);
     let disk = sample.filter(|a| a.disk_available).map(|a| a.file_rate());
-    let col = w / 3.;
+    let hide_peak = peak.is_none() && t.native_update && LocalWork::for_transfer(t).is_some();
+    let col = w / if hide_peak { 2. } else { 3. };
     let mut d = rect(0., 0., w, 76.);
-    for (i, (name, rate, color, as_bits)) in [
-        ("Сеть", net, NET, bits),
-        ("Пик сети", peak, NET, bits),
-        ("Диск", disk, FILES, false),
+    for (i, (name, text, color)) in [
+        Some(("Сеть", net, NET)),
+        (!hide_peak).then(|| ("Пик сети", speed(peak, bits), NET)),
+        Some(("Диск", speed(disk, false), FILES)),
     ]
     .into_iter()
+    .flatten()
     .enumerate()
     {
         let x = col * i as f32;
-        let text = speed(rate, as_bits);
-        let size = (col / (text.chars().count().max(7) as f32 * 0.65)).clamp(14., 22.);
+        let size = ((col - 4.) / (text.chars().count().max(7) as f32 * 0.65)).clamp(12., 22.);
         d = d
             .child(rect(x, 12., 8., 8.).rounded_full().bg(rgb(color)))
             .child(label(x + 15., 16., col - 20., name, 14., MED, SOFT))
             .child(label(x, 46., col - 4., text, size, BOLD, WHITE));
     }
     d.child(rect(0., 72., w, 1.).bg(rgba(0xffffff16)))
+}
+
+fn external_label(t: &Transfer, estimate: Option<(u64, u64)>) -> String {
+    if !matches!(t.target, Target::Steam(_)) {
+        return format!("Управление в {}", t.target.store().label());
+    }
+    if let Some((_, age)) = estimate {
+        return format!("Оценка Steam · {age} с назад");
+    }
+    match t.phase {
+        Phase::Downloading if t.is_patch() => "Steam обновляет игру",
+        Phase::Downloading => "Steam загружает игру",
+        Phase::Staging => "Steam применяет изменения",
+        Phase::Verifying => "Steam проверяет файлы",
+        Phase::Paused => "Загрузка на паузе",
+        Phase::Queued => "В очереди Steam",
+        _ => "Подготовка в Steam",
+    }.into()
 }
 
 fn progress_line(y: f32, w: f32, title: &str, done: u64, total: u64, color: u32) -> Div {
@@ -133,7 +177,7 @@ fn separate_staging(t: &Transfer, native: bool) -> Option<(u64, u64)> {
 
 fn transfer_note(t: &Transfer, native: bool, received: u64) -> String {
     if let Some(local) = LocalWork::for_transfer(t) {
-        return local.network(t).unwrap_or_default();
+        return local_network_note(t, local, received, false).unwrap_or_default();
     }
     if t.native_update || native && t.phase == Phase::Verifying {
         return match (t.phase, t.payload) {
@@ -167,9 +211,36 @@ fn transfer_note(t: &Transfer, native: bool, received: u64) -> String {
         "Обработка локальных файлов".into()
     } else if t.done > 0 && t.phase == Phase::Downloading {
         format!("Получено по сети  ·  {}", bytes(t.done))
+    } else if matches!(t.target, Target::Steam(_)) && t.phase == Phase::Downloading {
+        "Steam уточняет объём загрузки".into()
     } else {
         "Нет данных об объёме".into()
     }
+}
+
+pub(in crate::view) fn local_network_note(
+    t: &Transfer,
+    local: LocalWork,
+    received: u64,
+    compact: bool,
+) -> Option<String> {
+    if !local.applying && compact {
+        if let Some((n, size)) = t.payload.filter(|&(n, size)| n > 0 && n <= size) {
+            return Some(format!("{} / {}", bytes(n), bytes(size)));
+        }
+    }
+    if received > 0 && (local.applying || t.payload.is_none_or(|(n, _)| n == 0)) {
+        return Some(format!("Получено {}", bytes(received)));
+    }
+    if t.native_update && !local.applying && !local.manifest && t.payload.is_none() {
+        let note = if compact {
+            "Если потребуется"
+        } else {
+            "Скачаем только недостающие данные"
+        };
+        return Some(note.into());
+    }
+    local.network(t)
 }
 
 impl Launcher {
@@ -177,7 +248,7 @@ impl Launcher {
         &self,
         w: f32,
         t: &Transfer,
-        sample: Option<&crate::install::Sample>,
+        sample: Option<&Sample>,
         native: bool,
     ) -> Div {
         let mut d = rect(0., 0., w, 112.);
@@ -200,7 +271,8 @@ impl Launcher {
             if let Some(count) = local.amount(false) {
                 d = d.child(label(0., 61., w, count, 15., MED, BRIGHT));
             }
-            if let Some(network) = local.network(t) {
+            let received = sample.map_or(0, |a| a.received);
+            if let Some(network) = local_network_note(t, local, received, false) {
                 let top = if progress.is_some() { 88. } else { 51. };
                 d = d.child(label(0., top, w, network, 14., MED, NET));
             }
@@ -288,6 +360,41 @@ impl Launcher {
 
     pub(super) fn activity_card(&self, n: usize, y: f32, w: f32, cx: &mut Cx) -> (Div, f32) {
         let t = &self.rt.transfers[n];
+        if let Some(status) = self.removal_status(t) {
+            // Removing local files has no transfer counter or network sample.
+            let h = 88.;
+            let art = if w < 480. { 68. } else { 124. };
+            let mut card = panel(0., y, w, h, 15.);
+            let title = if let Some(i) = self.download_game(t) {
+                let game = &self.games[i];
+                card = card.child(
+                    rect(10., 10., art, 68.)
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .child(picture(game.library_art(Small), Small, art, 68., 10.)),
+                );
+                game.title.clone()
+            } else {
+                card = card.child(glyph(
+                    art * 0.5 - 4.,
+                    44.,
+                    t.target.store().icon(),
+                    28.,
+                    SOFT,
+                ));
+                t.title.clone()
+            };
+            let x = art + 26.;
+            let width = w - x - 16.;
+            let note = t.disk.map_or_else(
+                || status.to_owned(),
+                |disk| format!("{status}  ·  Диск {disk}"),
+            );
+            card = card
+                .child(label(x, 30., width, title, 18., BOLD, WHITE))
+                .child(label(x, 58., width, note, 14., MED, SOFT));
+            return (card, h);
+        }
         let installed = self.rt.installs.activity(t);
         let native = installed.is_some();
         let sample = installed.or_else(|| self.rt.external_activity(t));
@@ -367,7 +474,13 @@ impl Launcher {
                     pad,
                     graph_y + graph_h * 0.5,
                     gw,
-                    if sample.is_some() {
+                    if !queued && matches!(t.target, Target::Steam(_)) {
+                        if local {
+                            "Ждём данные об обработке файлов"
+                        } else {
+                            "Ждём обновления счётчиков Steam"
+                        }
+                    } else if sample.is_some() {
                         "Собираем данные…"
                     } else if queued {
                         "Подготовка файлов"
@@ -452,7 +565,7 @@ impl Launcher {
             .or_else(|| eta.map(|s| format!("Осталось {s}")))
             .unwrap_or_else(|| {
                 if !queued {
-                    format!("Управление в {}", t.target.store().label())
+                    external_label(t, sample.and_then(|a| a.steam_rate_estimate))
                 } else if !actions && native && t.phase != Phase::Staging {
                     "Останавливаем…".into()
                 } else if t.phase == Phase::Staging {
@@ -512,7 +625,7 @@ impl Launcher {
                     x + data_w * 0.5,
                     h - 42.,
                     data_w * 0.5,
-                    format!("Управление в {}", t.target.store().label()),
+                    external_label(t, None),
                     14.,
                     MED,
                     SOFT,
@@ -528,6 +641,61 @@ impl Launcher {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn removal_renders_compactly_without_waiting_for_a_transfer(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        app.update(cx, |a, cx| {
+            let mut t = a.rt.installs.test_removal();
+            assert!(!a.transfer_pending(&t));
+            assert_eq!(a.removal_status(&t), Some("Удаление файлов"));
+            t.total = 150_000_000_000;
+            a.rt.transfers = vec![t];
+            for width in [420., 1320.] {
+                let (_, height) = a.activity_card(0, 0., width, cx);
+                assert_eq!(height, 88.);
+            }
+        });
+    }
+
+    #[test]
+    fn patch_network_labels_distinguish_scanning_from_a_measured_zero() {
+        let mut t = Transfer::pending(Target::Steam(2694490), "Path of Exile 2".into(), Some('D'));
+        t.native_update = true;
+        t.logical_speed = Some(0);
+        t.phase = Phase::Verifying;
+        t.staged = Some((61_820_000_000, 154_850_000_000));
+        let mut sample = Sample::default();
+        sample.network_available = true;
+        let local = LocalWork::for_transfer(&t).unwrap();
+        assert_eq!(network_text(&t, Some(&sample), false).as_deref(), Some("После проверки"));
+        assert_eq!(local_network_note(&t, local, 0, true).as_deref(), Some("Если потребуется"));
+        assert_eq!(transfer_note(&t, true, 5_000_000), "Получено 5,0 МБ");
+        t.local_check = Some(LocalCheck::Manifest);
+        assert_eq!(network_text(&t, Some(&sample), false).as_deref(), Some("Подготовка"));
+        assert!(transfer_note(&t, true, 0).is_empty());
+        t.local_check = None;
+        t.phase = Phase::Downloading;
+        t.payload = Some((5_000_000, 10_000_000));
+        assert_eq!(network_text(&t, Some(&sample), true).as_deref(), Some("0 Мбит/с"));
+        t.speed = 2_000_000;
+        assert_eq!(network_text(&t, Some(&sample), true).as_deref(), Some("16,0 Мбит/с"));
+        t.speed = 0;
+        t.payload = Some((0, 0));
+        assert_eq!(network_text(&t, Some(&sample), false).as_deref(), Some("Не требуется"));
+    }
+
+    #[test]
+    fn external_steam_labels_do_not_offer_an_inaccessible_client() {
+        let mut t = Transfer::pending(Target::Steam(252490), "Rust".into(), Some('D'));
+        t.phase = Phase::Downloading;
+        t.external_update = true;
+        assert_eq!(transfer_note(&t, false, 0), "Steam уточняет объём загрузки");
+        assert_eq!(external_label(&t, None), "Steam обновляет игру");
+        assert_eq!(external_label(&t, Some((1_000_000, 12))), "Оценка Steam · 12 с назад");
+        t.phase = Phase::Staging;
+        assert_eq!(external_label(&t, None), "Steam применяет изменения");
+    }
 
     #[test]
     fn patch_local_clock_never_calls_elapsed_time_an_estimate() {
@@ -555,7 +723,7 @@ mod tests {
             local.amount(false).as_deref(),
             Some("Проверено 14,00 ГБ из 56,00 ГБ")
         );
-        assert!(transfer_note(&t, true, 0).is_empty());
+        assert_eq!(transfer_note(&t, true, 0), "Скачаем только недостающие данные");
         t.payload = Some((40_000_000, 140_000_000));
         assert_eq!(
             local.network(&t).as_deref(),
@@ -600,7 +768,7 @@ mod tests {
         assert_eq!(separate_staging(&t, true), None);
         assert_eq!(t.display_counts(), (40_000_000, 140_000_000));
         t.phase = Phase::Staging;
-        assert!(transfer_note(&t, true, 140_000_000).is_empty());
+        assert_eq!(transfer_note(&t, true, 140_000_000), "Получено 140,0 МБ");
         t.native_update = false;
         assert_eq!(
             transfer_note(&t, true, 140_000_000),

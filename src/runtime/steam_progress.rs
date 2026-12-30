@@ -83,6 +83,7 @@ impl Runtime {
             Stage::License => Some("ПРОВЕРЯЕМ ЛИЦЕНЗИЮ"),
             Stage::Client(ReadyState::Waiting) => Some("Вход в Steam…"),
             Stage::Client(ReadyState::Updating) => Some("Обновление Steam…"),
+            Stage::Client(ReadyState::LoadingLibrary) => Some("Подготовка библиотеки Steam…"),
             Stage::Client(ReadyState::Ready) => None,
         }
     }
@@ -158,6 +159,7 @@ mod tests {
             for (stage, caption) in [
                 (ReadyState::Updating, "Обновление Steam…"),
                 (ReadyState::Waiting, "Вход в Steam…"),
+                (ReadyState::LoadingLibrary, "Подготовка библиотеки Steam…"),
                 (ReadyState::Ready, "ИГРА ЗАПУСКАЕТСЯ"),
             ] {
                 assert!(a.rt.set_steam_progress(&uid, 15, stage));

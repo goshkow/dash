@@ -787,6 +787,7 @@ pub struct Report {
     pub prefs: Prefs,
     pub groups: Vec<SavedShelf>,
     pub favorites: Vec<String>,
+    pub(crate) steam_collections_loaded: bool,
     pub hidden_steam: std::collections::HashSet<u32>,
     /// Validated Steam copies with a missing executable, keyed by their actual installation.
     pub(crate) repair: std::collections::HashSet<(Target, PathBuf)>,
@@ -795,6 +796,18 @@ pub struct Report {
     // Resolve package manifests once in the background, never in the UI or a process poll.
     pub(crate) xbox_executables: std::collections::HashMap<Target, PathBuf>,
 }
+impl Report {
+    fn reconcile_collections(&mut self, linked_steam: bool) {
+        if linked_steam && !self.steam_collections_loaded {
+            if self.prefs.favorites.is_none() && self.favorites.is_empty() {
+                self.favorites = self.prefs.imported_favorites.clone().unwrap_or_default();
+            }
+            return;
+        }
+        self.prefs.reconcile(&self.groups, &self.favorites);
+    }
+}
+
 pub fn catalog() -> Vec<Game> {
     let mut games = fixtures::library();
     for g in &mut games {
@@ -1245,7 +1258,7 @@ impl Sources {
         } else {
             Prefs::load(r.profile_key)
         };
-        r.prefs.reconcile(&r.groups, &r.favorites);
+        r.reconcile_collections(account.is_some());
         for (title, file) in &r.prefs.shortcuts {
             add_file(&mut r.games, title, file.clone());
         }
@@ -2004,6 +2017,69 @@ mod tests {
         assert_eq!(report.contacts[0].name, "Friend");
         assert_eq!(Path::new(&report.contacts[0].avatar), friend.as_path());
     }
+    #[test]
+    fn steam_shelves_follow_dash_owner_even_if_local_steam_switches_or_disappears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = empty(tmp.path());
+        paths.active = 22;
+        let base = 76_561_197_960_265_728u64;
+        let scan = || paths.collect_for(Some(base + 11), false);
+        put(
+            paths.steam.join("steamapps/appmanifest_99887766.acf"),
+            "\"AppState\"\n{\n\"appid\" \"99887766\"\n\"name\" \"Fixture\"\n\"installdir\" \"Test\"\n\"StateFlags\" \"4\"\n\"LastPlayed\" \"99\"\n}",
+        );
+        fs::create_dir_all(paths.steam.join("steamapps/common/Test")).unwrap();
+        let file = "config/cloudstorage/cloud-storage-namespace-1.json";
+        for (n, name) in [(11, "Alpha"), (22, "Beta")] {
+            let user = paths.steam.join(format!("userdata/{n}"));
+            put(
+                user.join("config/localconfig.vdf"),
+                format!("\"friends\"\n{{\n\"PersonaName\" \"{name}\"\n}}"),
+            );
+            let data = json!({"added":[99887766],"name":name}).to_string();
+            put(
+                user.join(file),
+                json!([
+                    ["user-collections.group",{"value":data}],
+                    ["user-collections.favorite",{"value":data}]
+                ])
+                .to_string(),
+            );
+        }
+        let mut a = scan();
+        assert_eq!(a.name, "Alpha");
+        assert_eq!(a.groups[0].name, "Alpha");
+        let game = a.games.iter().find(|g| g.steam == 99887766).unwrap();
+        assert_eq!(game.stamp, 0);
+        let uid = game.uid.clone();
+        let b = paths.collect_for(Some(base + 22), false);
+        assert_eq!(b.groups[0].name, "Beta");
+        assert_eq!(b.games.iter().find(|g| g.steam == 99887766).unwrap().stamp, 99);
+        a.reconcile_collections(true);
+        assert_eq!(a.prefs.groups[0].name, "Alpha");
+
+        let user = paths.steam.join("userdata/11");
+        fs::rename(&user, paths.steam.join("removed")).unwrap();
+        let mut offline = scan();
+        assert_eq!(offline.user, 0);
+        assert!(offline.name.is_empty() && offline.groups.is_empty());
+        offline.prefs = a.prefs;
+        offline.reconcile_collections(true);
+        assert_eq!(offline.prefs.groups[0].name, "Alpha");
+        assert_eq!(offline.favorites, [uid]);
+
+        put(user.join(file), "{");
+        let mut partial = scan();
+        partial.prefs = offline.prefs;
+        partial.reconcile_collections(true);
+        assert_eq!(partial.prefs.groups[0].name, "Alpha");
+        put(user.join(file), "[]");
+        let mut empty = scan();
+        empty.prefs = partial.prefs;
+        empty.reconcile_collections(true);
+        assert!(empty.prefs.groups.is_empty() && empty.favorites.is_empty());
+    }
+
     #[test]
     fn steam_hidden_updates_are_authoritative_and_never_become_shelves() {
         let tmp = tempfile::tempdir().unwrap();

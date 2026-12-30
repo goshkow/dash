@@ -299,6 +299,12 @@ pub(super) fn verified_executable(exe: &Path) -> Option<fs::File> {
     publisher::open_executable(exe).filter(|file| publisher::is_valve(exe, file))
 }
 
+pub(super) fn verified_service(root: &Path) -> Option<(PathBuf, fs::File)> {
+    let exe = root.join("bin").join("steamservice.exe");
+    let file = publisher::open_service(&exe)?;
+    publisher::is_valve(&exe, &file).then_some((exe, file))
+}
+
 fn valid_directory(path: &Path) -> bool {
     !occupied(path) || crate::install::is_local_folder(path)
 }
@@ -525,7 +531,16 @@ fn restore_changes(
         }
         if !replaced.contains(change.name) {
             let result = read(change.name).and_then(|current| {
-                if current.as_deref() == Some(change.applied.as_str()) {
+                // Steam normalizes paths (case and separators) on shutdown.
+                // Keep account selectors and unrelated strings exact.
+                let ours = current.as_deref().is_some_and(|value| {
+                    value == change.applied
+                        || (matches!(change.name, "SteamPath" | "SteamExe")
+                            && Path::new(value).is_absolute()
+                            && (change.name != "SteamExe" || !value.ends_with(['/', '\\']))
+                            && same(Path::new(value), Path::new(&change.applied)))
+                });
+                if ours {
                     write(change.name, change.previous.as_deref())
                 } else {
                     replaced.insert(change.name);
@@ -590,6 +605,54 @@ pub(super) fn prepare_profile(root: &Path) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_recognizes_valve_normalized_paths_and_respects_new_values() {
+        let saved_path = |name, applied: &str| RegistryChange {
+            name,
+            previous: Some("personal".into()),
+            applied: applied.to_owned(),
+        };
+        let mut saved = vec![
+            saved_path("SteamExe", "C:/Local/DASH/steam.exe"),
+            saved_path("SteamPath", "C:/Local/DASH"),
+            saved_path("AutoLoginUser", "Player"),
+        ];
+        let mut restored = Vec::new();
+        restore_changes(
+            &mut saved,
+            |name| Ok(Some(match name {
+                "SteamPath" => r"c:\local\dash\",
+                "SteamExe" => "c:/local/other/steam.exe",
+                _ => "player",
+            }.to_owned())),
+            |name, value| {
+                restored.push((name.to_owned(), value.map(str::to_owned)));
+                Ok(())
+            },
+        );
+        assert!(saved.is_empty());
+        assert_eq!(restored, [("SteamPath".to_owned(), Some("personal".to_owned()))]);
+    }
+
+    #[test]
+    fn rollback_removes_only_the_normalized_executable_that_dash_supplied() {
+        for (observed, expected) in [(r"c:\local\dash\steam.exe", 1), ("c:/local/dash/steam.exe/", 0)] {
+            let mut saved = vec![RegistryChange {
+                name: "SteamExe",
+                previous: None,
+                applied: "C:/Local/DASH/steam.exe".into(),
+            }];
+            let mut removed = 0;
+            restore_changes(&mut saved, |_| Ok(Some(observed.into())), |name, value| {
+                assert_eq!(name, "SteamExe");
+                assert!(value.is_none());
+                removed += 1;
+                Ok(())
+            });
+            assert_eq!(removed, expected);
+        }
+    }
 
     #[test]
     fn rollback_restores_only_successful_unchanged_writes() {
@@ -865,6 +928,32 @@ mod tests {
         fs::write(&exe, b"replacement").unwrap();
         assert_eq!(registered(), Some(root.clone()));
         assert!(verified_executable(&exe).is_none());
+    }
+
+    #[test]
+    fn service_requires_an_independent_signed_binary_in_bin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let exe = bin.join("steamservice.exe");
+        assert!(verified_service(root).is_none());
+        fs::write(&exe, b"MZ Valve Corp.").unwrap();
+        assert!(publisher::open_service(&exe).is_some());
+        assert!(publisher::open_executable(&exe).is_none());
+        assert!(verified_service(root).is_none());
+        fs::hard_link(&exe, root.join("alias.exe")).unwrap();
+        assert!(publisher::open_service(&exe).is_none());
+    }
+
+    #[test]
+    #[ignore = "DASH_RUNTIME_STEAM_EXE points to a complete local runtime, read-only"]
+    fn managed_service_accepts_signed_runtime_binary_without_elevation() {
+        let exe = PathBuf::from(std::env::var_os("DASH_RUNTIME_STEAM_EXE").unwrap());
+        let root = exe.parent().unwrap();
+        let (service, pinned) = verified_service(root).expect("expected the signed Valve service");
+        assert_eq!(service, root.join("bin").join("steamservice.exe"));
+        assert!(pinned.metadata().unwrap().len() > 0);
     }
 
     #[test]

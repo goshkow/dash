@@ -320,6 +320,16 @@ impl Launcher {
                     p.download_limit_label(),
                     Edit::Step(Cmd::DownloadLimit(false), Cmd::DownloadLimit(true)),
                 );
+                b.toggle(
+                    "Загружать во время игры",
+                    if p.pause_while_playing {
+                        "Пауза до выхода из игры. Для загрузки нажмите «Продолжить»."
+                    } else {
+                        "Игра не ставит очередь DASH на паузу."
+                    },
+                    !p.pause_while_playing,
+                    A::Ui(Cmd::PauseWhilePlaying),
+                );
                 b.row(
                     "disk",
                     "Диск установки",
@@ -359,12 +369,6 @@ impl Launcher {
             }
             Group::Schedule => {
                 let (start, end) = p.schedule.bounds();
-                b.toggle(
-                    "Пауза во время игры",
-                    "Продолжать загрузки после выхода из игры.",
-                    p.pause_while_playing,
-                    A::Ui(Cmd::PauseWhilePlaying),
-                );
                 b.toggle(
                     "Загружать по расписанию",
                     "Ограничить время загрузки по часам этого ПК.",
@@ -904,7 +908,7 @@ impl Launcher {
         let (group, index) = match self.snapshot.as_deref() {
             Some("console-schedule") => {
                 self.rt.prefs.schedule.enabled = true;
-                (Group::Schedule, 2)
+                (Group::Schedule, 1)
             }
             Some("console-chats") => (Group::Chats, 1),
             Some("console-identities") => {
@@ -912,7 +916,7 @@ impl Launcher {
                 (Group::Accounts, 1)
             }
             Some("console-languages") => {
-                self.open_couch_options(Group::Downloads, true, 2, Pick::Language);
+                self.open_couch_options(Group::Downloads, true, 3, Pick::Language);
                 return;
             }
             Some("console-settings" | "compact-console-settings") => {
@@ -1070,6 +1074,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn download_switch_allows_play_and_retains_manual_resume_hint(cx: &mut TestAppContext) {
+        let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        e.update(cx, |a, cx| {
+            a.begin_couch(cx);
+            a.rt.prefs.pause_while_playing = true;
+            a.couch_settings(Group::Downloads, 1, false);
+            let sheet = a.rt.couch.sheet.as_ref().unwrap();
+            assert!(matches!(
+                sheet.choices[1].2,
+                Order::Preference(Edit::Toggle(A::Ui(Cmd::PauseWhilePlaying), false))
+            ));
+            assert!(sheet.settings.as_ref().unwrap().rows[1]
+                .note
+                .contains("Продолжить"));
+            key(a, Pad::Right, cx);
+            assert!(!a.rt.prefs.pause_while_playing);
+            key(a, Pad::Left, cx);
+            assert!(a.rt.prefs.pause_while_playing);
+        });
+    }
+
+    #[gpui::test]
     fn interrupted_settings_cannot_apply_to_a_different_profile(cx: &mut TestAppContext) {
         let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
         e.update(cx, |a, cx| {
@@ -1090,7 +1116,7 @@ mod tests {
             a.rt.session += 1;
             a.couch_sheet_pick(stale, Some(0), cx);
             assert!(a.rt.couch.sheet.is_none() && a.rt.prefs.download_mbps == 0);
-            a.couch_settings(Group::Schedule, 2, false);
+            a.couch_settings(Group::Schedule, 1, false);
             let original = a.rt.prefs.schedule.bounds();
             key(a, Pad::Right, cx);
             assert_ne!(a.rt.prefs.schedule.bounds(), original);
@@ -1108,15 +1134,15 @@ mod tests {
         let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
         e.update(cx, |a, cx| {
             a.begin_couch(cx);
-            a.couch_settings(Group::Downloads, 2, false);
+            a.couch_settings(Group::Downloads, 3, false);
             key(a, Pad::A, cx);
             assert!(matches!(a.popup, D::Languages(_)));
             let before = a.rt.prefs.steam_files(None);
             let at = usize::from(before.0 == "russian");
             a.couch_sheet_pick(paint(a), Some(at), cx);
             assert_eq!(a.rt.prefs.steam_files(None), language::LANGUAGES[at]);
-            assert!(a.popup == D::None && a.rt.couch.sheet.as_ref().unwrap().selected == 2);
-            a.couch_sheet_pick(paint(a), Some(4), cx);
+            assert!(a.popup == D::None && a.rt.couch.sheet.as_ref().unwrap().selected == 3);
+            a.couch_sheet_pick(paint(a), Some(5), cx);
             assert!(a.popup == D::UpdatePolicy);
             key(a, Pad::Down, cx);
             assert_eq!(a.rt.prefs.game_updates, UpdatePolicy::Manual);

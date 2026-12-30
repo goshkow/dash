@@ -62,6 +62,9 @@ struct Row<'a> {
 }
 
 fn grid_size(len: usize, w: f32) -> (usize, usize) {
+    if len < MIN_CARDS {
+        return if len == 2 && w >= 760. { (2, 1) } else { (1, len) };
+    }
     let columns = if w > 960. && matches!(len, 4 | 5 | 8..) {
         4
     } else {
@@ -199,69 +202,56 @@ impl Launcher {
         }
         let mut friends = self.friend_cards(page, &excluded, now);
         let (cols, rows) = grid_size(friends.len(), w);
-        friends.truncate((cols * rows).max(MIN_CARDS - 1));
+        friends.truncate(cols * rows);
         for card in &friends {
             let (id, title) = card.item().identity();
             excluded.add(id, title);
         }
         let mut releases = Vec::new();
+        let mut title = "Новые игры за 30 дней";
         if let Some(page) = page {
-            let window = network::release_window(now);
-            let dated = page
-                .editorial()
-                .filter_map(|o| Some((o, *page.release_dates.get(&o.id)?)));
-            let chart = page
-                .chart
-                .iter()
-                .filter(|r| !page.release_dates.contains_key(&r.offer.id))
-                .map(|r| (&r.offer, r.released));
-            for (o, at) in dated.chain(chart) {
-                if o.id == 0
-                    || at == 0
-                    || !window.contains(&at)
-                    || self.blocked(o.id, &o.name)
-                    || excluded.apps.contains(&o.id)
-                {
-                    continue;
+            // Only the chart has passed the full-game and review filters.
+            // Preserve its ranking within each window, including the fallback.
+            for ages in [0..30 * DAY, 30 * DAY..90 * DAY] {
+                if releases.len() >= MIN_CARDS {
+                    break;
                 }
-                let key = model::recommendation_key(&o.name);
-                if key.is_empty() || !excluded.titles.insert(key) {
-                    continue;
+                for rank in &page.chart {
+                    let (o, at) = (&rank.offer, rank.released);
+                    if o.id == 0
+                        || at == 0
+                        || at > now
+                        || !ages.contains(&(now - at))
+                        || self.blocked(o.id, &o.name)
+                        || excluded.apps.contains(&o.id)
+                    {
+                        continue;
+                    }
+                    let key = model::recommendation_key(&o.name);
+                    if key.is_empty() || !excluded.titles.insert(key) {
+                        continue;
+                    }
+                    excluded.apps.insert(o.id);
+                    releases.push(Card::Release(o, at));
+                    if ages.start != 0 {
+                        title = "Новые игры за 90 дней";
+                    }
                 }
-                excluded.apps.insert(o.id);
-                releases.push((o, at));
             }
-        }
-        releases.sort_by_key(|&(_, at)| Reverse(at));
-        let recent = releases.partition_point(|&(_, at)| now - at < 30 * DAY);
-        let title = if recent >= MIN_CARDS {
-            releases.truncate(recent);
-            "Новые игры за 30 дней"
-        } else {
-            "Новые игры за 3 месяца"
-        };
-        let mut releases: Vec<_> = releases
-            .into_iter()
-            .map(|(o, at)| Card::Release(o, at))
-            .collect();
-        if friends.len() + releases.len() < MIN_CARDS {
-            return vec![];
         }
         if !friends.is_empty()
             && !releases.is_empty()
             && friends.len().min(releases.len()) < MIN_CARDS
         {
             let (cols, rows) = grid_size(friends.len() + releases.len(), w);
-            let capacity = cols * rows;
-            if friends.len() >= MIN_CARDS {
-                friends.truncate(capacity - releases.len());
+            releases.truncate((cols * rows).saturating_sub(friends.len()));
+            if !releases.is_empty() {
+                friends.extend(releases);
+                return vec![Row {
+                    title: "Игры друзей и новинки",
+                    cards: friends,
+                }];
             }
-            releases.truncate(capacity - friends.len());
-            friends.extend(releases);
-            return vec![Row {
-                title: "Игры друзей и новинки",
-                cards: friends,
-            }];
         }
         let mut result = Vec::new();
         if !friends.is_empty() {
@@ -294,31 +284,39 @@ impl Launcher {
         {
             let (cols, rows) = grid_size(row.cards.len(), w);
             let cw = (w + 16.) / cols as f32 - 16.;
-            let ph = cw * 0.52;
+            // In a short row, put the metadata beside a bounded thumbnail.
+            let compact = row.cards.len() < MIN_CARDS;
+            let image_w = if compact { (cw * 0.36).min(224.) } else { cw };
+            let ph = image_w * 0.52;
+            let height = if compact { ph } else { ph + 65. };
+            let left = if compact { image_w + 16. } else { 0. };
+            let text_w = cw - left;
+            let title_y = if compact { ph * 0.5 - 15. } else { ph + 20. };
+            let detail_y = title_y + 28.;
             y += 24.;
             d = d.child(label(0., y, w, row.title, 23., BOLD, WHITE));
             y += 36.;
             for (n, entry) in row.cards.into_iter().take(cols * rows).enumerate() {
-                let top = y + (n / cols) as f32 * (ph + 88.);
-                if top > self.scroll + h + 50. || top + ph + 65. < self.scroll {
+                let top = y + (n / cols) as f32 * (height + 23.);
+                if top > self.scroll + h + 50. || top + height < self.scroll {
                     continue;
                 }
                 let x = (n % cols) as f32 * (cw + 16.);
                 let item = entry.item();
                 let (image, action) = match item {
                     Item::Library(i, g) => (
-                        self.spotlight_thumbnail(50000 + i as u64, g, cw, ph, 13.),
-                        Cmd::Open(i, [x, top - self.scroll, cw, ph]),
+                        self.spotlight_thumbnail(50000 + i as u64, g, image_w, ph, 13.),
+                        Cmd::Open(i, [x, top - self.scroll, image_w, ph]),
                     ),
                     Item::Steam(o) => (
-                        Self::offer_banner(o, cw, ph),
+                        Self::offer_banner(o, image_w, ph),
                         Cmd::Product(studio::Product::Steam(o.id)),
                     ),
                 };
-                let mut tile = rect(x, top, cw, ph + 65.).child(image).child(label(
-                    0.,
-                    ph + 20.,
-                    cw,
+                let mut tile = rect(x, top, cw, height).child(image).child(label(
+                    left,
+                    title_y,
+                    text_w,
                     item.identity().1.to_owned(),
                     16.,
                     MED,
@@ -326,26 +324,26 @@ impl Launcher {
                 ));
                 match entry {
                     Card::Friends(_, people, live) => {
-                        let size = if cw < 210. { 23. } else { 30. };
+                        let size = if text_w < 230. { 23. } else { 30. };
                         let avatars = size * (1. + (people.len().min(3) - 1) as f32 * 0.72);
                         let text = if live == 0 {
                             format!("За неделю · {}", people.len())
                         } else if live == people.len() {
                             format!("В игре · {live}")
-                        } else if cw - avatars > 160. {
+                        } else if text_w - avatars > 160. {
                             format!("В игре {live} · за неделю {}", people.len())
                         } else {
                             format!("В игре {live} из {}", people.len())
                         };
                         tile = tile
                             .child(
-                                rect(0., ph + 48. - size / 2., avatars, size)
+                                rect(left, detail_y - size / 2., avatars, size)
                                     .child(self.stack(&people, size)),
                             )
                             .child(label(
-                                avatars + 8.,
-                                ph + 48.,
-                                cw - avatars - 8.,
+                                left + avatars + 8.,
+                                detail_y,
+                                text_w - avatars - 8.,
                                 text,
                                 13.,
                                 REG,
@@ -354,7 +352,7 @@ impl Launcher {
                     }
                     Card::Release(o, at) => {
                         let text = format!("Релиз {} · {}", network::release_label(at), o.cost);
-                        tile = tile.child(label(0., ph + 48., cw, text, 14., REG, SOFT));
+                        tile = tile.child(label(left, detail_y, text_w, text, 14., REG, SOFT));
                     }
                 }
                 d = d.child(
@@ -362,7 +360,7 @@ impl Launcher {
                         .hover(|s| s.opacity(0.82)),
                 );
             }
-            y += rows as f32 * (ph + 88.);
+            y += rows as f32 * (height + 23.);
         }
         (d, y)
     }
@@ -467,54 +465,55 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dated_releases_merge_sparse_rows_and_never_fill_with_duplicates(
+    fn ranked_releases_ignore_editorial_dates_and_keep_chart_order(
         cx: &mut gpui::TestAppContext,
     ) {
         let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
         app.update(cx, |a, _| {
             a.region = library::Region::test_market("ua");
-            a.games = vec![game(1, "Orbit")];
+            a.games = vec![game(1, "Orbit"), game(9, "Hidden")];
             a.rt.contacts.clear();
             a.rt.prefs.private.insert("steam:8".into());
+            a.rt.prefs.hidden.insert("steam:9".into());
+            let ranked = |id, name: &str, released| network::Ranked {
+                offer: offer(id, name),
+                date: String::new(),
+                released,
+            };
+            let mut free = offer(51, "Unranked free game");
+            free.cost = "Бесплатно".into();
             a.rt.shop = Some(Storefront {
                 region: a.region,
-                best: vec![offer(8, "Private")],
+                best: vec![offer(50, "Unranked bestseller")],
                 sale: vec![offer(2, "Clouds")],
-                new: vec![
-                    offer(1, "Orbit"),
-                    offer(4, "Later"),
-                    offer(5, "Undated"),
-                    offer(6, "Old"),
-                ],
-                release_dates: HashMap::from([
-                    (1, NOW - DAY),
-                    (2, NOW - 2 * DAY),
-                    (3, NOW - 60),
-                    (4, NOW + 1),
-                    (6, NOW - 100 * DAY),
-                    (8, NOW),
-                ]),
-                recommended: vec![offer(3, "Clouds Deluxe Edition")],
-                chart: vec![network::Ranked {
-                    offer: offer(2, "Clouds"),
-                    date: "".into(),
-                    released: NOW - 2 * DAY,
-                }],
+                new: vec![free, offer(52, "Unranked paid game")],
+                recommended: vec![offer(53, "Unranked recommendation")],
+                release_dates: HashMap::from([(50, NOW), (51, NOW), (52, NOW), (53, NOW), (2, NOW)]),
                 ..Default::default()
             });
             assert!(a.activity_shelves(NOW, 1000.).is_empty());
-            a.rt.shop.as_mut().unwrap().chart.push(network::Ranked {
-                offer: offer(7, "Tide"),
-                date: "".into(),
-                released: NOW - 30 * DAY,
-            });
+            a.rt.contacts = vec![friend(101, &[("steam:1", NOW)])];
+            assert_eq!(ids(&a.activity_shelves(NOW, 1000.)[0]), [1]);
+            a.rt.contacts.clear();
+            a.rt.shop.as_mut().unwrap().chart = vec![
+                ranked(8, "Private", NOW),
+                ranked(9, "Hidden", NOW),
+                ranked(6, "Old", NOW - 91 * DAY),
+                ranked(4, "Later", NOW + 1),
+                ranked(7, "Tide", NOW - 70 * DAY),
+                ranked(2, "Clouds", NOW - 20 * DAY),
+                ranked(3, "Clouds Deluxe Edition", NOW),
+                ranked(2, "Duplicate", NOW),
+                ranked(1, "Orbit", NOW - DAY),
+                ranked(11, "Moon", NOW - 30 * DAY),
+            ];
             let rows = a.activity_shelves(NOW, 1000.);
-            assert_eq!(rows[0].title, "Новые игры за 3 месяца");
-            assert_eq!(ids(&rows[0]), [1, 2, 7]);
-            a.rt.shop.as_mut().unwrap().release_dates.insert(5, NOW - 1);
+            assert_eq!(rows[0].title, "Новые игры за 90 дней");
+            assert_eq!(ids(&rows[0]), [2, 1, 7, 11]);
+            a.rt.shop.as_mut().unwrap().chart.push(ranked(5, "Peak", NOW - 1));
             let rows = a.activity_shelves(NOW, 1000.);
             assert_eq!(rows[0].title, "Новые игры за 30 дней");
-            assert_eq!(ids(&rows[0]), [5, 1, 2]);
+            assert_eq!(ids(&rows[0]), [2, 1, 5]);
             a.rt.contacts = vec![friend(101, &[("steam:1", NOW), ("steam:2", NOW - DAY)])];
             let rows = a.activity_shelves(NOW, 1000.);
             assert_eq!(rows.len(), 1);
@@ -525,12 +524,17 @@ mod tests {
                 Card::Friends(Item::Steam(_), ..)
             ));
             a.region = library::Region::test_market("de");
+            assert_eq!(ids(&a.activity_shelves(NOW, 1000.)[0]), [1]);
+            a.rt.contacts.clear();
             assert!(a.activity_shelves(NOW, 1000.).is_empty());
         });
     }
 
     #[test]
     fn activity_grids_have_only_complete_rows() {
+        assert_eq!(grid_size(1, 1200.), (1, 1));
+        assert_eq!(grid_size(2, 1200.), (2, 1));
+        assert_eq!(grid_size(2, 590.), (1, 2));
         for w in [590., 975., 1500.] {
             for len in 3..=18 {
                 let (cols, rows) = grid_size(len, w);

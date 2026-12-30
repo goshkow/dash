@@ -127,6 +127,8 @@ pub struct Transfer {
     pub done: u64,
     pub total: u64,
     pub speed: u64,
+    // Last client-wide observation, attributed only to a single active game.
+    pub(crate) steam_rate: Option<(u64, u64)>,
     // Native jobs count installed bytes separately from the received payload.
     // External snapshots only supply one counter for both rates.
     pub logical_speed: Option<u64>,
@@ -135,6 +137,17 @@ pub struct Transfer {
     pub requested: Option<std::time::Instant>,
 }
 impl Transfer {
+    pub(crate) fn steam_rate_sample(&self) -> Option<(u64, u64)> {
+        let (rate, at) = self.steam_rate?;
+        let age = now().checked_sub(at)?;
+        (matches!(self.target, Target::Steam(_)) && self.phase == Phase::Downloading
+            && self.requested.is_none() && rate > 0 && age <= 65).then_some((rate, age))
+    }
+
+    pub(crate) fn is_steam_component(&self) -> bool {
+        matches!(self.target, Target::Steam(steam::COMMON_REDISTRIBUTABLES))
+    }
+
     pub fn pending(target: Target, title: String, disk: Option<char>) -> Self {
         Self {
             target,
@@ -151,6 +164,7 @@ impl Transfer {
             done: 0,
             total: 0,
             speed: 0,
+            steam_rate: None,
             logical_speed: None,
             build: 0,
             disk,
@@ -391,21 +405,33 @@ fn steam_entry(data: &str) -> Option<Transfer> {
         total,
         done,
         speed: 0,
+        steam_rate: None,
         logical_speed: None,
     })
 }
 fn epic_entry(row: &Value) -> Option<Transfer> {
-    let app = ["artifactId", "appName", "AppName"]
+    let keys = [row, &row["appId"], &row["key"]];
+    let names = ["artifactId", "appName", "AppName"];
+    let app = names.into_iter().find_map(|field| {
+        keys.into_iter()
+            .find_map(|key| key[field].as_str().filter(|s| !s.is_empty()))
+    })?;
+    // Two catalogs can use the same artifact (for example "win"). Only
+    // join fields belonging to the very same identity in the queue or .item.
+    let target = keys
         .into_iter()
-        .find_map(|field| {
-            row[field]
-                .as_str()
-                .or_else(|| row["appId"][field].as_str())
-                .or_else(|| row["key"][field].as_str())
-        })?;
-    if app.is_empty() {
-        return None;
-    }
+        .filter(|key| names.into_iter().any(|field| key[field] == app))
+        .find_map(|key| {
+            let namespace = ["namespace", "namespaceId", "NamespaceId", "CatalogNamespace"]
+                .into_iter()
+                .find_map(|k| key[k].as_str().filter(|s| !s.is_empty()))?;
+            let item = ["itemId", "ItemId", "catalogItemId", "CatalogItemId"]
+                .into_iter()
+                .find_map(|k| key[k].as_str().filter(|s| !s.is_empty()))?;
+            (!app.contains(':') && !namespace.contains(':') && !item.contains(':'))
+                .then(|| format!("{namespace}:{item}:{app}"))
+        })
+        .unwrap_or_else(|| app.to_owned());
     let title = ["displayName", "DisplayName", "title"]
         .into_iter()
         .find_map(|f| row[f].as_str())
@@ -427,6 +453,14 @@ fn epic_entry(row: &Value) -> Option<Transfer> {
             .flatten()
             .find_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
     };
+    let update = matches!(state.as_str(), "updating" | "patching" | "updaterequired")
+        || row["isUpdate"] == true
+        || row["bIsUpdate"] == true
+        || ["operation", "type"].into_iter().any(|key| {
+            row[key]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("update"))
+        });
     // EGL may report totalBytes for the entire game alongside a small
     // network patch. Prefer a complete pair and never combine maxima from
     // different counters. Explicit zero is a valid download plan.
@@ -441,7 +475,7 @@ fn epic_entry(row: &Value) -> Option<Transfer> {
         .or_else(|| network.into_iter().find(|(_, total)| total.is_some()))
         .unwrap_or_else(|| {
             let done = network.into_iter().find_map(|(n, _)| n);
-            (done, counter("totalBytes"))
+            (done, if update { None } else { counter("totalBytes") })
         });
     let transferred = transferred.filter(|&n| size.is_none_or(|total| n <= total));
     let done = transferred.unwrap_or_default();
@@ -468,22 +502,15 @@ fn epic_entry(row: &Value) -> Option<Transfer> {
     };
     Some(Transfer {
         title: title.into(),
-        target: Target::Epic(app.into()),
+        target: Target::Epic(target),
         staged,
         payload: None,
         native_update: false,
         local_check: None,
-        external_update: matches!(state.as_str(), "updating" | "patching" | "updaterequired")
-            || row["isUpdate"] == true
-            || row["bIsUpdate"] == true
-            || ["operation", "type"].into_iter().any(|key| {
-                row[key]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("update"))
-            }),
+        external_update: update,
         external_download_complete: transferred
             .zip(size)
-            .is_some_and(|(done, total)| done == total),
+            .is_some_and(|(done, total)| total > 0 && done == total),
         scheduled_at: None,
         download_counter: transferred.is_some(),
         requested: None,
@@ -499,6 +526,7 @@ fn epic_entry(row: &Value) -> Option<Transfer> {
         done,
         total,
         speed: 0,
+        steam_rate: None,
         logical_speed: None,
     })
 }
@@ -506,6 +534,8 @@ fn epic_entry(row: &Value) -> Option<Transfer> {
 // current update's state changes. Never send status commands to the client.
 #[derive(Default)]
 struct ContentLog {
+    root: PathBuf,
+    rate: Option<(u64, u64)>,
     stamp: Option<(std::time::SystemTime, u64)>,
     states: HashMap<u32, (Phase, u64)>,
     sizes: HashMap<u32, (u64, u64)>,
@@ -515,9 +545,14 @@ impl ContentLog {
 
     fn refresh(&mut self, root: &Path) {
         use std::io::{Read, Seek, SeekFrom};
+        if self.root != root {
+            *self = Self { root: root.into(), ..Self::default() };
+        }
         let path = root.join("logs/content_log.txt");
         let Ok(meta) = path.metadata() else {
             self.states.clear();
+            self.sizes.clear();
+            self.rate = None;
             self.stamp = None;
             return;
         };
@@ -527,6 +562,8 @@ impl ContentLog {
             .is_ok_and(|age| age.as_secs() > Self::MAX_AGE)
         {
             self.states.clear();
+            self.sizes.clear();
+            self.rate = None;
             return;
         }
         if self.stamp == Some((time, meta.len())) {
@@ -543,21 +580,24 @@ impl ContentLog {
         if file.take(128 * 1024).read_to_end(&mut bytes).is_err() {
             return;
         }
+        // A patch may log hundreds of KiB of local chunk failures between
+        // two counters. Keep the recent phase on append, not after rotation.
+        if self.stamp.is_some_and(|(previous, size)| previous <= time && size < meta.len()) {
+            let oldest = now().saturating_sub(Self::MAX_AGE);
+            self.states.retain(|_, (_, at)| *at >= oldest);
+            self.sizes.retain(|id, _| self.states.contains_key(id));
+        } else {
+            self.states.clear();
+            self.sizes.clear();
+            self.rate = None;
+        }
         self.stamp = Some((time, meta.len()));
-        self.states.clear();
-        self.sizes.clear();
         self.parse(&String::from_utf8_lossy(&bytes));
     }
     fn parse(&mut self, text: &str) {
         let zone = jiff::tz::TimeZone::system();
         for line in text.lines() {
-            let Some((date, entry)) = line.split_once("] AppID ") else {
-                continue;
-            };
-            let Some((id, msg)) = entry.split_once(' ') else {
-                continue;
-            };
-            let Ok(id) = id.parse::<u32>() else { continue };
+            let Some((date, event)) = line.split_once("] ") else { continue };
             // Steam writes local wall time to the log, while file times and
             // ScheduledAutoUpdate use UTC. Other apps can keep an old log fresh.
             let at = || {
@@ -568,7 +608,26 @@ impl ContentLog {
                     .and_then(|dt| dt.timestamp().as_second().try_into().ok())
                     .unwrap_or_default()
             };
+            // Steam updates its ACF counters in batches. The content log
+            // also reports aggregate network samples between checkpoints.
+            let rate = event.strip_prefix("Current download rate: ")
+                .and_then(|v| v.strip_suffix(" Mbps"))
+                .or_else(|| {
+                    event.strip_prefix("Increasing target number of download connections to ")?
+                        .split_once("(rate was ")?.1.split_once(", now ")?.1.strip_suffix(')')
+                });
+            if let Some(rate) = rate {
+                self.rate = rate.parse::<f64>().ok()
+                    .filter(|n| n.is_finite() && *n > 0. && *n <= 1_000_000.)
+                    .map(|n| ((n * 125_000.).round() as u64, at()));
+                continue;
+            }
+            let Some((id, msg)) = event.strip_prefix("AppID ").and_then(|s| s.split_once(' ')) else {
+                continue;
+            };
+            let Ok(id) = id.parse::<u32>() else { continue };
             if msg.starts_with("update started :") {
+                self.sizes.remove(&id);
                 let total = |kind: &str| {
                     msg.split_once(kind)?
                         .1
@@ -579,7 +638,6 @@ impl ContentLog {
                         .parse::<u64>()
                         .ok()
                 };
-                self.sizes.remove(&id);
                 if let (Some(net), Some(disk)) = (total("download "), total("stage ")) {
                     self.sizes.insert(id, (net, disk));
                 }
@@ -610,6 +668,27 @@ impl ContentLog {
             }
         }
     }
+    fn apply_rate(&self, rows: &mut [Transfer], stamp: u64) {
+        let Some((speed, at)) = self.rate else { return };
+        if !stamp.checked_sub(at).is_some_and(|age| age <= 65) {
+            return;
+        }
+        let mut active = rows.iter_mut().filter(|row| matches!(row.target, Target::Steam(_))
+            && !row.is_steam_component() && row.phase == Phase::Downloading);
+        let Some(row) = active.next() else { return };
+        if active.next().is_some() { return; }
+        let Target::Steam(id) = row.target else { return };
+        if self.states.get(&id).is_some_and(|&(state, started)| state == Phase::Downloading && started <= at)
+            && !self.states.iter().any(|(&other, &(phase, started))| {
+                other != id && phase == Phase::Downloading
+                    && stamp.saturating_sub(started) <= Self::MAX_AGE
+                    && (other != steam::COMMON_REDISTRIBUTABLES || self.sizes.get(&other).is_some_and(|v| v.0 > 0))
+            })
+        {
+            row.steam_rate = Some((speed, at));
+        }
+    }
+
     fn apply(&self, t: &mut Transfer, since: u64) {
         let Target::Steam(id) = t.target else { return };
         if t.phase == Phase::Paused {
@@ -666,7 +745,9 @@ pub struct Tracker {
 }
 #[cfg(any(test, feature = "previews"))]
 pub fn snapshot(s: &Sources) -> Vec<Transfer> {
-    Tracker::default().snapshot(s)
+    let mut rows = Tracker::default().snapshot(s);
+    rows.retain(|row| !row.is_steam_component());
+    rows
 }
 impl Tracker {
     pub fn snapshot(&mut self, s: &Sources) -> Vec<Transfer> {
@@ -729,7 +810,11 @@ impl Tracker {
         // pending transfer, but only probe IDs with a candidate transfer.
         let live = !interested.is_empty() && client(&s.steam);
         if live {
-            self.content.refresh(&s.steam);
+            #[cfg(not(any(test, feature = "previews")))]
+            let active = native::steam_client::download_log_root();
+            #[cfg(any(test, feature = "previews"))]
+            let active: Option<PathBuf> = None;
+            self.content.refresh(active.as_deref().unwrap_or(&s.steam));
         }
         let oldest_event = now().saturating_sub(ContentLog::MAX_AGE);
         let mut candidates: Vec<_> = self
@@ -778,12 +863,12 @@ impl Tracker {
                 // Consult it outside the ACF cache and after live log events:
                 // a running transfer always wins over a stale update offer.
                 if current.phase == Phase::Update
-                    && current.build != 0
                     && registry
                         .zip(row.copy.directory.as_deref())
                         .is_some_and(|(root, dir)| {
-                            crate::install::Record::published_steam_build(root, row.id, dir)
-                                .is_some_and(|installed| current.build <= installed)
+                            crate::install::Record::supersedes_steam_offer(
+                                root, row.id, dir, current.build,
+                            )
                         })
                 {
                     continue;
@@ -825,6 +910,9 @@ impl Tracker {
         }
         merge(&mut out);
         let stamp = now();
+        if live {
+            self.content.apply_rate(&mut out, stamp);
+        }
         for t in &mut out {
             // Expiry changes equality and invalidates the displayed row even
             // if Steam did not rewrite the cached manifest at the deadline.
@@ -1021,6 +1109,24 @@ mod tests {
     }
 
     #[test]
+    fn epic_update_without_network_size_does_not_use_install_size_or_finish_at_zero() {
+        let mut v = serde_json::json!({
+            "artifactId":"test", "state":"updating",
+            "totalBytes":100_000_000_000u64, "bytesDownloaded":250
+        });
+        let unknown = epic_entry(&v).unwrap();
+        assert_eq!(unknown.display_counts(), (250, 0));
+        assert_eq!((unknown.progress(), unknown.eta()), (None, None));
+        v["state"] = "downloading".into();
+        v["operation"] = "update".into();
+        v["bytesDownloaded"] = 0.into();
+        v["bytesToDownload"] = 0.into();
+        assert!(!epic_entry(&v).unwrap().applying_changes());
+        v["state"] = "installing".into();
+        assert!(epic_entry(&v).unwrap().applying_changes());
+    }
+
+    #[test]
     fn epic_empty_and_stale_patch_counters_never_become_the_game_size() {
         let mut v = serde_json::json!({
             "artifactId": "test", "state": "downloading",
@@ -1037,6 +1143,24 @@ mod tests {
             assert_eq!(patch.display_counts(), (0, 1_000_000_000));
             assert!(patch.progress().is_none());
         }
+    }
+
+    #[test]
+    fn epic_queue_never_combines_full_keys_from_different_catalogs() {
+        let queue = serde_json::json!({
+            "state":"updating", "appId":{"namespaceId":"first","itemId":"base","artifactId":"win"}
+        });
+        let item = serde_json::json!({
+            "CatalogNamespace":"second", "CatalogItemId":"base", "AppName":"win",
+            "bIsIncompleteInstall":true
+        });
+        let mut rows = vec![epic_entry(&queue).unwrap(), epic_entry(&item).unwrap()];
+        merge(&mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target, Target::Epic("first:base:win".into()));
+        assert_eq!(rows[1].target, Target::Epic("second:base:win".into()));
+        assert!(!rows[0].matches(&rows[1].target));
+        assert!(rows[0].matches(&Target::Epic("win".into())));
     }
 
     #[test]
@@ -1097,6 +1221,30 @@ mod live_state_tests {
         current.sample(&stale, 1.);
         assert_eq!((current.speed, current.eta()), (0, None));
         assert_eq!(percent(current.progress().unwrap()), ">99,9%");
+    }
+
+    #[test]
+    fn client_rate_requires_a_single_active_game_and_a_fresh_sample() {
+        let mut log = ContentLog::default();
+        log.parse("[2026-12-30 12:11:50] AppID 252490 App update changed : Running Update,Downloading,Staging,\n\
+                   [2026-12-30 12:11:57] Increasing target number of download connections to 4 (rate was 129.023, now 211.894)");
+        assert_eq!(log.rate.unwrap().0, 26_486_750);
+        log.parse("[2026-12-30 12:12:35] Current download rate: 231.366 Mbps");
+        let at = log.rate.unwrap().1;
+        let mut row = Transfer::pending(Target::Steam(252490), "Rust".into(), Some('D'));
+        row.phase = Phase::Downloading;
+        row.requested = None;
+        row.done = 78_409_120;
+        let mut rows = [row.clone(), row];
+        log.apply_rate(&mut rows, at);
+        assert!(rows[0].steam_rate.is_none());
+        log.apply_rate(&mut rows[..1], at + 66);
+        assert!(rows[0].steam_rate.is_none());
+        log.apply_rate(&mut rows[..1], at + 1);
+        assert_eq!(rows[0].steam_rate, Some((28_920_750, at)));
+        assert_eq!(rows[0].done, 78_409_120);
+        log.parse("[2026-12-30 12:12:38] Current download rate: 0.000 Mbps");
+        assert_eq!(log.rate, None);
     }
 
     #[test]
@@ -1351,6 +1499,46 @@ mod live_state_tests {
         assert_eq!(rows(true)[0].phase, Phase::Verifying);
         fs::remove_file(path).unwrap();
         assert_eq!(rows(false)[0].phase, Phase::Update);
+    }
+
+    #[test]
+    fn removed_steam_copy_hides_only_its_stale_patch_until_reinstalled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, root, mut record) = rust_update(tmp.path());
+        let dir = s.steam.join("steamapps/common/Rust");
+        let exe = dir.join("Rust.exe");
+        let acf = s.steam.join("steamapps/appmanifest_252490.acf");
+        let path = root.join("steam-252490.json");
+        let journal = root.join("steam-252490.txn");
+        let mut tracker = Tracker::default();
+        let mut rows = |live| tracker.snapshot_at(&s, |_| live, Some(&root));
+        assert_eq!(rows(false)[0].phase, Phase::Update);
+        fs::write(dir.join("mod.dll"), b"mod").unwrap();
+        fs::remove_file(&exe).unwrap();
+        record["removed"] = serde_json::json!(true);
+        record["index"] = serde_json::json!("");
+        let mut other = record.clone();
+        other["directory"] = serde_json::json!(tmp.path().join("another-copy"));
+        fs::write(&path, other.to_string()).unwrap();
+        assert_eq!(rows(false)[0].phase, Phase::Update);
+        fs::write(&path, record.to_string()).unwrap();
+        fs::write(&journal, b"pending").unwrap();
+        assert_eq!(rows(false)[0].phase, Phase::Update);
+        fs::remove_file(journal).unwrap();
+        assert!(rows(false).is_empty());
+        assert!(rows(true).is_empty());
+
+        // A missing target build cannot resurrect an uninstalled game.
+        let text = fs::read_to_string(&acf).unwrap().replace("27680431", "0");
+        fs::write(&acf, &text).unwrap();
+        assert!(rows(false).is_empty());
+        fs::write(&exe, b"reinstalled").unwrap();
+        assert_eq!(rows(false)[0].phase, Phase::Update);
+
+        // Steam can start reinstalling before the executable appears.
+        fs::remove_file(exe).unwrap();
+        fs::write(&acf, text.replace("\"StateFlags\" \"6\"", "\"StateFlags\" \"131078\"")).unwrap();
+        assert_eq!(rows(true)[0].phase, Phase::Downloading);
     }
 
     #[test]

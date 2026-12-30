@@ -121,7 +121,7 @@ pub(crate) const TIMEOUT: &str = "Встроенный Steam не успел п�
 const WRONG_USER: &str = "Активный аккаунт Steam не совпадает с владельцем игры.";
 const UNAVAILABLE: &str = "Модуль Steam недоступен. Установите его в настройках DASH.";
 const EXTERNAL: &str = "Не удалось дождаться готовности Steam. Повторите запуск игры.";
-pub(crate) const LOGIN_REQUIRED: &str = "Steam не подтвердил сохранённый вход для владельца игры.";
+pub(crate) const LOGIN_REQUIRED: &str = "Не удалось подготовить сохранённый вход владельца игры. Проверьте подключение аккаунта в DASH.";
 pub(crate) const LOGIN_REJECTED: &str =
     "Steam не смог продолжить сохранённый вход. Аккаунт в DASH по-прежнему подключён.";
 pub(crate) const LOGIN_DELAYED: &str = "Steam не завершил вход вовремя. Повторите запуск игры.";
@@ -129,7 +129,7 @@ pub(crate) const UPDATE_DELAYED: &str =
     "Обновление Steam заняло больше времени, чем ожидалось. Повторите запуск игры позже.";
 const FAILED: &str = "Не удалось передать запуск игры в Steam. Проверьте клиент.";
 const CHANGED: &str = "Клиент Steam перезапущен или закрыт. Повторите запуск.";
-const CACHE_BUSY: &str = "Закройте Steam перед очисткой кеша.";
+const CACHE_BUSY: &str = "Модуль Steam занят. Повторите очистку после завершения его работы.";
 const CACHE_FAILED: &str = "Не удалось очистить кеш Steam. Проверьте доступ к папке клиента.";
 const ACTIVE: &str = r"Software\Valve\Steam\ActiveProcess";
 
@@ -154,6 +154,7 @@ pub(crate) const NO_OVERLAY_ENV: &[(&str, &str)] = &[
 pub(crate) enum ReadyState {
     Waiting,
     Updating,
+    LoadingLibrary,
     Ready,
 }
 
@@ -272,6 +273,14 @@ fn writer_in_snapshot(pid: u32, only_root: Option<&Path>) -> Option<bool> {
     other_writer(pid, only_root, 0)
 }
 
+fn writer_may_use_root(root: &Path, image: Option<&Path>) -> bool {
+    use super::activity_index::normalized;
+    let Some(directory) = image.and_then(Path::parent).and_then(normalized) else {
+        return true;
+    };
+    normalized(root).is_none_or(|target| target == directory)
+}
+
 fn other_writer(pid: u32, only_root: Option<&Path>, exclude: u32) -> Option<bool> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
@@ -304,13 +313,8 @@ fn other_writer(pid: u32, only_root: Option<&Path>, exclude: u32) -> Option<bool
                     }))
                 {
                     let may_use_root = only_root.is_none_or(|root| {
-                        process_image_path(entry.th32ProcessID).is_none_or(|p| {
-                            let parent = Path::new(&p).parent();
-                            parent.is_none_or(|d| {
-                                d.to_string_lossy().to_lowercase()
-                                    == root.to_string_lossy().to_lowercase()
-                            })
-                        })
+                        let image = process_image_path(entry.th32ProcessID);
+                        writer_may_use_root(root, image.as_deref().map(Path::new))
                     });
                     if may_use_root {
                         found = Some(true);
@@ -334,10 +338,20 @@ fn may_write(before: u32, after: u32, snapshot: Option<bool>) -> bool {
     before != after || snapshot != Some(false)
 }
 
-// Package preparation touches only the private runtime. The stricter
-// all-client exclusion still applies to game files and starting Steam.
+// Package preparation and cache cleanup touch only the private runtime. The stricter
+// all-client exclusion still applies to starting Steam.
 pub(crate) fn runtime_busy(root: &Path) -> bool {
     !super::steam_runtime::is_managed_root(root) || writer_in_snapshot(0, Some(root)) != Some(false)
+}
+
+// The library may have been scanned before the embedded client started.
+// Always read progress from the instance actually serving this session.
+#[cfg(not(any(test, feature = "previews")))]
+pub(crate) fn download_log_root() -> Option<PathBuf> {
+    let pid = number(ACTIVE, "pid");
+    let root = super::steam_runtime::managed_root();
+    (pid != 0 && running(pid, &root.join("steam.exe")) && number(ACTIVE, "pid") == pid)
+        .then_some(root)
 }
 
 pub(crate) fn downloads_may_run(root: &Path) -> bool {
@@ -349,9 +363,60 @@ pub(crate) fn downloads_may_run(root: &Path) -> bool {
     may_write(pid, number(ACTIVE, "pid"), snapshot)
 }
 
+// Windows can reuse the last Steam PID for an unrelated process. Ignore
+// it only after identifying that process and checking again for Steam.
+#[cfg(any(test, not(feature = "previews")))]
+fn game_writer_candidate(
+    pid: u32,
+    snapshot: impl Fn(u32) -> Option<bool>,
+    image: impl FnOnce(u32) -> Option<String>,
+    current: impl FnOnce() -> u32,
+) -> Option<u32> {
+    if !snapshot(pid)? {
+        return (current() == pid).then_some(0);
+    }
+    let path = PathBuf::from(image(pid)?);
+    if pid == 0 || !path.is_absolute() {
+        return None;
+    }
+    let name = path.file_name()?;
+    if name.eq_ignore_ascii_case("steam.exe") {
+        return Some(pid);
+    }
+    if name.eq_ignore_ascii_case("steamcmd.exe") || snapshot(0)? {
+        return None;
+    }
+    (current() == pid).then_some(0)
+}
+
+// For game files only. Zero means no Steam writer, None means we could
+// not identify one stable client or it is using this specific game.
+#[cfg(any(test, not(feature = "previews")))]
+pub(crate) fn game_writer(app: u32) -> Option<u32> {
+    let pid = game_writer_candidate(
+        number(ACTIVE, "pid"),
+        |pid| writer_in_snapshot(pid, None),
+        process_image_path,
+        || number(ACTIVE, "pid"),
+    )?;
+    if pid == 0 {
+        return Some(0);
+    }
+    let key = format!(r"Software\Valve\Steam\Apps\{app}");
+    if other_writer(0, None, pid)?
+        || number(r"Software\Valve\Steam", "RunningAppID") == app
+        || !quiet::explicitly_zero(&key, "Running")
+        || !quiet::explicitly_zero(&key, "Updating")
+        || number(ACTIVE, "pid") != pid
+    {
+        return None;
+    }
+    Some(pid)
+}
+
 // Windows may have recycled a closed Steam client's ActiveProcess PID.
 // For launch, count all steam.exe and steamcmd.exe entries, even if Windows
-// denies access to their paths. Keep the stricter PID lock for file writes.
+// denies access to their paths. File writes also check the registered image.
 fn launch_busy() -> bool {
     let before = number(ACTIVE, "pid");
     let clients = writer_in_snapshot(0, None);
@@ -1004,7 +1069,9 @@ fn execute_plan(plan: ShutdownPlan) -> bool {
             return requested;
         }
         super::steam_audio::stop_muting(true);
-        isolation::restore_managed_registry();
+        // The shutdown relay may outlive the main PID for a few frames.
+        // Retry briefly, always deferring to a live Steam process.
+        isolation::restore_on_exit();
     }
     if plan.close_desktop {
         close_retained_desktop();
@@ -1173,7 +1240,7 @@ pub(crate) fn clear_steam_cache() -> Result<u64, &'static str> {
     if !super::steam_runtime::owns_installation(&root) {
         return Err(CACHE_FAILED);
     }
-    if downloads_may_run(&root) {
+    if runtime_busy(&root) {
         return Err(CACHE_BUSY);
     }
     clear_steam_cache_in(&root)
@@ -1654,9 +1721,16 @@ impl Client {
             return self.wait_for_restart(Instant::now(), pid);
         }
         match status {
-            State::Ready => self.attach_ready(
-                pid, Instant::now(), desktop::on_dash_desktop, live::after_update,
-            ),
+            State::Ready => {
+                let now = Instant::now();
+                let root = self.exe.parent().expect("Steam root");
+                if self.started_by_dash && self.login.as_mut().is_some_and(|p| {
+                    !p.library_ready(root, pid, now)
+                }) {
+                    return Ok(ReadyState::LoadingLibrary);
+                }
+                self.attach_ready(pid, now, desktop::on_dash_desktop, live::after_update)
+            }
             State::DifferentUser => {
                 if self.private_install && self.spawned_pid == Some(pid) && shutdown_idle_owned_steam() {
                     self.connection = Connection::Required;
@@ -2137,6 +2211,33 @@ mod tests {
     }
 
     #[test]
+    fn game_writer_rechecks_steam_before_ignoring_a_recycled_pid() {
+        let candidate = |path: Option<&str>, clients: Option<bool>, current| {
+            game_writer_candidate(
+                371,
+                |pid| match pid {
+                    371 => Some(true),
+                    0 => clients,
+                    _ => unreachable!(),
+                },
+                |_| path.map(str::to_owned),
+                || current,
+            )
+        };
+        let unrelated = Some(r"C:\Windows\notepad.exe");
+        assert_eq!(candidate(unrelated, Some(false), 371), Some(0));
+        assert_eq!(candidate(unrelated, Some(true), 371), None);
+        assert_eq!(candidate(unrelated, None, 371), None);
+        assert_eq!(candidate(unrelated, Some(false), 372), None);
+        assert_eq!(candidate(None, Some(false), 371), None);
+        assert_eq!(candidate(Some("notepad.exe"), Some(false), 371), None);
+        let cmd = Some(r"C:\Tools\STEAMCMD.EXE");
+        let steam = Some(r"C:\Steam\Steam.exe");
+        assert_eq!(candidate(cmd, Some(false), 371), None);
+        assert_eq!(candidate(steam, Some(true), 371), Some(371));
+    }
+
+    #[test]
     fn startup_exit_needs_consecutive_empty_snapshots_and_never_relaunches() {
         let start = Instant::now();
         for hidden in [true, false] {
@@ -2591,6 +2692,18 @@ mod tests {
         assert!(launch_permit().now_or_never().is_none());
         drop(old);
         assert!(launch_permit().now_or_never().is_some());
+    }
+
+    #[test]
+    fn private_runtime_cache_ignores_only_identifiably_separate_writers() {
+        let root = Path::new(r"D:\DASH\steam-runtime");
+        let busy = |image: &str| writer_may_use_root(root, Some(Path::new(image)));
+        assert!(busy("d:/dash/steam-runtime/steam.exe"));
+        assert!(busy(r"\\?\D:\Dash\Steam-Runtime\steamcmd.exe"));
+        assert!(busy("steam.exe"));
+        assert!(writer_may_use_root(root, None));
+        assert!(!busy(r"D:\Steam\steam.exe"));
+        assert!(!busy(r"D:\DASH\steam-runtime-repair\steam.exe"));
     }
 
     #[test]

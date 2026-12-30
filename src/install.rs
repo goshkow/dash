@@ -59,7 +59,7 @@ const PATH_ERROR: &str = "Недопустимый путь в данных иг
 const DISK_ERROR: &str = "Проверьте доступ и свободное место на диске";
 const STOP: &str = "Загрузка приостановлена";
 const NO_ENTRY: &str = "Для этой версии игры не найден поддерживаемый запуск Windows";
-const BUSY: &str = "Закройте игру и дождитесь завершения других загрузок";
+const BUSY: &str = "Файлы этой игры заняты. Повторите операцию, когда они освободятся.";
 pub(crate) const UPDATE_INTERVAL: Duration = Duration::from_secs(1800);
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -155,15 +155,18 @@ impl Record {
         .then_some(row)
     }
 
-    // Only a completed DASH publication for this exact Steam copy can
-    // supersede an ACF update. Imported manifests have no transaction/index.
-    // Inspect the launch path and index metadata without reading game files.
-    pub(crate) fn published_steam_build(root: &Path, app: u32, dir: &Path) -> Option<u64> {
+    // A completed removal can leave saves, mods and Steam's ACF behind.
+    // Match the exact copy and recheck the executable on every snapshot.
+    pub(crate) fn supersedes_steam_offer(root: &Path, app: u32, dir: &Path, offer: u64) -> bool {
+        Self::steam_publication(root, app, dir).is_some_and(|row| {
+            row.removed || (offer != 0 && row.version.parse::<u64>().is_ok_and(|v| v >= offer))
+        })
+    }
+
+    fn steam_publication(root: &Path, app: u32, dir: &Path) -> Option<Self> {
         let target = Target::Steam(app);
         let row = transaction::record(root, &target).ok()??;
         if row.directory != dir
-            || row.removed
-            || row.retained_exe.is_some()
             || row.transaction.is_empty()
             || row.transaction.len() > 64
             || !row
@@ -173,15 +176,28 @@ impl Record {
         {
             return None;
         }
-        let build = row.version.parse::<u64>().ok().filter(|n| *n > 0)?;
+        transaction::ready_at(root, &target).ok()?;
+        if row.removed {
+            row.entry.validate().ok()?;
+            return (row.index.is_empty() && row.still_removed()).then_some(row);
+        }
+        if row.retained_exe.is_some() {
+            return None;
+        }
+        // Only a published DASH index can supersede an installed copy.
         let index = storage::index_path(&row).ok()?;
         let meta = fs::symlink_metadata(root.join(index.file_name()?)).ok()?;
         if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || meta.len() == 0 {
             return None;
         }
         row.entry.resolve(dir)?;
-        transaction::ready_at(root, &target).ok()?;
-        Some(build)
+        Some(row)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_steam_build(root: &Path, app: u32, dir: &Path) -> Option<u64> {
+        let row = Self::steam_publication(root, app, dir).filter(|r| !r.removed)?;
+        row.version.parse::<u64>().ok().filter(|n| *n > 0)
     }
 }
 mod import_paths;
@@ -429,6 +445,7 @@ impl Launcher {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
     Install(Option<char>),
+    Verify,
     Repair(u64),
     Components,
 }
@@ -445,6 +462,7 @@ pub struct Queue {
     restored: std::collections::HashSet<u64>,
     running: bool,
     external: Vec<Target>,
+    pub(crate) steam_component_active: bool,
     updates: Vec<Transfer>,
     known: Vec<Target>,
     checked: Option<Instant>,
@@ -465,8 +483,31 @@ struct Job {
     operation: Operation,
     resume: bool,
     run_now: bool,
+    // Explicit, in-memory permission for this download during the current game.
+    // Never serialized into a receipt or inherited by another job.
+    play_during_session: bool,
     background: Option<automatic::Offer>,
 }
+impl Job {
+    fn allow_manual_resume(&mut self, hold: schedule::Hold) {
+        let install = self.operation == Operation::Install;
+        self.play_during_session = install && hold.playing;
+        self.run_now = install && hold.outside;
+    }
+
+    fn clear_manual_resume(&mut self) {
+        self.play_during_session = false;
+        self.run_now = false;
+    }
+
+    fn cleanup_cancelled_download(&self) {
+        // Storage jobs do not own an interrupted download at the source.
+        if self.operation == Operation::Install {
+            cleanup_cancelled_stage(&self.row.target, &self.dir, true);
+        }
+    }
+}
+
 struct Progress {
     grants: std::sync::Mutex<grants::Grants>,
     stop: Arc<AtomicBool>,
@@ -673,6 +714,7 @@ impl Queue {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
         });
     }
@@ -711,6 +753,19 @@ impl Queue {
                 job.stop.store(true, Ordering::Release);
             }
         }
+        // Keep shared Steamworks writes in the external lock set and the
+        // restart guard, but never project them as a game or count their size.
+        self.steam_component_active = false;
+        rows.retain(|row| {
+            if !row.is_steam_component() {
+                return true;
+            }
+            self.steam_component_active |= matches!(
+                row.phase,
+                Phase::Waiting | Phase::Downloading | Phase::Staging | Phase::Verifying
+            );
+            false
+        });
         self.overlay(rows);
     }
     fn overlay(&self, rows: &mut Vec<Transfer>) {
@@ -737,6 +792,7 @@ struct Install {
     title: String,
     automatic: bool,
     steam_floor: Option<u64>,
+    verify_files: bool,
     background: Option<automatic::Offer>,
     dir: PathBuf,
     stage: PathBuf,
@@ -758,6 +814,7 @@ impl Install {
             title: String::new(),
             automatic: false,
             steam_floor: None,
+            verify_files: false,
             background: None,
             dir,
             stage,
@@ -1191,7 +1248,7 @@ impl Launcher {
     ) {
         let disk = match request {
             Request::Install(disk) => disk,
-            Request::Repair(_) => None,
+            Request::Repair(_) | Request::Verify => None,
             Request::Components if self.can_change_components(i, slot) => None,
             Request::Components => {
                 self.rt.accounts.chosen = None;
@@ -1202,10 +1259,6 @@ impl Launcher {
         let change = request == Request::Components;
         let Some(g) = self.games.get(i) else { return };
         if self.hidden(g) {
-            return;
-        }
-        if self.game_in_use(g) || self.rt.starting.contains(&g.uid) {
-            self.notice("Сначала закройте игру");
             return;
         }
         let Some(source) = g.sources.get(slot) else {
@@ -1238,20 +1291,6 @@ impl Launcher {
             self.notice("Папка игры пересекается с другой установкой. Проверка отменена.");
             return;
         }
-        let Some(owner) = self.rt.preferred_owner(&target) else {
-            if self.rt.owners(&target).is_empty() {
-                self.request_library_access(&target, cx);
-                return;
-            }
-            self.rt.accounts.pending_install = Some((request, source.clone()));
-            self.popup = D::Owners(i);
-            return;
-        };
-        if repair && !self.repair_owner_ready(&target, owner) {
-            self.rt.accounts.chosen = None;
-            self.notice("Подключите аккаунт владельца игры и повторите проверку.");
-            return;
-        }
         let (directory, free) = if source.dir.is_absolute() {
             let free = if change {
                 let Some((_, free)) = crate::native::capacity(library::drive(&source.dir)) else {
@@ -1274,6 +1313,25 @@ impl Launcher {
             };
             (root.join(key(&target)), *available)
         };
+        if self.game_files_in_use(g, &target, &directory) {
+            self.rt.accounts.chosen = None;
+            self.notice("Сначала закройте игру");
+            return;
+        }
+        let Some(owner) = self.rt.preferred_owner(&target) else {
+            if self.rt.owners(&target).is_empty() {
+                self.request_library_access(&target, cx);
+                return;
+            }
+            self.rt.accounts.pending_install = Some((request, source.clone()));
+            self.popup = D::Owners(i);
+            return;
+        };
+        if repair && !self.repair_owner_ready(&target, owner) {
+            self.rt.accounts.chosen = None;
+            self.notice("Подключите аккаунт владельца игры и повторите проверку.");
+            return;
+        }
         if self
             .rt
             .transfers
@@ -1305,11 +1363,15 @@ impl Launcher {
                 return;
             }
         }
+        if request == Request::Verify && fresh {
+            self.notice("Папка игры изменилась. Выберите игру ещё раз.");
+            return;
+        }
         if self.check_agreements(
             i,
             slot,
             owner,
-            crate::agreements::Operation::Install(disk),
+            crate::agreements::Operation::Install(request),
             cx,
         ) {
             return;
@@ -1329,15 +1391,17 @@ impl Launcher {
                 self.notice("Войдите в аккаунт владельца игры");
                 return;
             };
-            match resume::Receipt::manual(
+            match resume::Receipt::start(
                 &registry(),
                 &identity,
                 &row.target,
                 &directory,
                 fresh,
+                None,
                 self.requested_version(&row.target, &directory, owner)
                     .as_deref(),
                 choice,
+                request == Request::Verify || repair,
             ) {
                 Ok(receipt) => Some(receipt),
                 Err(message) => {
@@ -1365,6 +1429,7 @@ impl Launcher {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
         });
         self.popup = D::None;
@@ -1440,11 +1505,14 @@ impl Launcher {
                 self.save();
             }
         }
+        // The game can start or stop between tracker ticks and the click.
+        let hold = self.hold();
         let q = &mut self.rt.installs;
         let mut saved = true;
         if q.running && index == 0 {
             q.jobs[0].cancel = cancel;
             q.jobs[0].resume = false;
+            q.jobs[0].clear_manual_resume();
             if cancel {
                 q.jobs[0].forget_receipt();
             } else {
@@ -1452,8 +1520,7 @@ impl Launcher {
             }
         } else if cancel {
             let mut removed = q.jobs.remove(index);
-            let remove_empty = removed.operation == Operation::Install;
-            cleanup_cancelled_stage(&removed.row.target, &removed.dir, remove_empty);
+            removed.cleanup_cancelled_download();
             removed.forget_receipt();
             self.rt.transfers.retain(|t| !t.matches(target));
         } else {
@@ -1463,8 +1530,7 @@ impl Launcher {
                 r.terms_checked = true;
             }
             saved = j.remember_pause(false, Some(q.priority()));
-            // The queue's explicit “Сейчас” applies only to this job and this break.
-            j.run_now = q.hold.outside && j.operation == Operation::Install;
+            j.allow_manual_resume(hold);
             j.row.phase = Phase::Queued;
             j.resume = false;
             j.stop = Arc::default();
@@ -1480,7 +1546,6 @@ impl Launcher {
         }
         if !saved {
             self.rt.transfer_msg = resume::SAVE_ERROR.into();
-            self.notice(resume::SAVE_ERROR);
         }
         self.publish_jobs(cx);
         self.run_queue(cx);
@@ -1588,7 +1653,7 @@ impl Launcher {
         let progress = Arc::new(Progress {
             grants: Default::default(),
             stop: j.stop.clone(),
-            total: j.row.total.into(),
+            total: if matches!(operation, Operation::Remove { .. }) { 0 } else { j.row.total }.into(),
             done: 0.into(),
             download_bytes: Default::default(),
             downloaded: 0.into(),
@@ -1611,15 +1676,13 @@ impl Launcher {
         q.activity = Sample::start(Instant::now());
         q.active_progress = Some(progress.clone());
         let busy = external
+            || !operation.matches_profile(self.rt.profile_key, self.rt.selected_profile_key())
             || !self.games.iter().any(|g| {
-                !self.game_in_use(g)
-                    && !self.rt.starting.contains(&g.uid)
-                    && g.sources.iter().any(|s| {
-                        s.target == target
-                            && (s.dir == dir
-                                || (operation == Operation::Install
-                                    && s.dir.as_os_str().is_empty()))
-                    })
+                g.sources.iter().any(|s| {
+                    s.target == target
+                        && (s.dir == dir
+                            || (operation == Operation::Install && s.dir.as_os_str().is_empty()))
+                }) && !self.game_files_in_use(g, &target, &dir)
             });
         self.publish_jobs(cx);
         let source = self.provider(&target, owner);
@@ -1653,6 +1716,7 @@ impl Launcher {
                 let mut install = Install::new(target, dir, progress)?;
                 install.title = title;
                 install.steam_floor = receipt.as_ref().and_then(|r| r.steam_floor);
+                install.verify_files = receipt.as_ref().is_some_and(|r| r.verify_files);
                 install.automatic = receipt.as_ref().is_some_and(|state| state.automatic);
                 install.background = background;
                 rt.block_on(install.progress.interruptible(async {
@@ -1708,21 +1772,13 @@ impl Launcher {
                                 if !job.cancel {
                                     app.finish_native_transfer(&job, &meter, completed, cx);
                                 } else {
-                                    cleanup_cancelled_stage(
-                                        &job.row.target,
-                                        &job.dir,
-                                        job.operation == Operation::Install,
-                                    );
+                                    job.cleanup_cancelled_download();
                                 }
                                 job.forget_receipt();
                                 app.rt.revision += 1;
                                 app.sync_account(cx);
                             } else if job.cancel {
-                                cleanup_cancelled_stage(
-                                    &job.row.target,
-                                    &job.dir,
-                                    job.operation == Operation::Install,
-                                );
+                                job.cleanup_cancelled_download();
                                 job.forget_receipt();
                             } else if !job.cancel {
                                 job.row.total = meter.total.load(Ordering::Relaxed);
@@ -1739,22 +1795,20 @@ impl Launcher {
                                 job.resume = false;
                                 job.row.speed = 0;
                                 job.row.logical_speed = Some(0);
+                                let title = &job.row.title;
                                 let message = result.unwrap_err();
                                 if message != STOP {
                                     crate::native::log(message);
                                     app.rt.transfer_msg = if saved {
-                                        message.into()
+                                        format!("{title} · {message}")
                                     } else {
-                                        format!("{message}. {}", resume::SAVE_ERROR)
+                                        format!("{title} · {message}. {}", resume::SAVE_ERROR)
                                     };
-                                    if job.background.is_none() {
-                                        app.notice(message);
-                                    }
                                 } else if !saved {
                                     app.rt.transfer_msg = resume::SAVE_ERROR.into();
                                 }
                                 if job.row.phase == Phase::Paused {
-                                    job.run_now = false;
+                                    job.clear_manual_resume();
                                 }
                                 let q = &mut app.rt.installs;
                                 if q.hold.blocks(&job) && job.row.phase == Phase::Queued {
@@ -2038,6 +2092,7 @@ mod tests {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
         };
         let mut q = Queue {
@@ -2062,6 +2117,27 @@ mod tests {
         assert_eq!(q.jobs[1].owner, 20);
     }
     #[test]
+    fn shared_steam_components_do_not_displace_or_count_as_games() {
+        let mut q = Queue::default();
+        let mut component = Transfer::pending(Target::Steam(228980), "Shared".into(), Some('C'));
+        let mut rust = Transfer::pending(Target::Steam(252490), "Rust".into(), Some('D'));
+        rust.phase = Phase::Downloading;
+        rust.total = 148345344;
+        let epic = Transfer::pending(Target::Epic("228980".into()), "Shared".into(), None);
+        for phase in [Phase::Waiting, Phase::Downloading, Phase::Verifying, Phase::Staging, Phase::Paused] {
+            component.phase = phase;
+            let mut rows = vec![component.clone(), rust.clone(), epic.clone()];
+            q.merge(&mut rows);
+            assert!(q.external.contains(&component.target));
+            assert_eq!(q.steam_component_active, phase != Phase::Paused);
+            assert_eq!(rows, [rust.clone(), epic.clone()]);
+        }
+        component.phase = Phase::Update;
+        let mut rows = vec![component];
+        q.merge(&mut rows);
+        assert!(rows.is_empty() && q.external.is_empty() && !q.steam_component_active);
+    }
+    #[test]
     fn newly_detected_external_writer_stops_the_queued_install() {
         let mut row = Transfer::pending(Target::Steam(7), "Game".into(), Some('C'));
         row.phase = Phase::Downloading;
@@ -2077,6 +2153,7 @@ mod tests {
             operation: Operation::Install,
             resume: false,
             run_now: false,
+            play_during_session: false,
             background: None,
         });
         q.overlay(&mut vec![]);
@@ -2136,6 +2213,21 @@ impl Queue {
         }
         self.restored.remove(&old_slot);
         self.restored.remove(&new_slot);
+    }
+
+    pub(crate) fn stop_other_profile_removals(&mut self, profile: u64) {
+        let mut active = self.running;
+        self.jobs.retain_mut(|j| {
+            let running = std::mem::take(&mut active);
+            if j.operation.matches_profile(profile, profile) {
+                return true;
+            }
+            if running {
+                j.cancel = true;
+                j.stop.store(true, Ordering::Release);
+            }
+            running
+        });
     }
 
     pub fn stop_owner(&mut self, slot: u64) {

@@ -19,7 +19,18 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn open_executable(exe: &Path) -> Option<File> {
-    if !exe.file_name()?.to_str()?.eq_ignore_ascii_case("steam.exe")
+    open_image(exe, "steam.exe")
+}
+
+pub(super) fn open_service(exe: &Path) -> Option<File> {
+    if !exe.parent()?.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    open_image(exe, "steamservice.exe")
+}
+
+fn open_image(exe: &Path, expected: &str) -> Option<File> {
+    if !exe.file_name()?.to_str()?.eq_ignore_ascii_case(expected)
         || !crate::install::is_local_folder(exe.parent()?)
     {
         return None;

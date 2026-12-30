@@ -1225,13 +1225,40 @@ impl Launcher {
         }
         self.below_spotlight(d, w, h, hh + th + 62., cx)
     }
+    // A disconnected worker can leave its last partial snapshot in place until
+    // the next retry. Only show loading rows while it is actually running.
+    fn store_wait_or_retry(&self, d: Div, w: f32, h: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
+        if self.rt.shop_refresh {
+            return (d.child(self.loading_rows(0., y, w, 3)), h);
+        }
+        let top = y + ((h - y) * 0.3).max(28.);
+        (
+            d.child(
+                label(0., top, w, "Не удалось загрузить витрину", 22., BOLD, WHITE)
+                    .text_align(TextAlign::Center),
+            )
+            .child(btn(
+                "retry-shop",
+                (w - 160.) / 2.,
+                top + 36.,
+                160.,
+                44.,
+                "Повторить",
+                "",
+                A::Ui(Cmd::RefreshStore),
+                cx,
+            )),
+            h.max(top + 108.),
+        )
+    }
+
     fn below_spotlight(&self, d: Div, w: f32, h: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
         if self.demo && self.rt.shop.is_none() {
             let (d, y) = self.picks(d, w, h, y, cx);
             return self.offers(d, w, h, y, cx);
         }
-        if self.rt.shop.as_ref().is_some_and(|page| {
-            page.complete
+        if self.rt.shop.as_ref().is_none_or(|page| {
+            (page.complete || !self.rt.shop_refresh)
                 && !crate::runtime::Runtime::shop_has_games(page)
                 && page
                     .upcoming
@@ -1239,28 +1266,7 @@ impl Launcher {
                     .is_none_or(|(start, _)| *start <= library::now())
                 && page.events.is_empty()
         }) {
-            if self.rt.shop_refresh {
-                return (d.child(self.loading_rows(0., y, w, 3)), h);
-            }
-            let top = y + ((h - y) * 0.3).max(28.);
-            return (
-                d.child(
-                    label(0., top, w, "Не удалось загрузить витрину", 22., BOLD, WHITE)
-                        .text_align(TextAlign::Center),
-                )
-                .child(btn(
-                    "retry-shop",
-                    (w - 160.) / 2.,
-                    top + 36.,
-                    160.,
-                    44.,
-                    "Повторить",
-                    "",
-                    A::Ui(Cmd::RefreshStore),
-                    cx,
-                )),
-                h.max(top + 108.),
-            );
+            return self.store_wait_or_retry(d, w, h, y, cx);
         }
         let (d, y) = self.store_strip(d, w, h, y, sections::PLAYED, cx);
         let (d, y) = self.promotions(d, w, h, y, cx);
@@ -1313,8 +1319,10 @@ impl Launcher {
         }
         if self.store_query.trim().chars().count() < 2 {
             let t = motion::smooth(self.studio.tab_enter);
-            let Some(page) = self.rt.shop.as_ref().filter(|s| s.complete) else {
-                return (d.child(self.loading_rows(0., 188., w, 3)), h);
+            let Some(page) = self.rt.shop.as_ref().filter(|s| {
+                s.complete || (!self.rt.shop_refresh && crate::runtime::Runtime::shop_has_games(s))
+            }) else {
+                return self.store_wait_or_retry(d, w, h, 188., cx);
             };
             let (body, end) = self.topic_groups(
                 rect(0., (1. - t) * 9., w, h).opacity(t),
@@ -1332,12 +1340,9 @@ impl Launcher {
         self.search_list(d, w, h, cx)
     }
     fn promotions(&self, mut d: Div, w: f32, h: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
-        let Some(page) = self
-            .rt
-            .shop
-            .as_ref()
-            .filter(|s| s.complete || !s.offers.is_empty() || !s.epic_sales.is_empty())
-        else {
+        let Some(page) = self.rt.shop.as_ref().filter(|s| {
+            s.complete || !self.rt.shop_refresh || !s.offers.is_empty() || !s.epic_sales.is_empty()
+        }) else {
             return (d.child(self.loading_rows(0., y - 17., w, 2)), y + 192.);
         };
         let idx = self.shop_index(page);
@@ -1595,8 +1600,22 @@ impl Launcher {
                 A::Ui(Cmd::RefreshStore),
                 cx,
             ));
-        let Some(page) = self.rt.shop.as_ref().filter(|s| s.complete) else {
-            return (d.child(self.loading_rows(0., 118., w, 4)), h);
+        let Some(page) = self.rt.shop.as_ref().filter(|s| {
+            s.complete
+                || !self.rt.shop_refresh
+                    && if steam {
+                        s.listings().next().is_some()
+                    } else {
+                        !s.events.is_empty() || !s.epic_sales.is_empty() || !s.epic.is_empty()
+                    }
+        }) else {
+            if self.rt.shop_refresh {
+                return (d.child(self.loading_rows(0., 118., w, 4)), h);
+            }
+            return (
+                d.child(label(0., 130., w, "Акции сейчас недоступны", 16., MED, SOFT)),
+                h,
+            );
         };
         let mut start = 115.;
         if !steam {
@@ -2304,12 +2323,9 @@ impl Launcher {
     }
 
     fn market_shelves(&self, d: Div, w: f32, h: f32, y: f32, cx: &mut Cx) -> (Div, f32) {
-        let Some(page) = self
-            .rt
-            .shop
-            .as_ref()
-            .filter(|s| s.complete || !s.played.is_empty() || !s.epic_sales.is_empty())
-        else {
+        let Some(page) = self.rt.shop.as_ref().filter(|s| {
+            s.complete || !self.rt.shop_refresh || !s.played.is_empty() || !s.epic_sales.is_empty()
+        }) else {
             return (d, y);
         };
         let visible =
@@ -2441,7 +2457,8 @@ impl Launcher {
             y += 78.;
         }
         let has_more = pool.len() > self.studio.catalog_limit;
-        let fetch_more = self.region.includes(Store::Steam)
+        let fetch_more = page.complete
+            && self.region.includes(Store::Steam)
             && self.shop_filter != Some(Store::Epic)
             && !self.demo
             && !cfg!(test)
@@ -3152,6 +3169,31 @@ impl Launcher {
             (d, y) = self.discount_shelf(d, w, h, y, page, cx);
         }
         if page.is_none_or(|p| !p.complete) {
+            if !self.rt.shop_refresh {
+                return (
+                    d.child(label(
+                        0.,
+                        y + 20.,
+                        w - 164.,
+                        "Часть витрины недоступна",
+                        16.,
+                        MED,
+                        SOFT,
+                    ))
+                    .child(btn(
+                        "retry-partial-shop",
+                        w - 150.,
+                        y,
+                        150.,
+                        40.,
+                        "Повторить",
+                        "refresh",
+                        A::Ui(Cmd::RefreshStore),
+                        cx,
+                    )),
+                    y + 72.,
+                );
+            }
             return (d.child(self.loading_rows(0., y, w, 3)), y + 280.);
         }
         if !show_steam && page.is_none_or(|p| p.epic.is_empty() && p.epic_sales.is_empty()) {
@@ -4173,6 +4215,36 @@ mod catalog_tests {
                 Some((vec![], 103, Default::default(), Default::default())),
             );
             assert!(a.rt.catalog_end && !a.rt.catalog_failed);
+        });
+    }
+
+    #[gpui::test]
+    fn interrupted_store_stops_loading_and_keeps_received_topics(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            a.page = P::Shop;
+            a.region = library::Region::for_store(Store::Steam);
+            a.rt.shop = Some(Storefront::default());
+            a.rt.shop_refresh = false;
+            let (_, height) = a.below_spotlight(gpui::div(), 980., 720., 127., cx);
+            assert_eq!(height, 720.);
+            assert!(a.rt.shop_index.get().is_none());
+
+            let mut page = promotions(4, 0);
+            page.complete = false;
+            page.region = a.region;
+            a.rt.shop = Some(page);
+            a.rt.shop_refresh = true;
+            let _ = a.store_results(980., 720., cx);
+            assert!(a.rt.shop_index.get().is_none());
+            let waiting = a.live_offers(gpui::div(), 980., 720., 127., cx).1;
+            a.rt.shop_refresh = false;
+            let stopped = a.live_offers(gpui::div(), 980., 720., 127., cx).1;
+            assert!(stopped < waiting);
+            a.rt.shop_index.take();
+            let _ = a.store_results(980., 720., cx);
+            assert!(!a.rt.shop_index.get().unwrap().topics.is_empty());
         });
     }
 

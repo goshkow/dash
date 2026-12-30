@@ -86,6 +86,7 @@ struct Plan {
     architecture: Option<&'static str>,
     launch: Option<Vec<LaunchEntry>>,
 }
+pub(super) mod baseline;
 mod delta;
 mod depots;
 mod layouts;
@@ -629,6 +630,19 @@ fn mounted_files(
     Ok((mounts.bytes, selected))
 }
 
+// A failed verification can leave a newly written, byte-identical index
+// behind. Only a later commit of the installation record vouches for it.
+fn published_index_time(
+    indexed: std::time::SystemTime,
+    committed: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    // The index is prepared before incoming files are renamed. Only the
+    // transaction's publication record is written after the last rename.
+    (indexed > std::time::UNIX_EPOCH
+        && indexed <= committed
+        && committed <= std::time::SystemTime::now()).then_some(committed)
+}
+
 pub(super) async fn download(
     job: &Install,
     rights: Access,
@@ -716,6 +730,22 @@ pub(super) async fn download(
     // The files hold the same CDN client that fetched their manifest.
     let _client = client.with_rate_limiter(progress.limit.clone());
     let previous = installed.as_ref().and_then(|r| storage::read_index(r).ok());
+    // Keep an explicit verification a full read, including after a pause.
+    // The metadata path applies only when advancing to a newer Steam build.
+    let launch_path = entry.validate()?;
+    let patch = installed.as_ref().filter(|old| {
+        !job.verify_files && plan.build.parse::<u64>().ok()
+            .zip(old.version.parse::<u64>().ok())
+            .is_some_and(|(new, old)| old > 0 && new > old)
+    });
+    let imported = patch.filter(|old| old.index.is_empty() && old.transaction.is_empty())
+        .and_then(|old| baseline::Baseline::load(&job.dir, id, &old.version, &plan.depots));
+    let indexed_at = patch.filter(|old| previous.is_some() && !old.transaction.is_empty())
+        .and_then(|old| {
+            let index = fs::metadata(storage::index_path(old).ok()?).ok()?;
+            let record = fs::metadata(Record::path(&old.target)).ok()?;
+            published_index_time(index.modified().ok()?, record.modified().ok()?)
+        });
     let previous_ci: Option<std::collections::HashMap<String, &(u64, String)>> = previous
         .as_ref()
         .map(|files| {
@@ -733,7 +763,7 @@ pub(super) async fn download(
     let mut payload = transaction::Payload::default();
     let mut requests = delta::Batch::default();
     let mut examined = 0u64;
-    for ((manifest, access), keep) in items.iter().zip(selected) {
+    for (depot_index, ((manifest, access), keep)) in items.iter().zip(selected).enumerate() {
         progress.check()?;
         for (f, include) in manifest.files().iter().zip(keep) {
             if f.flags() & 64 != 0 {
@@ -759,7 +789,19 @@ pub(super) async fn download(
                 .as_ref()
                 .and_then(|files| files.get(&rel_key))
                 .copied();
-            let reuse = delta::reuse_current(
+            let installed_at = indexed_at.filter(|_| {
+                original.is_some_and(|(size, old)| *size == f.size() && old == &hash)
+            }).or_else(|| {
+                let at = imported.as_ref()?.unchanged(plan.depots[depot_index], &rel, f.size(), &hash)?;
+                std::time::UNIX_EPOCH.checked_add(Duration::from_secs(at))
+            });
+            let unchanged = if let Some(at) = installed_at {
+                !rel.as_os_str().eq_ignore_ascii_case(launch_path.as_os_str())
+                    && payload.reuse_steam_data(&job.dir, &rel, f.size(), &hash, at, progress)?
+            } else {
+                false
+            };
+            let reuse = unchanged || delta::reuse_current(
                 &job.dir,
                 &rel,
                 (f.size(), &hash),
@@ -769,7 +811,7 @@ pub(super) async fn download(
                 progress,
             )?;
             // Missing, resized and mismatched files are decisions in this
-            // pass too. Only a full match is credited as verified data.
+            // pass too. Only reused files contribute to local progress.
             examined = examined.saturating_add(f.size());
             progress.scanning.store(examined, Ordering::Relaxed);
             if reuse {
@@ -802,7 +844,7 @@ pub(super) async fn download(
             old_paths
                 .get(&(size, hash.as_str()))
                 .map(|path| path.as_path()),
-            old_layouts.get(original),
+            old_layouts.get(original).or_else(|| imported.as_ref()?.layout(&rel_key)),
         )?;
         delta::plan_file(
             &job.stage,
@@ -816,6 +858,7 @@ pub(super) async fn download(
         staged.push(rel);
     }
     drop(old_paths);
+    drop(imported);
     drop(previous_ci);
     drop(previous);
     drop(old_layouts);
@@ -867,6 +910,15 @@ mod tests {
         anonymous_build, connect, metadata, plan, require_installed_dlc, update_available, Access,
         Duration, Entry, Mounts, Record, Target, DLC_ACCESS,
     };
+
+    #[test]
+    fn interrupted_verification_cannot_refresh_an_older_installation() {
+        let saved = std::time::UNIX_EPOCH + Duration::from_secs(12345);
+        let rewritten = saved + Duration::from_nanos(100);
+        assert_eq!(super::published_index_time(rewritten, saved), None);
+        assert_eq!(super::published_index_time(saved, rewritten), Some(rewritten));
+        assert_eq!(super::published_index_time(std::time::UNIX_EPOCH, saved), None);
+    }
 
     #[test]
     fn steam_cdn_lookup_bounds_stalled_requests_without_replaying_manifest_retries() {
@@ -1594,8 +1646,10 @@ mod tests {
                         ).unwrap();
                         assert_eq!(bytes, manifest.original_size());
                         assert!(included[0].iter().all(|v| !v));
-                        assert!(included[2].iter().all(|v| !v));
-                        assert!(included[1].iter().zip(manifest.files())
+                        // In reverse mount order the last depot wins, even
+                        // when its contents match both base depots exactly.
+                        assert!(included[1].iter().all(|v| !v));
+                        assert!(included[2].iter().zip(manifest.files())
                             .all(|(&active, file)| active == (file.flags() & 64 == 0)));
                         let cb = super::logical_progress(&meter);
                         let client = client.with_rate_limiter(meter.limit.clone())

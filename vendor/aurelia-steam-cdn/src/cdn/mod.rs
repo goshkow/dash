@@ -421,18 +421,10 @@ impl CDNClient {
         request_code: Option<u64>,
         depot_key: Option<[u8; 32]>,
     ) -> Result<DepotManifest, Error> {
-        let bytes = self
+        let mut manifest = self
             .inner
-            .get_manifest_bytes(depot_id, manifest_id, request_code, MANIFEST_VERSION)
+            .get_manifest(app_id, depot_id, manifest_id, request_code, MANIFEST_VERSION)
             .await?;
-
-        let mut manifest = DepotManifest::deserialize(
-            self.inner.clone(),
-            app_id,
-            depot_id,
-            manifest_id,
-            &bytes[..],
-        )?;
         if manifest.filenames_encrypted() {
             if let Some(key) = depot_key {
                 manifest.decrypt_filenames(key)?;

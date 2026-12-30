@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::Path,
-    sync::OnceLock,
+    sync::Mutex,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler as Callback;
 use windows_core::{Interface, HRESULT, HSTRING};
@@ -70,15 +70,28 @@ fn load() -> Option<Create> {
         if module.is_null() {
             return None;
         }
-        let entry = GetProcAddress(
+        let Some(entry) = GetProcAddress(
             module,
             c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast(),
-        )?;
+        ) else {
+            windows_sys::Win32::Foundation::FreeLibrary(module);
+            return None;
+        };
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             Create,
         >(entry))
     }
+}
+
+// A transient sharing violation must not disable every WebView until restart.
+// Serialize loading, but release the lock before invoking any COM callbacks.
+fn cached<T: Copy>(slot: &Mutex<Option<T>>, load: impl FnOnce() -> Option<T>) -> Option<T> {
+    let mut entry = slot.lock().ok()?;
+    if entry.is_none() {
+        *entry = load();
+    }
+    *entry
 }
 
 type Options = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions;
@@ -98,9 +111,8 @@ fn environment(
     options: Option<&Options>,
     callback: &Callback,
 ) -> windows_core::Result<()> {
-    static CREATE: OnceLock<Option<Create>> = OnceLock::new();
-    let create = CREATE
-        .get_or_init(load)
+    static CREATE: Mutex<Option<Create>> = Mutex::new(None);
+    let create = cached(&CREATE, load)
         .ok_or_else(|| windows_core::Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
     unsafe {
         create(
@@ -111,6 +123,14 @@ fn environment(
         )
         .ok()
     }
+}
+
+#[test]
+fn temporary_loader_failure_allows_retry_and_success_is_cached() {
+    let slot = Mutex::new(None);
+    assert_eq!(cached(&slot, || None), None);
+    assert_eq!(cached(&slot, || Some(1)), Some(1));
+    assert_eq!(cached(&slot, || panic!("already loaded")), Some(1));
 }
 
 #[test]

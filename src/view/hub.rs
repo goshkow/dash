@@ -167,7 +167,7 @@ pub(crate) fn steam_schedule(t: &Transfer, now: u64) -> Option<jiff::Timestamp> 
     jiff::Timestamp::from_second(at.try_into().ok()?).ok()
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub(crate) enum Section {
     Active,
     Next,
@@ -194,12 +194,22 @@ impl Launcher {
     }
 
     pub(crate) fn transfer_pending(&self, t: &Transfer) -> bool {
-        self.rt.installs.contains(&t.target)
-            && t.phase == Phase::Verifying
+        t.phase == Phase::Verifying
             && t.total == 0
+            && self.rt.installs.contains(&t.target)
+            && !self.rt.installs.is_removing(t)
             && LocalWork::for_transfer(t).is_none()
             && t.local_counts().is_none()
     }
+
+    pub(super) fn removal_status(&self, t: &Transfer) -> Option<&'static str> {
+        self.rt.installs.is_removing(t).then_some(match t.phase {
+            Phase::Queued => "Удаление в очереди",
+            Phase::Paused => "Удаление на паузе",
+            _ => "Удаление файлов",
+        })
+    }
+
     pub(super) fn active_transfer(&self, g: &Game) -> Option<&Transfer> {
         self.display_transfer(g)
             .filter(|t| t.phase != Phase::Update || self.transfer_pending(t))
@@ -230,6 +240,9 @@ impl Launcher {
         None
     }
     pub(super) fn inline_progress(&self, t: &Transfer, x: f32, y: f32, w: f32) -> Div {
+        if let Some(status) = self.removal_status(t) {
+            return rect(x, y, w, 46.).child(label(0., 22., w, status, 13., MED, WHITE));
+        }
         if let Some(local) = LocalWork::for_transfer(t) {
             let progress = local.fraction();
             let mut d = rect(x, y, w, 46.);
@@ -426,7 +439,9 @@ impl Launcher {
         let mut y = 111.;
         let mut active = 0;
         for &(n, t, section) in &tasks {
-            summary.add(t, section, self.rt.installs.contains(&t.target));
+            if !self.rt.installs.is_removing(t) {
+                summary.add(t, section, self.rt.installs.contains(&t.target));
+            }
             if section == Section::Active {
                 let (card, height) = self.activity_card(n, y, w, cx);
                 d = d.child(card);
@@ -565,11 +580,16 @@ impl Launcher {
                 let external = !controllable && !managed;
                 let inner = w - x - if controllable || external { 180. } else { 22. };
                 let local = LocalWork::for_transfer(t);
-                let progress = stage_progress(t);
-                let (done, total) = local.map_or_else(
-                    || t.display_counts(),
-                    |work| work.counts.unwrap_or_default(),
-                );
+                let removal = self.removal_status(t);
+                let progress = stage_progress(t).filter(|_| removal.is_none());
+                let (done, total) = if removal.is_some() {
+                    (0, 0)
+                } else {
+                    local.map_or_else(
+                        || t.display_counts(),
+                        |work| work.counts.unwrap_or_default(),
+                    )
+                };
                 let kind = t.count_label(managed);
                 let busy = matches!(
                     t.phase,
@@ -587,7 +607,9 @@ impl Launcher {
                     Phase::Verifying | Phase::Staging => activity::FILES,
                     _ => activity::NET,
                 };
-                let mut status = if self.transfer_pending(t) {
+                let mut status = if let Some(status) = removal {
+                    status.to_owned()
+                } else if self.transfer_pending(t) {
                     "Подготовка".to_owned()
                 } else {
                     self.rt.installs.label(t).to_owned()

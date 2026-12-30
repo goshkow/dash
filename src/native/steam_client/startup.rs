@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
@@ -277,6 +278,8 @@ enum LoginEvent {
     Rejected,
     Pending,
     Success,
+    LoadingLibrary,
+    LibraryReady,
 }
 
 fn event(line: &str, ui: bool) -> Option<LoginEvent> {
@@ -313,8 +316,11 @@ fn event(line: &str, ui: bool) -> Option<LoginEvent> {
     if next == "waitingforcredentials" {
         return (!was(next)).then_some(Rejected);
     }
-    if next == "loggedin" {
-        return Some(Success);
+    if next == "waitingforlibraryready" {
+        return Some(LoadingLibrary);
+    }
+    if matches!(next, "success" | "loggedin") {
+        return Some(LibraryReady);
     }
     if was("waitingforcredentials") && !next.is_empty() {
         return Some(Pending);
@@ -354,6 +360,8 @@ pub(super) struct Probe {
     root: Option<Id>,
     tails: [Tail; LOGS.len()],
     rejected: bool,
+    library: Option<bool>,
+    active_since: Option<(u32, Instant)>,
 }
 
 impl Probe {
@@ -362,6 +370,8 @@ impl Probe {
             root: None,
             tails: [Tail::Unreadable; LOGS.len()],
             rejected: false,
+            library: None,
+            active_since: None,
         };
         if !crate::install::is_local_folder(root) {
             return probe;
@@ -379,6 +389,24 @@ impl Probe {
         probe
     }
 
+    // On a cold start ActiveUser and a successful CM response can precede
+    // loading the library by several seconds. Never use a log as proof of
+    // ownership. This gate runs only *after* verifying the process and user.
+    pub(super) fn library_ready(&mut self, root: &Path, pid: u32, now: Instant) -> bool {
+        if self.active_since.is_some_and(|(previous, _)| previous != pid) {
+            self.library = None;
+            self.active_since = None;
+        }
+        let (_, start) = *self.active_since.get_or_insert((pid, now));
+        self.poll(root);
+        match self.library {
+            Some(true) => true,
+            // A rotated or unavailable log must not permanently block play.
+            Some(false) => now.saturating_duration_since(start) >= Duration::from_secs(30),
+            None => now.saturating_duration_since(start) >= Duration::from_secs(8),
+        }
+    }
+
     pub(super) fn poll(&mut self, root: &Path) -> bool {
         if self.root.is_none() || !crate::install::is_local_folder(root) {
             return false;
@@ -392,12 +420,18 @@ impl Probe {
         let logs = root.join("logs");
         if let Ok((_logs, _)) = directory(&logs) {
             let ui = self.tails[0].poll(&logs.join(LOGS[0]), |s| event(s, true));
+            match ui {
+                Some(LoginEvent::LibraryReady) => self.library = Some(true),
+                Some(LoginEvent::LoadingLibrary) => self.library = Some(false),
+                Some(LoginEvent::Rejected | LoginEvent::Pending) => self.library = None,
+                _ => {}
+            }
             let console = self.tails[1].poll(&logs.join(LOGS[1]), |s| event(s, false));
             let connection = self.tails[2].poll(&logs.join(LOGS[2]), connection_event);
             // SteamGuard / UI challenge supersedes a stale console/CM rejection.
             // Only let connection's Rejected win over a *generic* UI Pending (not
             // over SteamGuard or console Success).
-            let any_success = ui == Some(LoginEvent::Success)
+            let any_success = matches!(ui, Some(LoginEvent::Success | LoginEvent::LibraryReady))
                 || console == Some(LoginEvent::Success)
                 || connection == Some(LoginEvent::Success);
             if any_success {
@@ -436,6 +470,24 @@ mod tests {
 
     const CM_DENIED: &str = "RecvMsgClientLogOnResponse() : [I:0:0] 'Invalid Password'\r\n";
     const CM_OK: &str = "RecvMsgClientLogOnResponse() : [U:1:42] 'OK'\r\n";
+
+    #[test]
+    fn game_waits_for_current_library_after_cm_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = Instant::now();
+        let ready = "[WaitingForLibraryReady] SetLoginState: Success\n";
+        append(root, 0, ready);
+        let mut probe = Probe::begin(root);
+        assert!(!probe.library_ready(root, 4, now));
+        append(root, 2, CM_OK);
+        append(root, 0, "SetLoginState: WaitingForLibraryReady\n");
+        assert!(!probe.library_ready(root, 4, now + Duration::from_secs(9)));
+        append(root, 0, ready);
+        assert!(probe.library_ready(root, 4, now + Duration::from_secs(10)));
+        assert!(!probe.library_ready(root, 5, now + Duration::from_secs(11)));
+        assert!(probe.library_ready(root, 5, now + Duration::from_secs(19)));
+    }
 
     #[test]
     fn connection_failure_requires_a_new_complete_anonymous_response() {

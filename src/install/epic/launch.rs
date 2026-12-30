@@ -3,7 +3,7 @@ use crate::install::{options, play};
 use std::{path::PathBuf, process::Command};
 
 mod descriptor;
-pub(super) use descriptor::{descriptor, remember};
+pub(super) use descriptor::{descriptor, install_manifest, remember};
 
 pub(super) const TIMEOUT: &str = "Время ожидания запуска Epic Games истекло";
 

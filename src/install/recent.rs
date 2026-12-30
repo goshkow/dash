@@ -156,14 +156,18 @@ impl Launcher {
         let store = target.store();
         // A refresh of this same account may overlap the last disk write.
         // Keep the result, but never save it into a switching profile.
-        if self.rt.profile_key != self.rt.selected_profile_key() || self.rt.profile_key == 0 {
+        let selected = self.rt.selected_profile_key();
+        if self.rt.profile_key != selected
+            || self.rt.profile_key == 0
+            || !job.operation.matches_profile(self.rt.profile_key, selected)
+        {
             return;
         }
         if job.operation != Operation::Install {
             if self.show_download(&job.row) {
                 self.rt.transfer_msg = meter.completion(&job.row.title, completed);
             }
-            if job.operation == Operation::Remove {
+            if matches!(job.operation, Operation::Remove { .. }) {
                 let items = &mut self.rt.prefs.completed_downloads;
                 let before = items.len();
                 items.retain(|row| row.target != *target);
@@ -434,6 +438,7 @@ mod tests {
                 resume: false,
                 cancel: false,
                 run_now: false,
+                play_during_session: false,
                 background: None,
             };
             let meter = crate::install::tests::progress();
@@ -472,7 +477,16 @@ mod tests {
             assert!(app.finished_downloads(now()).is_empty());
             app.rt.profile_key = app.rt.selected_profile_key();
             assert_eq!(app.finished_downloads(now()).len(), 1);
-            job.operation = Operation::Remove;
+            job.operation = Operation::Remove {
+                profile: app.rt.profile_key.wrapping_add(1),
+                record: [1; 32],
+            };
+            app.finish_native_transfer(&job, &meter, "Удалено", cx);
+            assert_eq!(app.rt.prefs.completed_downloads.len(), 1);
+            job.operation = Operation::Remove {
+                profile: app.rt.profile_key,
+                record: [1; 32],
+            };
             app.finish_native_transfer(&job, &meter, "Удалено", cx);
             assert!(app.rt.prefs.completed_downloads.is_empty());
         });

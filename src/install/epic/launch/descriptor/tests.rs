@@ -62,6 +62,44 @@ fn advertised(app: &str, version: &str, bytes: &[u8]) -> AssetManifest {
 }
 
 #[test]
+fn install_cache_requires_a_fresh_matching_grant_and_uses_its_current_mirror() {
+    let cache = tempfile::tempdir().unwrap();
+    let raw = build();
+    let mut meta = advertised(APP, "v1", &raw);
+    let owner = "install-cache-owner";
+    let key = pending::key(Some(owner), APP, &meta.elements[0]).unwrap();
+    let read = |asset: &Element, account| {
+        let current = pending::key(Some(account), APP, asset)?;
+        let bytes = cached_bytes(cache.path(), &current, Deadline::start())?;
+        let uri = source_url(asset.manifests.first()?.uri.clone())?;
+        let (manifest, _, _) = checked_selected_manifest(
+            &bytes,
+            &asset.app_name,
+            asset,
+            uri,
+            Mode::Existing(&Packages::default()),
+        )
+        .ok()??;
+        Some(manifest)
+    };
+    disk::put(cache.path(), &key, b"wrong bytes").unwrap();
+    assert!(read(&meta.elements[0], owner).is_none());
+    disk::put(cache.path(), &key, &raw).unwrap();
+    assert!(read(&meta.elements[0], "other").is_none());
+    assert!(read(&advertised(APP, "v2", &raw).elements[0], owner).is_none());
+    assert!(read(&advertised(APP, "v1", b"new data").elements[0], owner).is_none());
+    meta.elements[0].manifests[0].uri =
+        "https://cdn.epicgames.com/current/data.manifest?token=temporary"
+            .parse()
+            .unwrap();
+    let m = read(&meta.elements[0], owner).unwrap();
+    assert_eq!(
+        m.custom_fields.unwrap()["SourceURL"],
+        "https://cdn.epicgames.com/current"
+    );
+}
+
+#[test]
 fn dash_install_without_egstore_reuses_disk_only_after_a_matching_fresh_grant() {
     let tmp = tempfile::tempdir().unwrap();
     let game = tmp.path().join("game");

@@ -1,6 +1,6 @@
 //! Keep publisher icons separate from the artwork used as a display fallback.
 use super::{custom, framed, render_bitmap, Art, Kind};
-use crate::library::network::{browse_items, image_cache};
+use crate::library::network::{browse_items, checked_art};
 use gpui::{
     div, img, prelude::*, px, rgb, svg, App, Asset, ImageCacheError, Img, RenderImage, StyledImage,
     Window,
@@ -41,11 +41,16 @@ pub(crate) fn remember_epic_icon(name: &str, url: &str) {
 }
 
 fn square(path: &Path) -> Option<image::DynamicImage> {
-    if path.metadata().ok()?.len() > 4 * 1024 * 1024 {
+    decode_icon(&super::local_bytes(path, ICON_LIMIT)?)
+}
+
+const ICON_LIMIT: usize = 4 * 1024 * 1024;
+
+fn decode_icon(bytes: &[u8]) -> Option<image::DynamicImage> {
+    if bytes.len() > ICON_LIMIT {
         return None;
     }
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
@@ -81,10 +86,12 @@ fn local_steam(dir: &Path, hash: Option<&str>) -> Option<image::DynamicImage> {
 }
 
 fn steam_jpeg(id: u32, hash: &str) -> Option<image::DynamicImage> {
-    let path = image_cache(&format!(
+    let url = format!(
         "https://shared.fastly.steamstatic.com/community_assets/images/apps/{id}/{hash}.jpg"
-    ))?;
-    square(&path)
+    );
+    // Validate the cached bytes before accepting a hit. Metadata can keep
+    // the same icon URL indefinitely, even after an interrupted cache write.
+    checked_art(&url, decode_icon)
 }
 
 fn steam(id: u32, hash: Option<&str>) -> Option<image::DynamicImage> {
@@ -130,10 +137,7 @@ impl Icon {
         match self {
             Self::Library(name) => custom::image(name),
             Self::Steam(id, hash) => steam(*id, hash.as_deref()),
-            Self::Epic(url) => url
-                .as_deref()
-                .and_then(image_cache)
-                .and_then(|path| square(&path)),
+            Self::Epic(url) => url.as_deref().and_then(|url| checked_art(url, decode_icon)),
         }
         .map(render_bitmap)
         .ok_or_else(|| ImageCacheError::Asset("game-icon".into()))
@@ -257,6 +261,19 @@ mod tests {
         let cached = Icon::source("steam-title", id);
         remember_steam_icon(id, &"c".repeat(40));
         assert!(cached != Icon::source("steam-title", id));
+    }
+
+    #[test]
+    fn icon_cache_requires_a_decodable_square_before_accepting_a_hit() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(128, 128)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let mut bytes = bytes.into_inner();
+        assert!(decode_icon(&bytes[..16]).is_none());
+        assert_eq!(decode_icon(&bytes).unwrap().width(), 96);
+        bytes.resize(ICON_LIMIT + 1, 0);
+        assert!(decode_icon(&bytes).is_none());
     }
 
     #[test]

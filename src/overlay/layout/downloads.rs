@@ -19,10 +19,13 @@ fn visible_tasks(app: &Launcher, now: u64) -> Vec<(Section, usize)> {
 }
 
 fn controllable(app: &Launcher, t: &Transfer) -> bool {
-    matches!(
+    let queue = &app.rt.installs;
+    (matches!(
         t.phase,
         Phase::Downloading | Phase::Verifying | Phase::Paused
-    ) && app.rt.installs.can_control(t)
+    ) || queue.waiting_on_schedule(t)
+        || (queue.waiting_on_game(t) && !queue.game_settings_only(t)))
+        && queue.can_control(t)
 }
 
 fn status(app: &Launcher, t: &Transfer, section: Section, now: u64) -> String {
@@ -306,6 +309,29 @@ mod tests {
                 Some(&(Section::Updates, 3))
             );
             assert!(!controllable(app, &app.rt.transfers[4]));
+        });
+    }
+
+    #[gpui::test]
+    fn scheduled_download_allows_run_now_only_while_held(cx: &mut TestAppContext) {
+        let owner = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        owner.update(cx, |app, cx| {
+            app.demo = true;
+            app.preview_downloads(false);
+            let hour = jiff::Zoned::now().hour() as u16;
+            let schedule = &mut app.rt.prefs.schedule;
+            schedule.enabled = true;
+            schedule.start = (hour + 10) % 24 * 60;
+            schedule.end = (hour + 11) % 24 * 60;
+            app.update_auto_pause(cx);
+            let index = app.rt.transfers.iter().position(|t| t.phase == Phase::Queued).unwrap();
+            let key = app.rt.transfer_key(index);
+            let t = &app.rt.transfers[index];
+            assert_eq!(app.rt.transfer_command(t), ("Сейчас", "play"));
+            assert_eq!(Panel::transfer_target(app, key, Phase::Queued).as_ref(), Some(&t.target));
+            app.rt.prefs.schedule.enabled = false;
+            app.update_auto_pause(cx);
+            assert!(Panel::transfer_target(app, key, Phase::Queued).is_none());
         });
     }
 

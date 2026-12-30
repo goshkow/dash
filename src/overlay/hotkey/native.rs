@@ -69,7 +69,7 @@ fn native_overlay_target_and_bounds() {
         );
         assert_eq!(
             surface.matches_game(&candidate.session, candidates),
-            playable
+            playable && surface.visible()
         );
         // A stale DASH action cannot send WM_CLOSE or activate the fixture.
         assert!(!surface.close_game_from(Surface::PREVIEW));

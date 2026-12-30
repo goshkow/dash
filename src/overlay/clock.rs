@@ -252,12 +252,21 @@ pub(super) fn command(app: &mut Launcher, session: &Session, command: Command, n
 /// Reuse the overlay's 1 Hz game watcher. Reconcile *before* checking expiry so
 /// switching users, disabling the overlay or quitting a game cancels the alert.
 pub(super) fn tick(app: &mut Launcher, games: &[Candidate], cx: &mut Cx) {
+    tick_at(app, games, Instant::now(), Surface::visible_foreground, cx);
+}
+
+pub(super) fn tick_at(
+    app: &mut Launcher,
+    games: &[Candidate],
+    now: Instant,
+    foreground: impl Fn(Surface) -> bool,
+    cx: &mut Cx,
+) {
     if app.rt.loading && !app.rt.prefs.disable_overlay {
         return;
     }
     let mut times = std::mem::take(&mut app.rt.overlay.times);
     times.retain(|t| t.current(app) && games.iter().any(|g| g.session == t.session));
-    let now = Instant::now();
     for candidate in games {
         if !times.iter().any(|t| t.session == candidate.session) {
             times.push(GameTime::new(app, &candidate.session, now));
@@ -265,8 +274,8 @@ pub(super) fn tick(app: &mut Launcher, games: &[Candidate], cx: &mut Cx) {
     }
     for time in &mut times {
         if time.clocks.take_alarm(now) && !app.demo {
-            if let Some(game) = time.target.filter(|g| g.visible_foreground()) {
-                app.rt.overlay.alerts.dismiss();
+            if let Some(game) = time.target.filter(|g| foreground(*g)) {
+                // A timer uses the top corner. Keep chat delivery and its shortcut active.
                 super::layout::remind(game, time.clocks.minutes, cx);
             }
         }

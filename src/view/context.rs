@@ -3,6 +3,21 @@ use GameAction as G;
 
 type MenuRow = (&'static str, &'static str, A);
 
+pub(crate) struct RemovalPrompt {
+    pub game: String,
+    pub copy: String,
+    pub help: [&'static str; 2],
+    pub next: Option<MenuRow>,
+}
+
+pub(crate) struct CancelPrompt<'a> {
+    pub game: &'a str,
+    pub title: &'static str,
+    pub help: [&'static str; 2],
+    pub back: &'static str,
+    pub confirm: Option<&'static str>,
+}
+
 pub(super) fn contextual(button: Button, i: usize, cx: &mut Cx) -> Button {
     button.on_mouse_down(
         MouseButton::Right,
@@ -91,34 +106,216 @@ impl Launcher {
             if g.favorite { "heart_on" } else { "heart" },
             A::Favorite(i),
         ));
-        if self.visible(g)
-            && (self.page != P::Storage || self.disk == '*' || self.disk == g.drive)
-            && !self.game_in_use(g)
-            && !self.rt.starting.contains(&g.uid)
-            && self.transfer_for(g).is_none()
-        {
-            if !g.installed() {
-                rows.push((
-                    "Установить игру",
-                    "download",
-                    A::Ui(Cmd::Game(i, G::Launch)),
-                ));
-            } else {
-                if self.demo || g.store != Store::Local && !self.destinations(i).is_empty() {
+        if self.visible(g) {
+            if self.page != P::Storage {
+                rows.push(("Скрыть из библиотеки", "eye-off", A::Ui(Cmd::Game(i, G::Hide))));
+            }
+            if self.page == P::Storage && self.disk != '*' && self.disk != g.drive {
+                return rows;
+            }
+            if g.sources.first().map_or_else(
+                || !self.game_in_use(g) && !self.rt.starting.contains(&g.uid),
+                |s| !self.game_files_in_use(g, &s.target, &s.dir),
+            )
+                && self.transfer_for(g).is_none()
+            {
+                if !g.installed() {
+                    rows.push((
+                        "Установить игру",
+                        "download",
+                        A::Ui(Cmd::Game(i, G::Launch)),
+                    ));
+                } else if self.demo || g.store != Store::Local && !self.destinations(i).is_empty() {
                     rows.push(("Перенести игру", "disk", A::Show(D::Move(i))));
                 }
-                rows.push((
-                    if g.store == Store::Local {
-                        "Убрать ярлык"
-                    } else {
-                        "Удалить с диска"
-                    },
-                    "bin",
-                    A::Show(D::Delete(i)),
-                ));
             }
+            rows.extend(self.repair_row(i));
+            rows.extend(self.removal_row(i));
         }
         rows
+    }
+
+    // Available updates do not own any files. Keep the entry visible even
+    // during an active transfer so the prompt can offer a safe next step.
+    pub(crate) fn removal_row(&self, i: usize) -> Option<MenuRow> {
+        let game = self.games.get(i).filter(|g| self.visible(g))?;
+        if game.installed() {
+            let label = if game.store == Store::Local {
+                "Убрать ярлык"
+            } else {
+                "Удалить с диска"
+            };
+            return Some((label, "bin", A::Show(D::Delete(i))));
+        }
+        let key = self.rt.transfer_key(self.transfer_for(game)?);
+        self.rt.cancel_candidate(key)?;
+        Some(("Отменить загрузку", "x", A::Ui(Cmd::AskCancel(key))))
+    }
+
+    pub(crate) fn removal_key(&self, i: usize) -> Option<u64> {
+        let game = self.games.get(i)?;
+        if !game.installed() || game.sources.first()?.target.store() != game.store {
+            return None;
+        }
+        self.game_copy_key(i, 0)
+    }
+
+    fn active_file_transfer(&self, target: &Target) -> Option<usize> {
+        self.rt.transfers.iter().position(|row| {
+            row.phase != library::downloads::Phase::Update && row.matches(target)
+        })
+    }
+
+    pub(super) fn files_available(&self, game: &Game) -> bool {
+        game.sources.first().is_some_and(|s| {
+            !self.game_files_in_use(game, &s.target, &s.dir)
+                && !self.rt.installs.contains(&s.target)
+                && self.active_file_transfer(&s.target).is_none()
+        })
+    }
+
+    pub(crate) fn repair_row(&self, i: usize) -> Option<MenuRow> {
+        let g = self.games.get(i)?;
+        if !self.visible(g) || !g.installed() || g.store == Store::Local || !self.files_available(g) {
+            return None;
+        }
+        let command = if self.damaged_store_copy(g) {
+            let super::home::GameAccess::Repair(ticket) = self.game_access(g) else {
+                return None;
+            };
+            Cmd::RepairCopy(i, ticket)
+        } else if self.account_owns(&g.sources.first()?.target) {
+            Cmd::Repair(i)
+        } else {
+            return None;
+        };
+        Some(("Проверить файлы", "check", A::Ui(command)))
+    }
+
+    pub(crate) fn cancel_prompt(&self) -> CancelPrompt<'_> {
+        let Some(row) = (self.popup == D::CancelDownload)
+            .then(|| self.rt.pending_cancellation())
+            .flatten()
+        else {
+            return CancelPrompt {
+                game: "",
+                title: "Задача изменилась",
+                help: [
+                    "Эта команда больше недоступна.",
+                    "Проверьте состояние задачи в разделе «Загрузки».",
+                ],
+                back: "Закрыть",
+                confirm: None,
+            };
+        };
+        if self.rt.installs.is_removing(row) {
+            CancelPrompt {
+                game: &row.title,
+                title: "Отменить удаление?",
+                help: [
+                    "При отмене игра останется на диске.",
+                    "Если оставить задачу в очереди, DASH удалит игру.",
+                ],
+                back: "Оставить в очереди",
+                confirm: Some("Отменить удаление"),
+            }
+        } else if self.rt.installs.is_moving(row) {
+            CancelPrompt {
+                game: &row.title,
+                title: "Отменить перенос?",
+                help: [
+                    "При отмене игра останется в текущей папке.",
+                    "Если оставить задачу в очереди, DASH перенесёт игру.",
+                ],
+                back: "Оставить в очереди",
+                confirm: Some("Отменить перенос"),
+            }
+        } else {
+            CancelPrompt {
+                game: &row.title,
+                title: "Отменить загрузку?",
+                help: [
+                    "Установленные файлы останутся на диске.",
+                    "Часть данных может потребоваться скачать заново.",
+                ],
+                back: "Оставить",
+                confirm: Some("Отменить загрузку"),
+            }
+        }
+    }
+
+    pub(crate) fn removal_prompt(&self, i: usize, key: u64) -> RemovalPrompt {
+        if self.removal_key(i) != Some(key) {
+            return RemovalPrompt {
+                game: "Игра или путь изменились.".into(),
+                copy: String::new(),
+                help: ["Выберите игру в библиотеке ещё раз.", ""],
+                next: None,
+            };
+        }
+        let game = &self.games[i];
+        let source = &game.sources[0];
+        let transfer = self.active_file_transfer(&source.target);
+        let busy = self.rt.installs.contains(&source.target);
+        let remove = A::Ui(Cmd::Game(i, G::Remove(key)));
+        let (help, next) = if self.rt.starting.contains(&game.uid) {
+            let cancel = self.rt.pending.contains_key(&game.uid).then_some((
+                "Отменить запуск", "x", A::Ui(Cmd::Game(i, G::Cancel)),
+            ));
+            let help = if cancel.is_some() {
+                "Сначала отмените запуск, затем повторите удаление."
+            } else {
+                "После запуска закройте игру и повторите удаление."
+            };
+            (["Игра запускается.", help], cancel)
+        } else if self.game_files_in_use(game, &source.target, &source.dir) {
+            (["Игра запущена.", "Закройте её и повторите удаление."], None)
+        } else if let Some((cancel, row)) = transfer
+            .map(|n| self.rt.transfer_key(n))
+            .and_then(|key| self.rt.cancel_candidate(key).map(|(_, row)| (key, row)))
+        {
+            let (help, label) = if self.rt.installs.is_removing(row) {
+                (["Игра уже в очереди на удаление.",
+                  "Чтобы сохранить игру на диске, отмените удаление."], "Отменить удаление")
+            } else if self.rt.installs.is_moving(row) {
+                (["Отмените перенос или дождитесь его завершения.",
+                  "Затем снова выберите «Удалить с диска»."], "Отменить перенос")
+            } else {
+                (["Отмените загрузку или дождитесь её завершения.",
+                  "Затем снова выберите «Удалить с диска»."], "Отменить загрузку")
+            };
+            (help, Some((label, "x", A::Ui(Cmd::AskCancel(cancel)))))
+        } else if busy || transfer.is_some() {
+            let reason = if busy {
+                "DASH работает с файлами игры."
+            } else if game.store == Store::Steam {
+                "Файлы игры сейчас заняты в Steam."
+            } else {
+                "Файлы игры сейчас заняты в Epic Games."
+            };
+            (
+                [reason, "Дождитесь завершения операции и повторите удаление."],
+                Some(("Открыть загрузки", "download", A::Go(P::Downloads))),
+            )
+        } else if game.store == Store::Local {
+            (
+                ["Из библиотеки исчезнет только ярлык.",
+                 "Файлы игры останутся на компьютере."],
+                Some(("Убрать ярлык", "bin", remove)),
+            )
+        } else {
+            (
+                ["Игра останется в библиотеке.",
+                 "DASH сохранит изменённые файлы и сохранения."],
+                Some(("Удалить файлы игры", "bin", remove)),
+            )
+        };
+        RemovalPrompt {
+            game: game.title.clone(),
+            copy: format!("{} · {}", game.store.label(), source.dir.display()),
+            help,
+            next,
+        }
     }
 
     pub(super) fn context_menu(&self, i: usize, w: f32, h: f32, cx: &mut Cx) -> Div {
@@ -140,17 +337,7 @@ impl Launcher {
                 icon,
                 A::Ui(Cmd::Transfer(self.rt.transfer_key(index))),
             ));
-        } else if repair {
-            if !self.game_in_use(g) {
-                if let super::home::GameAccess::Repair(ticket) = self.game_access(g) {
-                    rows.push((
-                        "Проверить файлы",
-                        "check",
-                        A::Ui(Cmd::RepairCopy(i, ticket)),
-                    ));
-                }
-            }
-        } else if !self.is_playing(g) {
+        } else if !repair && !self.is_playing(g) {
             rows.push((
                 if !g.owned {
                     "В магазин"
@@ -170,16 +357,14 @@ impl Launcher {
             rows.push(("Выбрать аккаунт", "person", A::Ui(Cmd::SelectOwner(i))));
         }
         rows.extend(self.game_shortcuts(i));
+        rows.extend(self.repair_row(i));
         if g.installed()
-            && !self.is_playing(g)
+            && self.files_available(g)
             && self.transfer_for(g).is_none()
             && g.sources
                 .first()
                 .is_some_and(|s| self.account_owns(&s.target))
         {
-            if !repair {
-                rows.push(("Проверить файлы", "check", A::Ui(Cmd::Repair(i))));
-            }
             if !self.destinations(i).is_empty() {
                 rows.push(("Перенести игру", "disk", A::Show(D::InstallDisk(i))));
             }
@@ -205,16 +390,8 @@ impl Launcher {
                 if private { "check" } else { "lock" },
                 action(G::Private),
             ));
-            if g.installed() && !pending && !self.game_in_use(g) && self.transfer_for(g).is_none() {
-                rows.push((
-                    if g.store == Store::Local {
-                        "Убрать ярлык"
-                    } else {
-                        "Удалить игру"
-                    },
-                    "bin",
-                    A::Show(D::Delete(i)),
-                ));
+            if self.page != P::Storage || self.disk == '*' || self.disk == g.drive {
+                rows.extend(self.removal_row(i));
             }
         }
         let (mx, my) = self.studio.menu_at;
@@ -377,6 +554,127 @@ mod tests {
             .find(|r| r.0 == title)
             .unwrap()
             .2
+    }
+
+    #[gpui::test]
+    fn removal_distinguishes_updates_from_writes_and_binds_the_copy(cx: &mut TestAppContext) {
+        use library::downloads::{Phase, Transfer};
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            a.rt = crate::runtime::Runtime::default();
+            a.page = P::Games;
+            a.games[0].owned = true;
+            for target in [Target::Steam(42), Target::Epic("ns:item:game".into())] {
+                a.games[0].sources = vec![copy(target.clone(), r"D:\Games\Test")];
+                library::select(&mut a.games[0], 0);
+                let mut row = Transfer::pending(target, "Test".into(), Some('D'));
+                row.phase = Phase::Update;
+                a.rt.transfers = vec![row];
+                assert!(matches!(
+                    shortcut(a, 0, "Скрыть из библиотеки"),
+                    A::Ui(Cmd::Game(0, G::Hide))
+                ));
+                a.act(shortcut(a, 0, "Удалить с диска"), cx);
+                let D::Remove(0, key) = a.popup else { panic!("expected confirmation") };
+                assert!(matches!(
+                    a.removal_prompt(0, key).next,
+                    Some((_, _, A::Ui(Cmd::Game(0, G::Remove(k))))) if k == key
+                ));
+                a.rt.transfers[0].phase = Phase::Downloading;
+                assert!(matches!(
+                    a.removal_prompt(0, key).next,
+                    Some((_, _, A::Go(P::Downloads)))
+                ));
+                a.rt.transfers.clear();
+                a.rt.playing.insert(a.games[0].uid.clone());
+                assert!(a.removal_prompt(0, key).next.is_none());
+                a.rt.playing.clear();
+                a.games[0].sources[0].dir = r"D:\Games\Other".into();
+                assert!(a.removal_prompt(0, key).next.is_none());
+                a.act(A::Dismiss, cx);
+            }
+            a.games[0].sources = vec![copy(Target::File(r"D:\Game\run.exe".into()), r"D:\Game")];
+            library::select(&mut a.games[0], 0);
+            a.act(shortcut(a, 0, "Убрать ярлык"), cx);
+            let D::Remove(0, key) = a.popup else { panic!("expected confirmation") };
+            assert!(matches!(a.removal_prompt(0, key).next, Some(("Убрать ярлык", _, _))));
+            a.rt.profile_key = 123;
+            assert!(a.removal_prompt(0, key).next.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn removal_offers_cancel_only_for_controllable_queue(cx: &mut TestAppContext) {
+        use library::downloads::{Phase, Transfer};
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            a.rt = crate::runtime::Runtime::default();
+            let target = Target::Steam(42);
+            a.games[0].owned = true;
+            a.games[0].sources = vec![copy(target.clone(), r"D:\Games\Test")];
+            library::select(&mut a.games[0], 0);
+            let mut row = Transfer::pending(target, "Test".into(), Some('D'));
+            row.phase = Phase::Queued;
+            a.rt.installs.preview_running(row.clone());
+            a.rt.transfers = vec![row];
+            let key = a.removal_key(0).unwrap();
+            let (_, _, action) = a.removal_prompt(0, key).next.unwrap();
+            assert!(matches!(action, A::Ui(Cmd::AskCancel(_))));
+            a.act(action, cx);
+            assert!(a.popup == D::CancelDownload);
+            assert_eq!(a.cancel_prompt().confirm, Some("Отменить загрузку"));
+            a.act(A::Dismiss, cx);
+            a.rt.transfers[0].phase = Phase::Staging;
+            assert!(matches!(a.removal_prompt(0, key).next, Some((_, _, A::Go(P::Downloads)))));
+            a.games[0].drive = '-';
+            a.games[0].sources[0].dir.clear();
+            assert!(a.removal_row(0).is_none());
+            a.rt.transfers[0].phase = Phase::Queued;
+            assert!(matches!(a.removal_row(0), Some((_, _, A::Ui(Cmd::AskCancel(_))))));
+        });
+    }
+
+    #[gpui::test]
+    fn storage_cancellation_names_the_operation_and_rejects_replaced_jobs(cx: &mut TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            a.demo = false;
+            a.rt = crate::runtime::Runtime::default();
+            a.games[0].owned = true;
+            a.games[0].sources = vec![copy(Target::Steam(42), r"D:\Games\Test")];
+            library::select(&mut a.games[0], 0);
+            let key = a.removal_key(0).unwrap();
+            for (remove, label) in [(true, "Отменить удаление"), (false, "Отменить перенос")] {
+                a.rt.transfers = vec![a.rt.installs.test_queued_storage(remove)];
+                let prompt = a.removal_prompt(0, key);
+                let (button, _, action) = prompt.next.unwrap();
+                assert_eq!(button, label);
+                assert!(prompt.help.iter().all(|line| !line.contains("загруз")));
+                a.act(action, cx);
+                assert!(a.popup == D::CancelDownload);
+                let prompt = a.cancel_prompt();
+                assert_eq!(prompt.title, format!("{label}?"));
+                assert_eq!(prompt.back, "Оставить в очереди");
+                assert_eq!(prompt.confirm, Some(label));
+                assert!(prompt.help.iter().all(|line| !line.contains("скачать")));
+                a.act(A::Dismiss, cx);
+                assert!(a.rt.installs.contains(&Target::Steam(42)));
+
+                a.act(action, cx);
+                a.rt.transfers = vec![a.rt.installs.test_queued_storage(!remove)];
+                assert!(a.cancel_prompt().confirm.is_none());
+                a.command(Cmd::ConfirmCancel, cx);
+                assert!(a.rt.installs.contains(&Target::Steam(42)));
+
+                let (_, _, action) = a.removal_prompt(0, key).next.unwrap();
+                a.act(action, cx);
+                a.command(Cmd::ConfirmCancel, cx);
+                assert!(!a.rt.installs.contains(&Target::Steam(42)));
+                assert!(a.games[0].installed());
+            }
+        });
     }
 
     #[gpui::test]
