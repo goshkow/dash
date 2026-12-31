@@ -122,6 +122,8 @@ struct Visit {
 struct ProfileRequest {
     ticket: u64,
     visit: Option<Visit>,
+    // The public page may have been fetched before Steam confirmed a rename.
+    confirmed_name: Option<String>,
 }
 
 const PROFILE_PARALLELISM: usize = 3;
@@ -211,12 +213,9 @@ impl Profiles {
         self.loading.push(ProfileRequest {
             ticket: self.revision,
             visit: Some(visit),
+            confirmed_name: None,
         });
         Some(self.revision)
-    }
-
-    fn pending_visit(&self, ticket: u64) -> Option<Visit> {
-        self.loading.iter().find(|r| r.ticket == ticket)?.visit
     }
 
     fn finish_load(&mut self, ticket: u64) -> Option<Visit> {
@@ -929,6 +928,11 @@ impl Launcher {
                 if current {
                     rt.name = saved.clone();
                 }
+                for request in &mut rt.decorations.loading {
+                    if request.visit.is_some_and(|v| v.friend == owner) {
+                        request.confirmed_name = Some(saved.clone());
+                    }
+                }
                 if let Some(row) = rt.decorations.cache.iter_mut().find(|r| r.0 == owner) {
                     row.2.name = saved;
                 }
@@ -1025,7 +1029,7 @@ impl Launcher {
         let Some(id) = self
             .popup_steam_id()
             .or(shown)
-            .filter(|id| *id > 76561197960265728)
+            .filter(|id| dash_cm::is_person(*id))
         else {
             return;
         };
@@ -1062,12 +1066,24 @@ impl Launcher {
         .detach();
     }
 
-    fn store_profile_details(&mut self, ticket: u64, details: Details) -> bool {
-        let Some(visit) = self.rt.decorations.pending_visit(ticket) else {
+    fn store_profile_details(&mut self, ticket: u64, mut details: Details) -> bool {
+        let Some(request) = self
+            .rt
+            .decorations
+            .loading
+            .iter()
+            .find(|r| r.ticket == ticket)
+        else {
+            return false;
+        };
+        let Some(visit) = request.visit else {
             return false;
         };
         if !self.visit_matches(visit) {
             return false;
+        }
+        if let Some(name) = &request.confirmed_name {
+            details.name.clone_from(name);
         }
         self.rt.decorations.store(visit.friend, details);
         true
@@ -1669,6 +1685,9 @@ mod tests {
             let edit = app.rt.decorations.name.as_mut().unwrap();
             edit.input.replace("Игрок 3", persona::NAME_LIMIT);
             edit.step = Step::Sending;
+            let visit = app.profile_visit(owner);
+            app.rt.decorations.invalidate(owner);
+            let ticket = app.rt.decorations.begin_load(visit).unwrap();
             app.name_result(
                 owner,
                 &next_session.persona(),
@@ -1678,6 +1697,15 @@ mod tests {
             assert_eq!(app.rt.steam.name, "Игрок 3");
             assert_eq!(app.rt.name, "Игрок 3");
             assert!(app.name_edit().unwrap().step == Step::Saved);
+            let stale = Details {
+                name: "Player".into(),
+                level: Some(42),
+                ..Default::default()
+            };
+            assert!(app.store_profile_details(ticket, stale));
+            let data = app.rt.decorations.get(owner).unwrap();
+            assert_eq!(data.name, "Игрок 3");
+            assert_eq!(data.level, Some(42));
         });
     }
 

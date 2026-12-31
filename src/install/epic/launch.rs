@@ -146,7 +146,9 @@ fn session_arg(arg: &str) -> Option<(String, Option<&str>)> {
     let key = key.to_ascii_lowercase();
     match key.as_str() {
         "auth_login" | "auth_password" | "auth_type" | "epicapp" | "epicenv" | "epicuserid"
-        | "epicsandboxid" | "epicusername" | "epiclocale" | "epicportal" => Some((key, inline)),
+        | "epicsandboxid" | "epicusername" | "epiclocale" | "epicportal" | "epicovt" => {
+            Some((key, inline))
+        }
         _ => None,
     }
 }
@@ -448,6 +450,15 @@ mod tests {
             publisher_options(r#"-epiclocale="uk -EpicPortal" -flag "незакрытая кавычка"#).unwrap();
         assert_eq!(args, ["-flag", "незакрытая кавычка"]);
         assert!(language.is_none());
+    }
+
+    #[test]
+    fn publisher_defaults_cannot_supply_a_stale_ownership_token_file() {
+        let (args, _) = publisher_options(
+            r#"-EpicOVT="C:\old account\old.ovt" /epicovt:other --EPICOVT stale.ovt -epicovtSuffix=ok -flag"#,
+        )
+        .unwrap();
+        assert_eq!(args, ["-epicovtSuffix=ok", "-flag"]);
     }
 
     #[test]

@@ -184,6 +184,7 @@ impl Offer {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: Some(self),
         })
     }
@@ -192,11 +193,7 @@ impl Offer {
         let rt = &app.rt;
         if self.profile == 0
             || rt.identity(self.owner).as_ref() != Some(&self.identity)
-            || rt.installs.external.contains(&self.target)
-            || rt
-                .transfers
-                .iter()
-                .any(|t| t.matches(&self.target) && rt.installs.external.contains(&t.target))
+            || rt.installs.external_writer(&self.target)
         {
             return false;
         }
@@ -436,8 +433,8 @@ impl Launcher {
         if self.rt.prefs.game_updates == UpdatePolicy::Manual
             || self.rt.loading
             || queue.offers.is_empty()
-            || self.hold().outside
-            || self.playing_pause()
+            || queue.hold.outside
+            || queue.hold.playing.is_some()
             || queue.jobs.iter().any(|j| j.row.phase != Phase::Paused)
         {
             return;
@@ -622,6 +619,11 @@ impl Launcher {
             }
         }
         let queue = &mut self.rt.installs;
+        // The last projection may still contain our previous offer. Remove
+        // it even when the new scan has no authoritative version for it.
+        self.rt
+            .transfers
+            .retain(|row| row.phase != Phase::Update || !queue.updates.contains(row));
         queue.unverified = unverified;
         queue.offers = offers;
         queue.steam_updates = steam_updates;
@@ -980,6 +982,7 @@ mod tests {
                 resume: false,
                 run_now: false,
                 play_during_session: false,
+                move_files: Default::default(),
                 background: Some(offer.clone()),
             });
             a.rt.installs.running = true;
@@ -1065,6 +1068,11 @@ mod tests {
             assert!(offer.safe_to_update(a));
             a.rt.installs.external.push(target);
             assert!(!offer.safe_to_update(a));
+            // The overlay can hide the actual external row behind our job.
+            a.rt.installs.external[0] = Target::Epic("artifact".into());
+            assert!(!offer.safe_to_update(a));
+            a.rt.installs.external[0] = Target::Epic("other:base:artifact".into());
+            assert!(offer.safe_to_update(a));
             a.rt.installs.external.clear();
             a.rt.accounts.epic.push(epic_account(2, "52"));
             a.rt.accounts.invalidate_owners();
@@ -1095,6 +1103,11 @@ mod tests {
             a.apply_scans(&scans, &Default::default(), cx);
             assert!(a.rt.installs.updates.is_empty());
             assert!(a.rt.installs.known.is_empty());
+            assert!(!a
+                .rt
+                .transfers
+                .iter()
+                .any(|t| t.matches(&scans[0].source.target)));
             a.rt.accounts.epic[0].library = None;
             a.rt.accounts.invalidate_owners();
             a.apply_scans(&scans, &Default::default(), cx);
@@ -1205,6 +1218,7 @@ mod tests {
                 resume: false,
                 run_now: false,
                 play_during_session: false,
+                move_files: Default::default(),
                 background: None,
             });
             a.manage_install(&target, true, cx);

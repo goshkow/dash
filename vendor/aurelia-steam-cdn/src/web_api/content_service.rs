@@ -44,6 +44,14 @@ pub struct CDNServer {
     pub auth_token: Option<String>,
 }
 
+impl CDNServer {
+    /// Otherwise reqwest derives the Host header from the request URL.
+    pub(crate) fn host_override(&self) -> Option<&str> {
+        (!self.vhost.is_empty() && !self.vhost.eq_ignore_ascii_case(&self.host))
+            .then_some(self.vhost.as_str())
+    }
+}
+
 /// Largest accepted server-list body.
 pub const MAX_SERVER_LIST_LEN: usize = 4 << 20;
 
@@ -77,11 +85,15 @@ fn parse_server_list(body: &[u8]) -> Result<Vec<CDNServer>, Error> {
         .into_iter()
         .filter(|server| {
             let ty = server.r#type.as_str();
-            let valid_type = ty.eq_ignore_ascii_case("CDN") || ty.eq_ignore_ascii_case("SteamCache");
+            let valid_type =
+                ty.eq_ignore_ascii_case("CDN") || ty.eq_ignore_ascii_case("SteamCache");
             let is_china = server.host.contains("steamchina")
                 || server.vhost.contains("steamchina")
                 || server.host.contains("cs.steampowered.com")
-                || server.realm.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("steamchina"));
+                || server
+                    .realm
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("steamchina"));
             valid_type && !is_china
         })
         .map(|server| {
@@ -104,6 +116,21 @@ fn parse_server_list(body: &[u8]) -> Result<Vec<CDNServer>, Error> {
 /// Whether `https_support` allows TLS.
 pub fn supports_https(https_support: &str) -> bool {
     matches!(https_support, "mandatory" | "optional")
+}
+
+/// A refusal applies to one route. The same endpoint can serve other virtual hosts.
+pub(crate) fn distinct_servers(mut servers: Vec<CDNServer>) -> Vec<CDNServer> {
+    let mut seen = std::collections::HashSet::new();
+    servers.retain(|server| {
+        let effective_host = server.host_override().unwrap_or(&server.host);
+        seen.insert((
+            server.https,
+            server.host.to_ascii_lowercase(),
+            server.port,
+            effective_host.to_ascii_lowercase(),
+        ))
+    });
+    servers
 }
 
 /// Keep HTTPS servers when any exist.
@@ -160,6 +187,52 @@ mod tests {
         assert!(supports_https("optional"));
         assert!(!supports_https("none"));
         assert!(!supports_https(""));
+    }
+
+    #[test]
+    fn repeats_of_one_endpoint_do_not_consume_the_retry_budget() {
+        let unique = distinct_servers(vec![
+            server("a", true),
+            server("A", true),
+            server("a", false),
+            server("b", true),
+        ]);
+        assert_eq!(
+            unique
+                .iter()
+                .map(|s| (s.host.as_str(), s.port))
+                .collect::<Vec<_>>(),
+            [("a", 443), ("a", 80), ("b", 443)]
+        );
+    }
+
+    #[test]
+    fn retries_keep_distinct_virtual_hosts_and_schemes_on_one_endpoint() {
+        let route = |https, vhost: &str| CDNServer {
+            vhost: vhost.into(),
+            port: 8443,
+            ..server("edge.example", https)
+        };
+        let unique = distinct_servers(vec![
+            route(true, "first.example"),
+            route(true, "FIRST.example"),
+            route(true, "second.example"),
+            route(true, ""),
+            route(true, "EDGE.example"),
+            route(false, "first.example"),
+        ]);
+        assert_eq!(
+            unique
+                .iter()
+                .map(|s| (s.https, s.host_override()))
+                .collect::<Vec<_>>(),
+            [
+                (true, Some("first.example")),
+                (true, Some("second.example")),
+                (true, None),
+                (false, Some("first.example")),
+            ]
+        );
     }
 
     #[test]

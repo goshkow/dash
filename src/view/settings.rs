@@ -664,7 +664,7 @@ impl Launcher {
                     list.insert(1, ("Боковой список игр", Switch(0), A::ToggleBrowser))
                 }
                 if steam {
-                    let (managed, probe) = crate::native::steam_runtime::is_installed_for_display();
+                    let (status, probe) = crate::native::steam_runtime::is_installed_for_display();
                     if let Some(probe) = probe {
                         let task = cx.background_executor().spawn(async move { probe.run() });
                         cx.spawn(async move |weak, cx| {
@@ -687,7 +687,7 @@ impl Launcher {
                         ),
                         (
                             "Встроенный клиент Steam",
-                            steam_module_control(managed),
+                            steam_module_control(status.map(|s| s.installed())),
                             A::Ui(Cmd::InstallSteamRuntime),
                         ),
                         (
@@ -696,9 +696,7 @@ impl Launcher {
                             A::Ui(Cmd::ClearSteamCache),
                         ),
                     ]);
-                    if managed == Some(true)
-                        && !crate::native::steam_client::steam_service_installed()
-                    {
+                    if status.is_some_and(|s| s.needs_service()) {
                         list.push((
                             "Служба VAC (Steam Service)",
                             Link("Установить"),
@@ -890,7 +888,7 @@ impl Launcher {
                     Some("Скачивается с серверов Valve в папку DASH без установщика.")
                 }
                 A::Ui(Cmd::InstallSteamService) => {
-                    Some("Нужна для античита VAC (CS2, Deadlock) на чистой Windows.")
+                    Some("Для игр с защитой VAC. Установка требует прав администратора.")
                 }
                 _ => None,
             };

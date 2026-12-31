@@ -20,7 +20,7 @@ use std::{
 
 mod policy;
 mod send;
-pub(crate) use send::{Sender, BUSY, MAX_CHARS};
+pub(crate) use send::{text as message_text, Sender, BUSY, MAX_CHARS};
 pub(crate) const FILTERED: &str =
     "Epic проверит текст последних сообщений перед показом. DASH не сохранит их на диске";
 
@@ -69,17 +69,7 @@ pub(crate) fn rate_limited(error: &str) -> bool {
 // Retain only a deadline, never a token, account, URL or message.
 static READ_AFTER: AtomicU64 = AtomicU64::new(0);
 
-fn retry_at(value: &str, now: u64) -> Option<u64> {
-    let value = value.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return now.checked_add(seconds);
-    }
-    chrono::DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .timestamp()
-        .try_into()
-        .ok()
-}
+use crate::native::retry_at;
 
 pub(super) fn note_read_limit(response: &reqwest::Response) {
     if response.status() == StatusCode::TOO_MANY_REQUESTS {

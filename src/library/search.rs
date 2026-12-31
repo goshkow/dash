@@ -26,23 +26,27 @@ fn encoded(q: &str) -> String {
     url::form_urlencoded::byte_serialize(q.as_bytes()).collect()
 }
 pub fn epic_uri(title: &str, slug: &str) -> String {
-    let slug = slug.trim_end_matches("/home");
-    let slug = match crate::model::normalize(title).as_str() {
-        _ if !slug.is_empty() => slug,
-        "deadbydaylight" => "dead-by-daylight",
-        "thewitcher3wildhunt" | "thewitcher3" => "the-witcher-3-wild-hunt",
-        "alanwake2" => "alan-wake-2",
-        "fortnite" => "fortnite",
-        "cyberpunk2077" => "cyberpunk-2077",
-        "reddeadredemption2" => "red-dead-redemption-2",
-        "alanwake" => "alan-wake",
-        _ => slug,
-    };
-    if !slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+    // A title alone does not identify a product or edition. Opening a link
+    // must not block the UI while the public catalogue is loading.
+    if let Some(slug) = crate::epic_product::normalized_slug(slug) {
         format!("https://store.epicgames.com/ru/p/{slug}")
     } else {
         format!("https://store.epicgames.com/ru/browse?q={}", encoded(title))
     }
+}
+#[test]
+fn epic_links_preserve_the_selected_edition_and_never_guess_from_a_title() {
+    assert_eq!(
+        epic_uri("Alan Wake II", "/p/other--deluxe/home"),
+        "https://store.epicgames.com/ru/p/other--deluxe"
+    );
+    for unknown in ["", "other--", "../other", "other?ref=123"] {
+        assert_eq!(
+            epic_uri("Fortnite", unknown),
+            "https://store.epicgames.com/ru/browse?q=Fortnite"
+        );
+    }
+    assert!(epic_uri("Title & DLC", "").ends_with("?q=Title+%26+DLC"));
 }
 struct Product {
     slug: String,
@@ -212,6 +216,9 @@ fn steam_search(q: &str, cc: &str, catalog_title: bool) -> Option<Vec<Match>> {
                     return None;
                 }
                 let id = u32::try_from(v["id"].as_u64()?).ok()?;
+                if !is_steam_game_id(id) {
+                    return None;
+                }
                 let title = v["name"].as_str()?.to_owned();
                 let cost = network::steam_amount(
                     cc,
@@ -238,13 +245,12 @@ fn steam_search(q: &str, cc: &str, catalog_title: bool) -> Option<Vec<Match>> {
     )
 }
 pub fn counterpart(title: &str, steam_id: u32, region: Region) -> (u32, String) {
-    let key = crate::model::normalize(title);
-    let id = if !region.includes(Store::Steam) {
+    let id = if !region.includes(Store::Steam) || steam_id != 0 && !is_steam_game_id(steam_id) {
         0
     } else if steam_id != 0 {
         steam_id
     } else {
-        steam_by_title(title, region.steam(), &key)
+        steam_by_title(title, region.steam(), &crate::model::normalize(title))
             .and_then(|r| r.steam)
             .map_or(0, |p| p.0)
     };

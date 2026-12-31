@@ -20,6 +20,22 @@ pub(crate) use epic::{
 pub mod network;
 pub mod search;
 mod steam;
+pub(crate) use steam::COMMON_REDISTRIBUTABLES;
+
+// Exclude sentinel IDs and Steam's shared component from game listings.
+// The download tracker must still see the component's own transfers.
+pub(crate) fn is_steam_game_id(id: u32) -> bool {
+    !matches!(id, 0 | COMMON_REDISTRIBUTABLES | u32::MAX)
+}
+
+#[test]
+fn steam_game_ids_exclude_sentinels_and_shared_redistributables() {
+    assert!([0, COMMON_REDISTRIBUTABLES, u32::MAX]
+        .into_iter()
+        .all(|id| !is_steam_game_id(id)));
+    assert!(is_steam_game_id(42));
+}
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Region {
     only: Option<Store>,
@@ -1090,13 +1106,18 @@ impl Sources {
     }
     #[cfg(test)]
     pub fn fingerprint_with_folders(&self, custom: &[PathBuf]) -> u64 {
-        self.fingerprint_scan(custom, true)
+        self.fingerprint_scan(custom, true, None)
     }
-    pub fn fingerprint_scan(&self, custom: &[PathBuf], discover: bool) -> u64 {
+    pub fn fingerprint_scan(
+        &self,
+        custom: &[PathBuf],
+        discover: bool,
+        profile: Option<u64>,
+    ) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut files = vec![];
-        steam::sources(self, &mut files);
-        epic::sources(&self.epic, &self.classic, &mut files);
+        steam::sources(self, &mut files, profile);
+        epic::sources(&self.epic, &self.classic, &mut files, profile.is_none());
         if discover {
             files.extend(self.roots.iter().cloned());
             files.extend(discovery::custom_roots(&self.roots));
@@ -1104,6 +1125,9 @@ impl Sources {
         files.push(crate::install::registry());
         files.sort_unstable();
         let mut hash = DefaultHasher::new();
+        // LastPlayed in a machine-wide ACF belongs to the active client user.
+        self.active.hash(&mut hash);
+        profile.hash(&mut hash);
         discovery::hash_search_folders(custom, &mut hash);
         for path in files {
             path.hash(&mut hash);
@@ -2017,6 +2041,29 @@ mod tests {
         assert_eq!(report.contacts[0].name, "Friend");
         assert_eq!(Path::new(&report.contacts[0].avatar), friend.as_path());
     }
+    #[test]
+    fn library_watcher_follows_the_same_owner_as_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = empty(tmp.path());
+        let cloud = |n| {
+            paths.steam.join(format!(
+                "userdata/{n}/config/cloudstorage/cloud-storage-namespace-1.json"
+            ))
+        };
+        put(cloud(11), "[]");
+        put(cloud(22), "[]");
+        let epic = paths.epic.join("cache/prod/account/example");
+        put(epic.join("library-cache.json"), "{}");
+        let owner = Some(76_561_197_960_265_728u64 + 22);
+        let stamp = || paths.fingerprint_scan(&[], false, owner);
+        let before = stamp();
+        put(cloud(11), "[1]");
+        put(epic.join("playtime-cache.json"), "{}");
+        assert_eq!(before, stamp());
+        put(cloud(22), "[2]");
+        assert_ne!(before, stamp());
+    }
+
     #[test]
     fn steam_shelves_follow_dash_owner_even_if_local_steam_switches_or_disappears() {
         let tmp = tempfile::tempdir().unwrap();

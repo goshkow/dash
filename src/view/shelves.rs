@@ -657,7 +657,7 @@ impl Launcher {
                 let key = ArtSource::Library.key(game, Cover);
                 let title = game.title.clone();
                 let button = if self.list {
-                    self.row_button(i, row, w, false, cx).top(px(row - y))
+                    self.row_button(i, row, w, cx).top(px(row - y))
                 } else {
                     self.card_button(i, x, row, cw, cx)
                 };

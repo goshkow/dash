@@ -30,7 +30,7 @@ impl Queue {
     fn uses_folder(&self, disk: char) -> bool {
         self.jobs.iter().any(|j| {
             (j.operation == Operation::Install && j.row.disk == Some(disk))
-                || matches!(&j.operation,Operation::Move(folder) if library::drive(folder)==disk)
+                || matches!(&j.operation,Operation::Move { root: folder, .. } if library::drive(folder)==disk)
         })
     }
 }
@@ -249,7 +249,7 @@ mod tests {
         let mut q = crate::install::grants::tests::queue();
         assert!(q.uses_folder('D'));
         assert!(!q.uses_folder('C'));
-        q.jobs[0].operation = Operation::Move(PathBuf::from(r"C:\New Folder"));
+        q.jobs[0].operation = Operation::Move { root: PathBuf::from(r"C:\New Folder"), record: [0; 32] };
         assert!(!q.uses_folder('D'));
         assert!(q.uses_folder('C'));
         q.jobs.clear();

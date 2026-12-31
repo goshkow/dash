@@ -19,7 +19,7 @@ fn repairable(record: &Record, load: impl FnOnce(&Record) -> Result<Inventory>) 
     // catalog identity and directory, independently of any launcher metadata.
     let published = match &record.target {
         Target::Steam(id) => {
-            *id != 0 && *id != 228980 && record.version.parse::<u64>().unwrap_or_default() != 0
+            library::is_steam_game_id(*id) && record.version.parse::<u64>().unwrap_or_default() != 0
         }
         Target::Epic(app) => {
             epic_target(app)
@@ -106,10 +106,14 @@ fn repairable(record: &Record, load: impl FnOnce(&Record) -> Result<Inventory>) 
             return true;
         }
     }
-    // Fallback for games whose surviving files are all larger than 4 MiB:
-    // verify one existing indexed file matching exact size (bounded read).
+    // Bound the entire fallback, not each file separately. Several damaged
+    // archives must not turn library discovery into a full integrity scan.
+    const LARGE_BUDGET: u64 = 64 * 1024 * 1024;
+    let mut remaining = LARGE_BUDGET;
     for (path, (size, hash)) in &files {
-        if *size <= BUDGET || path.as_os_str().eq_ignore_ascii_case(exe.as_os_str()) {
+        if *size <= BUDGET || (*size <= LARGE_BUDGET && *size > remaining)
+            || path.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+        {
             continue;
         }
         let Ok(Some(file)) = checked(&record.directory, path).and_then(|p| partial_file(&p, false))
@@ -117,7 +121,8 @@ fn repairable(record: &Record, load: impl FnOnce(&Record) -> Result<Inventory>) 
             continue;
         };
         if file.metadata().is_ok_and(|m| m.len() == *size) {
-            if *size <= 64 * 1024 * 1024 {
+            if *size <= LARGE_BUDGET {
+                remaining -= size;
                 if matches_contents(&mut file.take(*size + 1), hash, None).unwrap_or(false) {
                     return true;
                 }
@@ -207,7 +212,7 @@ fn restore_with_index(
         return false;
     }
     let i = match &record.target {
-        Target::Steam(id) if *id != 0 && *id != 228980 => {
+        Target::Steam(id) if library::is_steam_game_id(*id) => {
             let i = library::index(games, *id, title, Store::Steam, format!("steam:{id}"));
             let g = &mut games[i];
             g.steam = *id;
@@ -245,8 +250,9 @@ fn restore_source(source: &mut Launch, record: &Record, repair: bool) -> bool {
     if source.target != record.target {
         return false;
     }
+    let same_dir = || super::storage::selected_folder(&record.directory, &source.dir);
     if record.removed {
-        if source.dir != record.directory || !record.still_removed() {
+        if !same_dir() || !record.still_removed() {
             return false;
         }
         source.dir.clear();
@@ -255,11 +261,11 @@ fn restore_source(source: &mut Launch, record: &Record, repair: bool) -> bool {
     }
     if record.index.is_empty()
         && source.dir.is_absolute()
-        && (source.dir != record.directory || source.bytes != 0)
+        && (source.bytes != 0 || !same_dir())
     {
         return false;
     }
-    if repair && source.dir.is_absolute() && source.dir != record.directory {
+    if repair && source.dir.is_absolute() && !same_dir() {
         return false;
     }
     source.dir.clone_from(&record.directory);
@@ -583,6 +589,7 @@ mod tests {
         assert_eq!(source.dir, old.directory);
         old.removed = true;
         old.retained_exe = old.executable_stamp();
+        source.dir = temp.path().join(r"STEAMAPPS\.\common\\OLD");
         assert!(restore_source(&mut source, &old, false));
         assert!(source.dir.as_os_str().is_empty());
     }

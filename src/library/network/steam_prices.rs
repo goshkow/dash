@@ -40,7 +40,7 @@ pub(super) fn currency<'a>(cc: &str, option: &'a Value) -> &'a str {
     ""
 }
 
-pub(super) fn paid(cc: &str, option: &Value) -> Option<(String, u32)> {
+pub(crate) fn paid(cc: &str, option: &Value) -> Option<(String, u32)> {
     let pct = [
         "combined_discount_pct",
         "discount_pct",

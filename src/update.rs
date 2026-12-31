@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
+    path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -24,13 +25,19 @@ fn version(s: &str) -> Option<[u32; 3]> {
     fields.next().is_none().then_some(result)
 }
 
-fn release<'a>(data: &'a Value, current: &str) -> Option<(&'a str, &'a str, u64)> {
+#[derive(Debug, PartialEq)]
+enum Release<'a> {
+    Current,
+    Installer(&'a str, [u8; 32], u64),
+}
+
+fn release<'a>(data: &'a Value, current: &str) -> Option<Release<'a>> {
     let tag = data["tag_name"].as_str()?;
-    if data["draft"] != false
-        || data["prerelease"] != false
-        || version(tag.strip_prefix('v')?)? <= version(current)?
-    {
+    if data["draft"] != false || data["prerelease"] != false {
         return None;
+    }
+    if version(tag.strip_prefix('v')?)? <= version(current)? {
+        return Some(Release::Current);
     }
     let asset = data["assets"]
         .as_array()?
@@ -38,10 +45,43 @@ fn release<'a>(data: &'a Value, current: &str) -> Option<(&'a str, &'a str, u64)
         .find(|a| a["name"] == ASSET && a["state"] == "uploaded")?;
     let hash = asset["digest"].as_str()?.strip_prefix("sha256:")?;
     let size = asset["size"].as_u64()?;
-    (hash.len() == 64
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && (1..=192 * 1024 * 1024).contains(&size))
-    .then_some((tag, hash, size))
+    if !(1..=native::MAX_INSTALLER_BYTES as u64).contains(&size)
+        || hash.len() != 64
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(Release::Installer(tag, digest, size))
+}
+
+// Keep the verified file open without write or delete sharing until spawn.
+// Check the length first and stream the digest even for a large cached setup.
+fn verified_installer(path: &Path, hash: [u8; 32], size: u64) -> Option<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let mut file = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() != size {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    let mut buf = [0; 65536];
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).ok()?;
+        digest.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    (<[u8; 32]>::from(digest.finalize()) == hash).then_some(file)
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -124,27 +164,14 @@ fn prepare(events: async_channel::Sender<State>) -> Option<Check> {
         false,
     )?)
     .ok()?;
-    if data["draft"] == false
-        && data["prerelease"] == false
-        && version(data["tag_name"].as_str()?.strip_prefix('v')?)?
-            <= version(env!("CARGO_PKG_VERSION"))?
-    {
+    let Release::Installer(tag, hash, size) = release(&data, env!("CARGO_PKG_VERSION"))? else {
         return Some(Check::Current);
-    }
-    let (tag, hash, size) = release(&data, env!("CARGO_PKG_VERSION"))?;
+    };
     let dir = library::data_path().join("updates");
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join(ASSET);
-    let valid = |bytes: &[u8]| {
-        bytes.len() as u64 == size
-            && Sha256::digest(bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                == hash
-    };
     // Keep a checked installer across restarts if a game was active.
-    if !fs::read(&path).is_ok_and(|bytes| valid(&bytes)) {
+    let verified = verified_installer(&path, hash, size).or_else(|| {
         let mut last = 0;
         let _ = events.try_send(State::Downloading(tag.into(), 0));
         let bytes = native::fetch_progress(
@@ -161,14 +188,15 @@ fn prepare(events: async_channel::Sender<State>) -> Option<Check> {
             },
         )?;
         let _ = events.try_send(State::Verifying(tag.into()));
-        if !valid(&bytes) {
+        if bytes.len() as u64 != size || <[u8; 32]>::from(Sha256::digest(&bytes)) != hash {
             return None;
         }
-        let tmp = path.with_extension("part");
-        fs::write(&tmp, bytes).ok()?;
-        fs::rename(tmp, &path).ok()?;
-    }
-    let mut child = Command::new(path)
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        tmp.write_all(&bytes).ok()?;
+        drop(tmp.persist(&path).ok()?);
+        verified_installer(&path, hash, size)
+    })?;
+    let mut child = Command::new(&path)
         .arg("--upgrade")
         .arg(std::process::id().to_string())
         .creation_flags(0x08000000)
@@ -176,6 +204,7 @@ fn prepare(events: async_channel::Sender<State>) -> Option<Check> {
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
+    drop(verified);
     let mut ready = [0];
     child.stdout.take()?.read_exact(&mut ready).ok()?;
     (ready == [1]).then_some(Check::Prepared(tag.into(), child))
@@ -358,17 +387,54 @@ pub fn watch(cx: &mut Cx) -> Updater {
 fn selects_only_newer_stable_verified_installers() {
     let mut value = serde_json::json!({"tag_name":"v0.3.10","draft":false,"prerelease":false,
         "assets":[{"name":ASSET,"digest":format!("sha256:{}","a".repeat(64)),"state":"uploaded","size":100}]});
-    assert!(release(&value, "0.3.9").is_some());
-    assert!(release(&value, "0.3.10").is_none());
-    assert!(release(&value, "0.4.0").is_none());
+    assert_eq!(
+        release(&value, "0.3.9"),
+        Some(Release::Installer("v0.3.10", [0xaa; 32], 100))
+    );
+    assert_eq!(release(&value, "0.3.10"), Some(Release::Current));
+    assert_eq!(release(&value, "0.4.0"), Some(Release::Current));
+    value["assets"][0]["digest"] = format!("sha256:{}", "A".repeat(64)).into();
+    value["assets"][0]["size"] = native::MAX_INSTALLER_BYTES.into();
+    assert_eq!(
+        release(&value, "0.3.9"),
+        Some(Release::Installer(
+            "v0.3.10",
+            [0xaa; 32],
+            native::MAX_INSTALLER_BYTES as u64
+        ))
+    );
+    for size in [0, native::MAX_INSTALLER_BYTES + 1] {
+        value["assets"][0]["size"] = size.into();
+        assert!(release(&value, "0.3.9").is_none());
+    }
+    value["assets"][0]["size"] = 100.into();
     value["prerelease"] = true.into();
     assert!(release(&value, "0.3.9").is_none());
     value["prerelease"] = false.into();
     value["tag_name"] = "v0.4.0-beta".into();
     assert!(release(&value, "0.3.9").is_none());
     value["tag_name"] = "v0.4.0".into();
+    value["assets"][0]["digest"] = format!("sha256:{}", "+1".repeat(32)).into();
+    assert!(release(&value, "0.3.9").is_none());
     value["assets"][0]["digest"] = Value::Null;
     assert!(release(&value, "0.3.9").is_none());
+}
+
+#[test]
+fn cached_installer_requires_exact_bytes_and_stays_locked_until_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(ASSET);
+    let data = vec![42u8; 65537];
+    let hash = Sha256::digest(&data).into();
+    let size = data.len() as u64;
+    fs::write(&path, data).unwrap();
+    assert!(verified_installer(&path, hash, size - 1).is_none());
+    assert!(verified_installer(&path, [0; 32], size).is_none());
+    let checked = verified_installer(&path, hash, size).unwrap();
+    assert!(fs::write(&path, b"changed").is_err());
+    assert!(fs::remove_file(&path).is_err());
+    drop(checked);
+    fs::remove_file(&path).unwrap();
 }
 
 #[test]

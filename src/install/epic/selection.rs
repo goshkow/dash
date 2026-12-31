@@ -558,6 +558,15 @@ pub(super) enum Mode<'a> {
 }
 
 impl Mode<'_> {
+    pub(super) fn check_hash(self, hash: &str) -> Result<()> {
+        if let Self::Confirmed(c) | Self::Imported(c, _) = self {
+            if !c.hash.eq_ignore_ascii_case(hash) {
+                return Err(CHANGED);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn read(
         self,
         data: &[u8],
@@ -572,11 +581,7 @@ impl Mode<'_> {
                 }));
             }
         }
-        if let Self::Confirmed(c) | Self::Imported(c, _) = self {
-            if !c.hash.eq_ignore_ascii_case(hash) {
-                return Err(CHANGED);
-            }
-        }
+        self.check_hash(hash)?;
         let original = match self {
             Self::Installed(_, _, s) if !s.packages.requested.is_empty() => Some(&s.packages),
             Self::Imported(_, saved) => Some(saved),

@@ -1,30 +1,7 @@
 //! Valve's updater consumes the original archive names. The plain ZIP and
 //! the VZ representation have different sizes and different digests.
 use super::*;
-use keyvalues_parser::{Obj, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-fn one<'a>(obj: &'a Obj<'_>, key: &str) -> Result<Option<&'a Value<'a>>, &'static str> {
-    let mut values = obj
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
-        .flat_map(|(_, values)| values);
-    let first = values.next();
-    if values.next().is_some() {
-        return Err(MANIFEST_FAILED);
-    }
-    Ok(first)
-}
-
-fn selected<'a>(obj: &'a Obj<'_>, name: &str) -> Result<&'a Obj<'a>, &'static str> {
-    let sub = if name.eq_ignore_ascii_case("steam_win64") {
-        one(obj, "steamrow")?
-    } else {
-        let win10 = one(obj, "win10")?;
-        win10.or(one(obj, "win7-64")?)
-    };
-    sub.map_or(Ok(obj), |value| value.get_obj().ok_or(MANIFEST_FAILED))
-}
 
 fn archive_stem(name: &str, vz: bool) -> Result<&str, &'static str> {
     let marker = if vz { ".zip.vz." } else { ".zip." };
@@ -57,26 +34,14 @@ pub(super) fn archive_name(name: &str) -> bool {
 }
 
 pub(super) fn packages(raw: &str) -> Result<(String, Vec<Package>), &'static str> {
-    let (version, mut packages) = parse_manifest(raw)?;
-    // Reopen only the parsing view. Never serialize or edit Valve's signed text.
-    let text = raw.trim_start_matches('\u{feff}').trim_end_matches('\0');
-    let document = format!("\"manifest\"\n{{\n{text}\n}}\n");
-    let kv = keyvalues_parser::parse(&document).map_err(|_| MANIFEST_FAILED)?;
-    let root = one(kv.value.get_obj().ok_or(MANIFEST_FAILED)?, "win64")?
-        .and_then(|v| v.get_obj())
-        .ok_or(MANIFEST_FAILED)?;
-    let mut entries = root
-        .iter()
-        .filter_map(|(name, values)| Some((name.as_ref(), values.first()?.get_obj()?)));
-    let mut names = std::collections::HashSet::new();
-    for package in &mut packages {
-        let (name, obj) = entries.next().ok_or(MANIFEST_FAILED)?;
-        let chosen = selected(obj, name)?;
-        if parse_package_obj(name, chosen)? != *package
-            || one(chosen, "file")?.and_then(|v| v.get_str()) != Some(package.file.as_str())
-        {
-            return Err(MANIFEST_FAILED);
-        }
+    manifest(raw).map(|(version, _, transport)| (version, transport))
+}
+
+pub(super) fn manifest(raw: &str) -> Result<(String, Vec<Package>, Vec<Package>), &'static str> {
+    let mut names = HashSet::new();
+    let mut transport = Vec::new();
+    let (version, plain) = parse_manifest_with(raw, |plain, chosen| {
+        let mut package = plain.clone();
         let stem = archive_stem(&package.file, false)?;
         match (one(chosen, "zipvz")?, one(chosen, "sha2vz")?) {
             (None, None) => {}
@@ -103,11 +68,10 @@ pub(super) fn packages(raw: &str) -> Result<(String, Vec<Package>), &'static str
         if !names.insert(package.file.to_ascii_lowercase()) {
             return Err(MANIFEST_FAILED);
         }
-    }
-    if entries.next().is_some() {
-        return Err(MANIFEST_FAILED);
-    }
-    Ok((version, packages))
+        transport.push(package);
+        Ok(())
+    })?;
+    Ok((version, plain, transport))
 }
 
 // Unlike the flat receipt this also retains files hidden by a later archive.
@@ -413,8 +377,9 @@ mod tests {
             fields("bins", false)
         );
         let raw = fixture(&fields("steam_win64_steamrow", true), &extra);
-        let (version, found) = packages(&raw).unwrap();
+        let (version, plain, found) = manifest(&raw).unwrap();
         let (original, mut expected) = parse_manifest(&raw).unwrap();
+        assert_eq!(plain, expected);
         let row = expected
             .iter_mut()
             .find(|p| p.name == "steam_win64")
@@ -423,6 +388,21 @@ mod tests {
         row.size = 72;
         row.sha256 = "d".repeat(64);
         assert_eq!((version, found), (original, expected));
+    }
+
+    #[test]
+    fn installed_and_downloaded_manifests_reject_ambiguous_platforms() {
+        let row = fields("steam", false);
+        let extra = fields("bins", false);
+        for bad in [
+            format!(r#""bins" {{ "win10" {{ {extra} }} "WIN10" {{ {extra} }} }}"#),
+            format!(r#""bins" {{ "win7-64" {{ {extra} }} "WIN10" "invalid" }}"#),
+            format!(r#""bins" {{ "win7-64" {{ {extra} }} "Win7-64" {{ {extra} }} }}"#),
+        ] {
+            let raw = fixture(&row, &bad);
+            assert_eq!(parse_manifest(&raw), Err(MANIFEST_FAILED));
+            assert_eq!(manifest(&raw), Err(MANIFEST_FAILED));
+        }
     }
 
     #[test]

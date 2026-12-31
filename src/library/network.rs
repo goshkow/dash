@@ -4,6 +4,7 @@ mod artwork;
 mod epic_preview;
 mod steam_prices;
 pub(crate) use artwork::{app_url, cached_steam_art, hashed_art, steam_art};
+pub(crate) use steam_prices::paid as steam_option_price;
 use artwork::{card_image, store_urls};
 
 pub fn image_cache(u: &str) -> Option<PathBuf> {
@@ -381,7 +382,7 @@ fn missing_epic_offer(data: &Value, error: &Value) -> Option<()> {
 
 // A carousel or an announcement can survive a failed regional offer query.
 // Do not let it replace a populated layout or memoize two hours of misses.
-fn epic_layout_currency<'a>(data: &'a Value, country: &str) -> Option<&'a str> {
+pub(crate) fn epic_layout_currency<'a>(data: &'a Value, country: &str) -> Option<&'a str> {
     if data.get("error").is_some() {
         return None;
     }
@@ -481,6 +482,13 @@ fn cacheable_document(host: &str, path: &str, data: &Value) -> bool {
         "store-content.ak.epicgames.com" if path == "/api/ru/content/blog" => {
             data.as_array().is_some_and(|v| !v.is_empty())
         }
+        "store-content.ak.epicgames.com" if path.starts_with("/api/") => {
+            if let Some((_, slug)) = path.split_once("/content/products/") {
+                crate::epic_product::product_document(data, slug)
+            } else {
+                data.as_object().is_some_and(|o| !o.is_empty())
+            }
+        }
         _ => data.as_object().is_some_and(|o| !o.is_empty()),
     }
 }
@@ -519,6 +527,17 @@ fn incomplete_store_replies_are_not_kept_for_hours() {
     assert!(!more(json!([0])));
     assert!(!more(json!([u32::MAX])));
     assert!(!more(json!(["name"])));
+    let product = |data| {
+        cacheable_document(
+            "store-content.ak.epicgames.com",
+            "/api/ru/content/products/orbit",
+            &data,
+        )
+    };
+    assert!(product(json!({"_slug":"orbit","pages":[{"type":"productHome"}]})));
+    assert!(product(json!({"data":{"navTitle":"Orbit"}})));
+    assert!(!product(json!({"_slug":"other","pages":[{"type":"productHome"}]})));
+    assert!(!product(json!({"message":"busy","data":{}})));
     for (host, path, ok) in [
         (
             "store-site-backend-static.ak.epicgames.com",
@@ -679,8 +698,13 @@ fn one_line(input: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn hardware(title: &str) -> bool {
-    let key = crate::model::normalize(title);
+fn hardware(item: &Value) -> bool {
+    // StoreBrowse can identify a physical purchase even for a newly released
+    // device. Featured categories often supply only the title.
+    if let Some(shipping) = item["best_purchase_option"]["requires_shipping"].as_bool() {
+        return shipping;
+    }
+    let key = crate::model::normalize(text(&item["name"]));
     [
         "steamdeck",
         "steamframe",
@@ -1065,17 +1089,31 @@ pub fn cache_photo(person: &mut Contact, previous: &str) {
     }
 }
 
+fn app_id(row: &Value) -> Option<u32> {
+    let id = u32::try_from(row["appid"].as_u64()?).ok()?;
+    is_steam_game_id(id).then_some(id)
+}
+
+#[test]
+fn steam_game_rows_never_truncate_or_import_runtime_ids() {
+    use serde_json::json;
+    for bad in [0, u64::from(COMMON_REDISTRIBUTABLES), u64::from(u32::MAX), (1 << 32) + 42] {
+        assert_eq!(app_id(&json!({"appid":bad})), None);
+    }
+    assert_eq!(app_id(&json!({"appid":42})), Some(42));
+}
+
 pub fn owned(r: &mut Report) {
     if r.user == 0 {
         return;
     }
     let Some(v)=api(&format!("/IPlayerService/GetOwnedGames/v1/?steamid={}&include_appinfo=true&include_played_free_games=true",r.user))else{return};
     for row in v["response"]["games"].as_array().into_iter().flatten() {
-        let Some(id) = row["appid"].as_u64().map(|n| n as u32) else {
+        let Some(id) = app_id(row) else {
             continue;
         };
         let title = text(&row["name"]);
-        if title.is_empty() || id == 228980 {
+        if title.is_empty() {
             continue;
         }
         art::remember_steam_icon(id, text(&row["img_icon_url"]));
@@ -1091,9 +1129,9 @@ pub fn owned(r: &mut Report) {
         );
         g.time = g
             .time
-            .max(row["playtime_forever"].as_u64().unwrap_or(0) as u32);
+            .max(row["playtime_forever"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32);
         if let Some(mins) = row["playtime_2weeks"].as_u64() {
-            g.recent = mins as u32
+            g.recent = mins.min(u64::from(u32::MAX)) as u32
         }
         g.stamp = g
             .stamp
@@ -1311,7 +1349,7 @@ fn steam_prices_keep_minor_units_and_reject_another_market() {
 }
 
 pub fn price(app: u32, region: Region) -> Option<String> {
-    if app == 0 {
+    if !is_steam_game_id(app) {
         return None;
     }
     let cc = region.steam();
@@ -1422,9 +1460,9 @@ impl EpicPrice {
         if self.ends.is_some_and(|end| at >= end) {
             return None;
         }
-        let slug = slug.trim().trim_end_matches("/home");
+        let slug = crate::epic_product::page_key(slug);
         if !slug.is_empty() && !self.slug.is_empty() {
-            if !self.slug.eq_ignore_ascii_case(slug) {
+            if !crate::epic_product::page_key(&self.slug).eq_ignore_ascii_case(slug) {
                 return None;
             }
         } else if self.title.trim().to_lowercase() != title.trim().to_lowercase() {
@@ -1451,7 +1489,7 @@ fn collapse_epic_aliases(rows: Vec<EpicSale>) -> Vec<EpicSale> {
     let mut positions = HashMap::<_, usize>::new();
     let mut out: Vec<EpicSale> = Vec::with_capacity(rows.len());
     for mut row in rows {
-        let slug = row.slug.trim().trim_end_matches("/home");
+        let slug = crate::epic_product::page_key(&row.slug);
         if !slug.is_empty() && !row.epic_items.is_empty() {
             // epic_items returns a sorted, unique list of namespace:item keys.
             let key = (slug.to_ascii_lowercase(), row.epic_items.clone());
@@ -1794,6 +1832,7 @@ impl Storefront {
                 .find(|m| m["pageType"] == "productHome")
                 .map(|m| text(&m["pageSlug"]))
                 .unwrap_or_else(|| text(&item["productSlug"]));
+            let slug = crate::epic_product::page_key(slug);
             let Some(deadline) = crate::epic_product::offer_deadline(item, at as i64) else {
                 continue;
             };
@@ -1807,7 +1846,7 @@ impl Storefront {
                     key.clone(),
                     EpicPrice {
                         title: name.into(),
-                        slug: slug.trim_end_matches("/home").into(),
+                        slug: slug.into(),
                         label: price_label.clone(),
                         ends,
                     },
@@ -1926,7 +1965,7 @@ fn giveaway_end(item: &Value, at: u64) -> Option<u64> {
         v.as_str()?
             .parse::<jiff::Timestamp>()
             .ok()
-            .map(|t| t.as_second() as u64)
+            .and_then(|t| u64::try_from(t.as_second()).ok())
     };
     item["promotions"]["promotionalOffers"]
         .as_array()?
@@ -2021,7 +2060,7 @@ fn steam_gifts(cc: &str) -> SteamGifts {
     let gifts = browse_items(&ids, cc)
         .iter()
         .filter_map(|v| {
-            let id = u32::try_from(v["appid"].as_u64()?).ok()?;
+            let id = app_id(v)?;
             if !ids.contains(&id) || terms.contains_key(&id) {
                 return None;
             }
@@ -2088,7 +2127,7 @@ pub(crate) fn short_descriptions(ids: &[u32], cc: &str) -> HashMap<u32, String> 
     browse_items(ids, cc)
         .iter()
         .filter_map(|row| {
-            let id = u32::try_from(row["appid"].as_u64()?).ok()?;
+            let id = app_id(row)?;
             let description = one_line(text(&row["basic_info"]["short_description"]));
             (ids.contains(&id) && !description.is_empty()).then_some((id, description))
         })
@@ -2110,7 +2149,7 @@ pub(crate) fn browse_items(ids: &[u32], cc: &str) -> Vec<Value> {
     );
     let rows = result.map(browse_rows).unwrap_or_default();
     for row in &rows {
-        if let Some(id) = row["appid"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+        if let Some(id) = app_id(row) {
             art::remember_steam_icon(id, text(&row["assets"]["community_icon"]));
         }
     }
@@ -2161,9 +2200,7 @@ pub(crate) fn asset(item: &Value, slots: &[&str]) -> Option<String> {
     {
         Some(template) => template.replace("${FILENAME}", file),
         None => {
-            let id = u32::try_from(item["appid"].as_u64()?)
-                .ok()
-                .filter(|id| *id != 0)?;
+            let id = app_id(item)?;
             format!("steam/apps/{id}/{file}")
         }
     };
@@ -2434,7 +2471,7 @@ fn releases(rows: &Value, at: u64, cc: &str) -> (Vec<Ranked>, HashMap<u32, Strin
         .flatten()
         .enumerate()
         .filter_map(|(position, row)| {
-            let id = u32::try_from(row["appid"].as_u64()?).ok()?;
+            let id = app_id(row)?;
             let name = text(&row["name"]).trim();
             let (released, reviews, positive) = first_launch(row)?;
             let age = at.checked_sub(released)?;
@@ -2449,9 +2486,8 @@ fn releases(rows: &Value, at: u64, cc: &str) -> (Vec<Ranked>, HashMap<u32, Strin
                 &option["final_price_in_cents"]
             };
             let price = price.as_u64().or_else(|| price.as_str()?.parse().ok())?;
-            if id == 0
-                || name.is_empty()
-                || hardware(name)
+            if name.is_empty()
+                || hardware(row)
                 || age >= 90 * RELEASE_DAY
                 || row["release"]["steam_release_date"].as_u64()? > at
                 || !ids.insert(id)
@@ -2659,13 +2695,13 @@ fn featured(region: Region) -> Storefront {
                 let Some(id) = item["id"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| !matches!(n, 0 | u32::MAX))
+                    .filter(|&n| is_steam_game_id(n))
                 else {
                     continue;
                 };
                 let name = text(&item["name"]).trim();
                 if name.is_empty()
-                    || hardware(name)
+                    || hardware(item)
                     || !seen.insert(id)
                     || !names.insert(crate::model::recommendation_key(name))
                 {
@@ -3030,10 +3066,13 @@ fn steam_recommendation_art_and_purchases_use_public_catalog_data() {
 
 #[test]
 fn store_text_and_categories() {
+    use serde_json::json;
     assert_eq!(one_line("A <br/> B\r\n&amp; C"), "A B & C");
-    assert!(hardware("Steam Frame"));
-    assert!(hardware("Steam Deck™ OLED"));
-    assert!(!hardware("SteamWorld Dig 2"));
+    assert!(hardware(&json!({"name":"Steam Frame"})));
+    assert!(hardware(&json!({"name":"Steam Deck™ OLED"})));
+    assert!(!hardware(&json!({"name":"SteamWorld Dig 2"})));
+    assert!(hardware(&json!({"name":"New device","best_purchase_option":{"requires_shipping":true}})));
+    assert!(!hardware(&json!({"name":"Steam Deck Builder","best_purchase_option":{"requires_shipping":false}})));
 }
 #[cfg(test)]
 mod profile_tests {
@@ -3156,6 +3195,8 @@ mod profile_tests {
         let price = &page.epic_prices["orbit"];
         let end = price.ends.unwrap();
         assert_eq!(price.current("Orbit", "orbit", end - 1), Some("Бесплатно"));
+        assert_eq!(price.current("Orbit", "/p/orbit/home/", end - 1), Some("Бесплатно"));
+        assert!(price.current("Orbit", "p/orbit--deluxe/", end - 1).is_none());
         assert!(price.current("Orbit", "orbit", end).is_none());
         assert!(price.current("Orbit", "orbit-two", end - 1).is_none());
         assert!(price.current("Orbit", "", end - 1).is_none());

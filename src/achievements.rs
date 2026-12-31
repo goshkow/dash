@@ -16,7 +16,9 @@ pub(crate) mod epic;
 mod player;
 mod shared;
 struct Entry {
-    account: Option<Owner>,
+    account: Owner,
+    epoch: u64,
+    ticket: u64,
     requested: Instant,
     played: (u64, u32),
     awards: Vec<Award>,
@@ -66,6 +68,7 @@ pub struct State {
     owner: Option<Owner>,
     session: u64,
     games: HashMap<u32, Entry>,
+    counter: u64,
     picked: HashMap<u32, u64>,
     epic: shared::Book,
     icons: std::cell::RefCell<IconQueue>,
@@ -83,21 +86,23 @@ impl State {
         rescan && !self.games.is_empty()
     }
 
-    fn request(&mut self, id: u32, played: (u64, u32), account: Option<Owner>) -> Option<Instant> {
+    fn request(&mut self, id: u32, played: (u64, u32), account: Owner, epoch: u64) -> Option<u64> {
         if self
             .games
             .get(&id)
-            .is_some_and(|entry| entry.account != account)
+            .is_some_and(|entry| entry.account != account || entry.epoch != epoch)
         {
             self.games.remove(&id);
         }
         let now = Instant::now();
+        let ticket = self.counter.wrapping_add(1);
         if let Some(entry) = self.games.get_mut(&id) {
             let ttl = if entry.awards.is_empty() { 60 } else { 300 };
             if entry.played == played && entry.requested.elapsed().as_secs() < ttl {
                 return None;
             }
             entry.requested = now;
+            entry.ticket = ticket;
             entry.played = played;
             entry.pending = true;
         } else {
@@ -110,6 +115,8 @@ impl State {
                 id,
                 Entry {
                     account,
+                    epoch,
+                    ticket,
                     requested: now,
                     played,
                     awards: vec![],
@@ -118,7 +125,8 @@ impl State {
                 },
             );
         }
-        Some(now)
+        self.counter = ticket;
+        Some(ticket)
     }
 }
 
@@ -135,6 +143,14 @@ impl Owner {
 }
 
 impl Launcher {
+    fn steam_progress_matches(&self, game: &crate::model::Game, owner: Option<Owner>) -> bool {
+        match (game.award_account, owner) {
+            (None, None) => true, // Local Steam progress without a linked CM profile.
+            (saved, Some(owner)) => saved.unwrap_or(self.rt.user) == owner.steam,
+            (Some(_), None) => false,
+        }
+    }
+
     fn install_awards(&mut self, i: usize) {
         let game = &mut self.games[i];
         let Some(entry) = self.rt.achievements.games.get(&game.steam) else {
@@ -154,7 +170,7 @@ impl Launcher {
                 self.popup = D::None;
             }
         }
-        game.award_account = entry.account.map(|user| user.steam);
+        game.award_account = Some(entry.account.steam);
         game.awards.clone_from(&entry.awards);
         game.trophies = Some((
             game.awards.iter().filter(|a| a.earned).count() as u32,
@@ -174,8 +190,9 @@ impl Launcher {
                 let game = &self.games[i];
                 if self.rt.achievements.games.contains_key(&game.steam)
                     && self.visible(game)
-                    && self.rt.achievements.games[&game.steam].account
+                    && Some(self.rt.achievements.games[&game.steam].account)
                         == self.award_owner(game.steam)
+                    && !self.epic_awards_selected(i)
                 {
                     self.install_awards(i);
                 }
@@ -201,10 +218,7 @@ impl Launcher {
             return;
         }
         let owner = self.award_owner(id);
-        let source = game
-            .award_account
-            .or((self.rt.user != 0).then_some(self.rt.user));
-        if (game.award_account.is_some() || owner.is_some()) && source != owner.map(|o| o.steam) {
+        if !self.steam_progress_matches(game, owner) {
             let g = &mut self.games[i];
             g.award_account = owner.map(|o| o.steam);
             g.awards.clear();
@@ -214,21 +228,33 @@ impl Launcher {
             }
         }
         let Some(owner) = owner else { return };
-        let Some(social) = self
+        // A player without a live CM connection may have cleared the view
+        // without replacing the previous player's still-valid cached rows.
+        if self.games[i].awards.is_empty()
+            && self
+                .rt
+                .achievements
+                .games
+                .get(&id)
+                .is_some_and(|e| e.account == owner)
+        {
+            self.install_awards(i);
+        }
+        let Some((social, epoch)) = self
             .rt
             .all_steam()
             .find(|s| {
                 s.generation == owner.generation && s.id == Some(owner.steam) && s.connected()
             })
-            .and_then(|s| s.social.clone())
+            .and_then(|s| Some((s.social.clone()?, s.social_epoch)))
         else {
             return;
         };
         let game = &self.games[i];
-        let Some(requested) =
-            self.rt
-                .achievements
-                .request(id, (game.stamp, game.time), Some(owner))
+        let Some(ticket) = self
+            .rt
+            .achievements
+            .request(id, (game.stamp, game.time), owner, epoch)
         else {
             return;
         };
@@ -246,39 +272,53 @@ impl Launcher {
         cx.spawn(async move |weak, cx| {
             let response = job.await;
             let _ = weak.update(cx, |app, cx| {
-                if app.award_owner(id) != Some(owner) {
-                    return;
-                }
-                let Some(i) = app
-                    .games
-                    .iter()
-                    .position(|g| g.steam == id && app.visible(g))
-                else {
+                let success = response.is_some();
+                let Some(i) = app.receive_steam_progress(id, ticket, response) else {
                     return;
                 };
-                let Some(entry) = app
-                    .rt
-                    .achievements
-                    .games
-                    .get_mut(&id)
-                    .filter(|e| e.requested == requested && e.account == Some(owner))
-                else {
-                    return;
-                };
-                entry.pending = false;
-                let Some(rows) = response else {
-                    cx.notify();
-                    return;
-                };
-                (entry.unlocked, entry.awards) = rows.into_iter().unzip();
-                app.install_awards(i);
-                if !matches!(app.page, P::Awards(_)) {
+                if success && !matches!(app.page, P::Awards(_)) {
                     app.load_award_icons(i, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn receive_steam_progress(
+        &mut self,
+        id: u32,
+        ticket: u64,
+        rows: Option<Vec<(u32, Award)>>,
+    ) -> Option<usize> {
+        let entry = self.rt.achievements.games.get(&id)?;
+        if entry.ticket != ticket || !entry.pending {
+            return None;
+        }
+        let Some(i) = self
+            .games
+            .iter()
+            .position(|g| g.steam == id && self.visible(g))
+            .filter(|&i| {
+                self.award_owner(id) == Some(entry.account)
+                    && !self.epic_awards_selected(i)
+                    && self.rt.all_steam().any(|s| {
+                        s.generation == entry.account.generation && s.social_epoch == entry.epoch
+                    })
+            })
+        else {
+            // A discarded response must release its own loading state, never
+            // a replacement request made after changing players or reconnecting.
+            self.rt.achievements.games.remove(&id);
+            return None;
+        };
+        let entry = self.rt.achievements.games.get_mut(&id)?;
+        entry.pending = false;
+        if let Some(rows) = rows {
+            (entry.unlocked, entry.awards) = rows.into_iter().unzip();
+            self.install_awards(i);
+        }
+        Some(i)
     }
 
     pub(crate) fn load_award_icons(&self, i: usize, cx: &mut Cx) {
@@ -290,7 +330,7 @@ impl Launcher {
             .achievements
             .games
             .get(&id)
-            .is_some_and(|entry| entry.pending && entry.account == self.award_owner(id))
+            .is_some_and(|entry| entry.pending && Some(entry.account) == self.award_owner(id))
     }
 
     pub(crate) fn award_time(&self, id: u32, index: usize, award: &Award) -> Option<u32> {
@@ -299,7 +339,7 @@ impl Launcher {
             return None;
         }
         let entry = state.games.get(&id)?;
-        if entry.account != Some(self.award_owner(id)?) {
+        if entry.account != self.award_owner(id)? {
             return None;
         }
         let cached = entry.awards.get(index)?;
@@ -506,6 +546,7 @@ fn awards(id: u32, data: &Stats, schema: &serde_json::Value) -> Option<Vec<Award
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext;
     use serde_json::json;
     use steam_cm_protocol::protobuf::c_msg_client_get_user_stats_response::{
         AchievementBlocks, Stats as Counter,
@@ -620,6 +661,90 @@ mod tests {
         assert!(Owner::current(&rt).is_none());
     }
 
+    fn steam_rows() -> Option<Vec<(u32, Award)>> {
+        Some(vec![(
+            123,
+            Award {
+                name: "Steam badge".into(),
+                description: String::new(),
+                earned: true,
+                remote: None,
+                image: None,
+                percent: None,
+            },
+        )])
+    }
+
+    #[gpui::test]
+    fn hidden_or_reconnected_steam_progress_releases_only_its_request(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let i = a.index("arc");
+            let id = a.games[i].steam;
+            a.sample_players(i, true, cx);
+            let owner = a.award_owner(id).unwrap();
+            let request = |a: &mut Launcher| {
+                a.rt.achievements
+                    .request(id, (0, 0), owner, a.rt.steam.social_epoch)
+                    .unwrap()
+            };
+            let hidden = request(a);
+            let uid = a.games[i].uid.clone();
+            a.rt.prefs.hidden.insert(uid.clone());
+            assert!(a.receive_steam_progress(id, hidden, steam_rows()).is_none());
+            a.rt.prefs.hidden.remove(&uid);
+            assert!(!a.awards_pending(id));
+
+            let old = request(a);
+            a.rt.steam.social_epoch += 1;
+            let fresh = request(a);
+            assert!(a.receive_steam_progress(id, old, steam_rows()).is_none());
+            assert!(a.awards_pending(id));
+            a.rt.steam.social_epoch += 1;
+            assert!(a.receive_steam_progress(id, fresh, steam_rows()).is_none());
+            assert!(!a.awards_pending(id));
+
+            let latest = request(a);
+            assert_eq!(a.receive_steam_progress(id, latest, steam_rows()), Some(i));
+            assert_eq!(a.active_award_time(i, 0), Some(123));
+            let other = a.rt.accounts.steam[0].generation;
+            a.rt.achievements.picked.insert(id, other);
+            assert!(a.active_awards(i).is_empty() && a.active_trophies(i).is_none());
+            a.fetch_game_achievements(i, cx);
+            a.rt.achievements.picked.insert(id, owner.generation);
+            a.fetch_game_achievements(i, cx);
+            assert_eq!(a.active_trophies(i), Some((1, 1)));
+            assert_eq!(a.active_awards(i)[0].name, "Steam badge");
+        });
+    }
+
+    #[gpui::test]
+    fn late_steam_reply_does_not_close_an_epic_badge(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        app.update(cx, |a, cx| {
+            let i = a.index("cyberpunk");
+            let id = a.games[i].steam;
+            a.sample_players(i, false, cx);
+            let owner = a.award_owner(id).unwrap();
+            let ticket =
+                a.rt.achievements
+                    .request(id, (0, 0), owner, a.rt.steam.social_epoch)
+                    .unwrap();
+            let source = a.games[i].sources[0].clone();
+            a.preview_epic_awards(cx);
+            a.games[i].steam = id;
+            a.games[i].sources.push(source);
+            a.popup = D::Trophy(i, 0);
+            assert!(a.epic_awards_selected(i));
+            assert!(a.receive_steam_progress(id, ticket, steam_rows()).is_none());
+            assert!(a.popup == D::Trophy(i, 0));
+            assert_eq!(a.active_trophies(i), Some((3, 8)));
+            assert!(!a.awards_pending(id));
+        });
+    }
+
     #[test]
     fn preserve_same_user_on_rescan_but_invalidate_after_switch_or_reconnect() {
         let mut state = State::default();
@@ -629,10 +754,10 @@ mod tests {
             profile: 20,
         };
         assert!(!state.select(Some(owner), 1));
-        assert!(state.request(12, (100, 25), Some(owner)).is_some());
-        assert!(state.request(12, (100, 25), Some(owner)).is_none());
+        assert!(state.request(12, (100, 25), owner, 1).is_some());
+        assert!(state.request(12, (100, 25), owner, 1).is_none());
         assert!(state.select(Some(owner), 2));
-        assert!(state.request(12, (100, 26), Some(owner)).is_some());
+        assert!(state.request(12, (100, 26), owner, 1).is_some());
         assert!(!state.select(
             Some(Owner {
                 generation: 2,
@@ -641,7 +766,7 @@ mod tests {
             2
         ));
         assert!(state.games.is_empty());
-        assert!(state.request(12, (100, 26), Some(owner)).is_some());
+        assert!(state.request(12, (100, 26), owner, 1).is_some());
         state.select(
             Some(Owner {
                 steam: 11,

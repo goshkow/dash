@@ -196,13 +196,19 @@ impl Transfer {
             && !next.iter().any(|r| r.matches(&self.target))
     }
     pub fn matches(&self, target: &Target) -> bool {
-        match (&self.target, target) {
+        Self::matches_target(&self.target, target)
+    }
+
+    // Older Epic reports may carry only the artifact name. Never merge
+    // distinct fully qualified copies just because that last field matches.
+    pub(crate) fn matches_target(left: &Target, right: &Target) -> bool {
+        match (left, right) {
             (Target::Epic(a), Target::Epic(b)) => {
                 a == b
                     || (!a.contains(':') || !b.contains(':'))
                         && a.rsplit(':').next() == b.rsplit(':').next()
             }
-            _ => self.target == *target,
+            _ => left == right,
         }
     }
     pub(crate) fn is_patch(&self) -> bool {

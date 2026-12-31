@@ -332,16 +332,25 @@ impl D3D11Renderer {
         Ok(result.0 == 0) // S_OK only. Occluded windows must retry.
     }
 
-    pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+    pub(crate) fn handle_device_lost(
+        &mut self,
+        directx_devices: &DirectXDevices,
+        disable_direct_composition: bool,
+    ) -> Result<()> {
+        // The first attempt drops the old composition target even when it
+        // fails. Every retry must use the session's original presentation mode.
         try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
+            self.handle_device_lost_impl(directx_devices, disable_direct_composition)
                 .context("D3D11Renderer handling device lost")
         })
     }
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+    fn handle_device_lost_impl(
+        &mut self,
+        directx_devices: &DirectXDevices,
+        disable_direct_composition: bool,
+    ) -> Result<()> {
         self.static_overlay_presented = false;
-        let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
             #[cfg(debug_assertions)]
@@ -2015,6 +2024,19 @@ mod overlay_replay {
             r.draw(&scene, Opaque)?;
         }
         assert_eq!(count(&r), resized + 3);
+
+        // A failed attempt can leave the renderer without its old target.
+        // The next recovery must still recreate a transparent swap chain.
+        assert!(r.direct_composition.take().is_some());
+        session.recover_renderer(&mut r)?;
+        assert!(r.direct_composition.is_some());
+        r.mark_drawable();
+        let _ = atlas.take_glyphs_invalidated();
+        r.draw(&scene, Transparent)?;
+        let recovered = count(&r);
+        assert!(recovered > 0);
+        r.draw(&scene, Transparent)?;
+        assert_eq!(count(&r), recovered);
         Ok(())
     }
 }

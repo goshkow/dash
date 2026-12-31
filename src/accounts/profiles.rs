@@ -329,7 +329,7 @@ impl Runtime {
                 };
                 for s in self.all_steam().filter(|s| s.id.is_some()) {
                     if let Some(games) = &s.games {
-                        for g in games.iter().filter(|g| g.appid > 0) {
+                        for g in games.iter().filter(|g| library::is_steam_game_id(g.appid)) {
                             add(Target::Steam(g.appid), s.generation);
                         }
                     }

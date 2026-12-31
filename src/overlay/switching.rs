@@ -1,6 +1,7 @@
 //! Bind controller actions to an observed game window, never a game title or
 //! launcher PID. No process suspension or synthetic keypresses.
 use super::*;
+use crate::gamepad::Action as PadAction;
 mod handoff;
 
 struct Tracked {
@@ -347,40 +348,15 @@ struct PadTarget {
 
 impl PadTarget {
     fn bound(app: &Launcher, session: &Session, game: Surface, source: Surface) -> Option<Self> {
-        if app.rt.prefs.disable_overlay || !clock::attached(app, session, game) {
+        if app.rt.prefs.disable_overlay {
             return None;
         }
         Some(Self {
             source,
             game,
-            instance: clock::instance(app, session)?,
+            instance: clock::attached_instance(app, session, game)?,
             controls: app.rt.prefs.controls,
         })
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum PadAction {
-    Guide(gamepad::Guide),
-    Button(gamepad::Button),
-}
-
-impl PadAction {
-    fn fresh(
-        elapsed: Duration,
-        guide: Option<gamepad::Guide>,
-        buttons: &[gamepad::Button],
-    ) -> Option<Self> {
-        // Drop late edges, but keep the same session's connection state. Re-scanning
-        // every empty XInput slot on the next tick could stall a native PS pad again.
-        if elapsed >= Duration::from_millis(250) {
-            return None;
-        }
-        match (guide, buttons) {
-            (Some(guide), _) => Some(Self::Guide(guide)),
-            (None, [button]) => Some(Self::Button(*button)),
-            _ => None,
-        }
     }
 }
 

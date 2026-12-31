@@ -1,5 +1,6 @@
 //! A private, single-use Epic sign-in WebView on a worker STA.
 //! No injected scripts or host objects.
+use super::{redirect_code, CODE_LIMIT};
 use std::{
     cell::Cell,
     ptr::{null, null_mut},
@@ -27,7 +28,6 @@ use windows_sys::Win32::{
 use wv_windows::Win32::{Foundation, System::Com::*};
 
 const REDIRECT: &str = "https://www.epicgames.com/id/api/redirect?clientId=34a02cf8f4414e29b15921876da36f9a&responseType=code";
-const LIMIT: usize = 8192;
 const FALLBACK: &str = "Не удалось войти. Нажмите «Открыть в браузере».";
 
 fn allowed(uri: &str) -> bool {
@@ -71,21 +71,8 @@ fn is_json(status: i32, media_type: &str) -> bool {
             .eq_ignore_ascii_case("application/json")
 }
 
-fn decode(bytes: &[u8]) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Redirect<'a> {
-        #[serde(rename = "authorizationCode")]
-        code: &'a str,
-    }
-    if bytes.len() > LIMIT || !bytes.trim_ascii_start().starts_with(b"{") {
-        return None;
-    }
-    let data: Redirect = serde_json::from_slice(bytes).ok()?;
-    super::auth_code(data.code).filter(|s| s == data.code)
-}
-
 fn read_code(stream: IStream) -> Result<String, Stop> {
-    let mut buffer = zeroize::Zeroizing::new([0u8; LIMIT + 1]);
+    let mut buffer = zeroize::Zeroizing::new([0u8; CODE_LIMIT + 1]);
     let mut used = 0;
     while used < buffer.len() {
         let mut count = 0;
@@ -104,7 +91,7 @@ fn read_code(stream: IStream) -> Result<String, Stop> {
         }
         used += count as usize;
     }
-    decode(&buffer[..used]).ok_or(Stop::Failed)
+    redirect_code(&buffer[..used]).ok_or(Stop::Failed)
 }
 
 fn string(get: impl FnOnce(*mut PWSTR) -> WinResult<()>) -> WinResult<String> {
@@ -861,16 +848,16 @@ mod tests {
         assert!(!is_json(200, "text/html"));
         let code = "0123456789abcdef0123456789abcdef";
         let json = format!(r#"{{"authorizationCode":"{code}","other":null}}"#);
-        assert_eq!(decode(json.as_bytes()).as_deref(), Some(code));
+        assert_eq!(redirect_code(json.as_bytes()).as_deref(), Some(code));
         for invalid in [
             code.to_string(),
             format!(r#"["{code}"]"#),
             format!(r#"{{"access_token":"{code}"}}"#),
             format!(r#"{{"authorizationCode":"{code}","authorizationCode":"{code}"}}"#),
             json.replace(code, "short"),
-            format!("{json}{}", " ".repeat(LIMIT)),
+            format!("{json}{}", " ".repeat(CODE_LIMIT)),
         ] {
-            assert!(decode(invalid.as_bytes()).is_none());
+            assert!(redirect_code(invalid.as_bytes()).is_none());
         }
     }
 

@@ -70,16 +70,54 @@ impl Prepared {
     }
 }
 
+// A reconnect may reuse both the account ID and worker slot. Keep the
+// original session identity through the queue, setup and native client wait.
+#[derive(Clone)]
+struct LaunchAccount {
+    profile: u64,
+    slot: u64,
+    owner: u64,
+    session: Weak<String>,
+}
+
+impl LaunchAccount {
+    fn capture(app: &Launcher, slot: u64) -> Option<Self> {
+        let account = app.rt.all_steam().find(|p| p.generation == slot)?;
+        Some(Self {
+            profile: app.rt.profile_key,
+            slot,
+            owner: account.id?,
+            session: Arc::downgrade(account.session.as_ref()?),
+        })
+    }
+
+    fn current(&self, app: &Launcher, invitation: bool) -> bool {
+        let rt = &app.rt;
+        !rt.background_games.draining()
+            && self.profile == rt.profile_key
+            && self.profile == rt.selected_profile_key()
+            && (!invitation
+                || (rt.steam.generation == self.slot
+                    && rt.steam.id == Some(self.profile)
+                    && !rt.loading))
+            && rt.all_steam().any(|a| {
+                a.generation == self.slot
+                    && a.id == Some(self.owner)
+                    && a.grant_catalog_ready()
+                    && a.session
+                        .as_ref()
+                        .is_some_and(|s| self.session.as_ptr() == Arc::as_ptr(s))
+            })
+    }
+}
+
 /// Bootstrapping can finish after a library refresh or an account switch.
 /// Retain the identity of the requested copy, never a transient row number.
 #[derive(Clone)]
 pub(crate) struct Retry {
     uid: String,
     pub(super) source: Launch,
-    profile: u64,
-    slot: u64,
-    owner: u64,
-    session: Weak<String>,
+    account: LaunchAccount,
     settings: Settings,
     pub(super) invite: Option<(u32, u64, Option<dash_cm::Lobby>)>,
 }
@@ -92,15 +130,11 @@ impl Retry {
         slot: u64,
         invite: Option<(u32, u64, Option<dash_cm::Lobby>)>,
     ) -> Option<Self> {
-        let account = app.rt.all_steam().find(|p| p.generation == slot)?;
         Some(Self {
             uid: app.games.get(i)?.uid.clone(),
-            profile: app.rt.profile_key,
+            account: LaunchAccount::capture(app, slot)?,
             settings: app.rt.prefs.play_settings(&source.target),
             source,
-            slot,
-            owner: account.id?,
-            session: Arc::downgrade(account.session.as_ref()?),
             invite,
         })
     }
@@ -121,7 +155,7 @@ impl Retry {
             };
             loop {
                 let source = self.source.clone();
-                let owner = self.owner;
+                let owner = self.account.owner;
                 let prepared = cx
                     .background_executor()
                     .spawn(async move { Prepared::select(permit, state, source, owner) })
@@ -152,7 +186,7 @@ impl Retry {
             return Some((i, SetupState::snapshot(app)));
         }
         self.take_turn(app, serial);
-        if app.rt.profile_key == self.profile && app.popup == crate::Popup::None {
+        if app.rt.profile_key == self.account.profile && app.popup == crate::Popup::None {
             app.notice("Аккаунт, игра или параметры изменились. Повторите запуск.");
         }
         cx.notify();
@@ -191,29 +225,17 @@ impl Retry {
     pub(super) fn resolve(&self, app: &Launcher) -> Option<usize> {
         if let Some((id, slot, lobby)) = self.invite {
             if self.source.target != Target::Steam(id)
-                || slot != self.slot
-                || app.rt.steam.generation != slot
-                || app.rt.steam.id != Some(self.profile)
+                || slot != self.account.slot
                 || lobby.is_some_and(|l| l.app != id)
-                || app.rt.loading
+                || !app.rt.owners(&self.source.target).contains(&slot)
             {
                 return None;
             }
+        } else if app.rt.preferred_owner(&self.source.target) != Some(self.account.slot) {
+            return None;
         }
-        if self.profile != app.rt.profile_key
-            || self.profile != app.rt.selected_profile_key()
+        if !self.account.current(app, self.invite.is_some())
             || app.rt.playing.contains(&self.uid)
-            || !app.rt.all_steam().any(|a| {
-                a.generation == self.slot
-                    && a.id == Some(self.owner)
-                    && a.grant_catalog_ready()
-                    && a.session
-                        .as_ref()
-                        .is_some_and(|s| self.session.as_ptr() == Arc::as_ptr(s))
-            })
-            || !app.rt.owners(&self.source.target).contains(&self.slot)
-            || self.invite.is_none()
-                && app.rt.preferred_owner(&self.source.target) != Some(self.slot)
             || app.rt.prefs.play_settings(&self.source.target) != self.settings
             || !source_current(app, &self.uid, &self.source, self.invite.is_some())
         {
@@ -240,9 +262,8 @@ pub(super) struct Start {
     client: Option<Client>,
     steam_root: PathBuf,
     appid: u32,
-    owner: u64,
-    session: u64,
-    profile: u64,
+    account: LaunchAccount,
+    preferred: Option<u64>,
     entry: Entry,
     build: Option<String>,
     hidden_requested: bool,
@@ -406,13 +427,7 @@ impl Start {
         if app.needs_repair(source) {
             return Err(super::REPAIR_REQUIRED);
         }
-        let account = app
-            .rt
-            .all_steam()
-            .find(|a| a.generation == session)
-            .ok_or("Войдите в аккаунт Steam, на котором есть эта игра.")?;
-        let owner = account
-            .id
+        let account = LaunchAccount::capture(app, session)
             .ok_or("Войдите в аккаунт Steam, на котором есть эта игра.")?;
         let use_hidden = client.managed();
         let steam_root = client.root().to_path_buf();
@@ -421,9 +436,9 @@ impl Start {
             client: Some(client),
             steam_root,
             appid,
-            owner,
-            session,
-            profile: app.rt.profile_key,
+            account,
+            // A one-shot choice is cleared immediately after preparation.
+            preferred: app.rt.update_owner(&source.target),
             entry: entry.clone(),
             build,
             hidden_requested: use_hidden,
@@ -477,15 +492,11 @@ impl Start {
             self.uses_background_client(),
             self.started_by_dash || self.started_on_hidden_desktop,
         )?;
-        if self.profile != app.rt.profile_key
-            || self.profile != app.rt.selected_profile_key()
-            || !app.rt.owners(&source.target).contains(&self.session)
-            || !app.rt.all_steam().any(|a| {
-                a.generation == self.session
-                    && a.id == Some(self.owner)
-                    && a.connected()
-                    && !a.licenses_changing
-            })
+        if !self.account.current(app, self.invitation)
+            || !app.rt.owners(&source.target).contains(&self.account.slot)
+            || (!self.invitation && app.rt.accounts.chosen.as_ref().is_some_and(|(target, slot)| {
+                *target == source.target && *slot != self.account.slot
+            }))
         {
             return Err("Сеанс Steam изменился. Повторите запуск.");
         }
@@ -497,9 +508,10 @@ impl Start {
 
     fn current(&self, app: &Launcher, uid: &str, source: &Launch, settings: &Settings) -> bool {
         source_current(app, uid, source, self.invitation)
+            && (self.invitation || app.rt.update_owner(&source.target) == self.preferred)
             && app.rt.prefs.play_settings(&source.target) == *settings
             && app
-                .game_entry_for(source, self.session, settings.mode.as_deref())
+                .game_entry_for(source, self.account.slot, settings.mode.as_deref())
                 .as_ref()
                 == Some(&self.entry)
             && source.target == Target::Steam(self.appid)
@@ -518,13 +530,13 @@ impl Start {
         if !self.current(app, uid, source, settings) {
             return Err("Установка или параметры игры изменились. Повторите запуск.");
         }
-        if !app.launch_approved(self.appid, &source.dir, self.session) {
+        if !app.launch_approved(self.appid, &source.dir, self.account.slot) {
             return Err("Условия запуска изменились. Повторите запуск.");
         }
         // On first use Steam can register the library while signing in. Decide
         // only after it is ready, with the selected copy and build revalidated.
         let active_route = self.ready_route(source, settings, || {
-            app.game_entry_for(source, self.session, None)
+            app.game_entry_for(source, self.account.slot, None)
         });
         if active_route == Route::AppId {
             let client = self.client.take().ok_or(TIMEOUT)?;
@@ -571,6 +583,61 @@ impl Start {
     }
 }
 
+#[cfg(test)]
+fn pending_start(steam_root: PathBuf, appid: u32, account: LaunchAccount) -> Start {
+    Start {
+        steam_root,
+        appid,
+        build: Some("17".into()),
+        entry: Entry::default(),
+        hidden_requested: false,
+        started_on_hidden_desktop: false,
+        client: None,
+        account,
+        preferred: None,
+        invitation: false,
+        lobby: None,
+        wait: Wait::new(Instant::now()),
+        started_by_dash: false,
+        reuse_only: false,
+        suppress_steam_overlay: false,
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn steam_native_wait_rechecks_the_original_session_and_grant(cx: &mut gpui::TestAppContext) {
+    use gpui::prelude::*;
+    let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+    app.update(cx, |a, _| {
+        let worker = a.rt.steam.test_update_catalog(42, 52);
+        a.rt.profile_key = a.rt.selected_profile_key();
+        a.rt.loading = false;
+        let source = Launch {
+            target: Target::Steam(42),
+            dir: r"D:\Steam\game".into(),
+            bytes: 42,
+        };
+        let account = LaunchAccount::capture(a, 55).unwrap();
+        let mut start = pending_start(PathBuf::new(), 42, account);
+        assert!(start.check_pre_poll(a, &source).is_ok());
+        let original = a.rt.steam.session.replace(Arc::new("replacement".into()));
+        assert!(start.check_pre_poll(a, &source).is_err());
+        a.rt.steam.session = original;
+        a.rt.accounts.chosen = Some((Target::Steam(42), 56));
+        assert!(start.check_pre_poll(a, &source).is_err());
+        a.rt.accounts.chosen = None;
+        assert!(start.check_pre_poll(a, &source).is_ok());
+        start.invitation = true;
+        assert!(start.check_pre_poll(a, &source).is_ok());
+        a.rt.loading = true;
+        assert!(start.check_pre_poll(a, &source).is_err());
+        a.rt.loading = false;
+        drop(worker);
+        assert!(start.check_pre_poll(a, &source).is_err());
+    });
+}
+
 #[test]
 fn steam_first_launch_uses_the_library_registered_during_sign_in() {
     let temp = tempfile::tempdir().unwrap();
@@ -581,24 +648,12 @@ fn steam_first_launch_uses_the_library_registered_during_sign_in() {
         dir: library.join("steamapps/common/Deadlock"),
         bytes: 42,
     };
-    let mut start = Start {
-        steam_root: root.clone(),
-        appid: 1422450,
-        build: Some("17".into()),
-        entry: Entry::default(),
-        hidden_requested: false,
-        started_on_hidden_desktop: false,
-        client: None,
+    let mut start = pending_start(root.clone(), 1422450, LaunchAccount {
         owner: 1,
-        session: 2,
+        slot: 2,
         profile: 3,
-        invitation: false,
-        lobby: None,
-        wait: Wait::new(Instant::now()),
-        started_by_dash: false,
-        reuse_only: false,
-        suppress_steam_overlay: false,
-    };
+        session: Weak::new(),
+    });
     let resolve = |start: &Start| start.ready_route(&source, &Settings::default(), || None);
     assert_eq!(resolve(&start), Route::EntryWithClient);
     std::fs::create_dir_all(root.join("steamapps")).unwrap();

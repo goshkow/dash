@@ -1,17 +1,12 @@
 //! Account-bound Steam items, independent of the client and public profile visibility.
 use super::{accounts, Cmd, Cx, KeyDownEvent, Launcher, A, P};
 use dash_cm::econ::{Econ, Failure, Item, Page};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 pub(crate) mod market;
 
 pub(crate) const COMMUNITY: u32 = 753;
-const STANDARD: [(u32, &str); 4] = [
-    (730, "Counter-Strike 2"),
-    (570, "Dota 2"),
-    (440, "Team Fortress 2"),
-    (252490, "Rust"),
-];
+const COMMUNITY_TITLE: &str = "Сообщество Steam";
 pub(crate) const PER_VIEW: usize = 12;
 // Keep a bounded, in-memory snapshot. Icons are fetched only for the current grid.
 const LIMIT: usize = 5000;
@@ -46,6 +41,8 @@ pub(crate) struct State {
     slot: u64,
     profile: u64,
     remote: Option<Econ>,
+    // Explicit AppIDs outside the library, for this open account only.
+    recent: Vec<u32>,
     pub app: u32,
     pub index: usize,
     pub selected: u64,
@@ -65,6 +62,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn requested_app(&self) -> Option<u32> {
+        let query = self.query.trim();
+        if self.picker != Picker::Game || !query.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        query.parse::<u32>().ok().filter(|id| valid_app(*id))
+    }
+
     pub fn start(&self, len: usize) -> usize {
         self.index.min(len.saturating_sub(1) / PER_VIEW * PER_VIEW)
     }
@@ -173,6 +178,17 @@ fn context(app: u32) -> u64 {
     }
 }
 
+// Econ descriptions carry a signed 32-bit AppID.
+fn valid_app(id: u32) -> bool {
+    id > 0 && id <= i32::MAX as u32
+}
+
+fn library_game(g: &steam_cm_protocol::ProtocolGame) -> bool {
+    valid_app(g.appid)
+        && !g.name.trim().is_empty()
+        && matches!(g.app_type.as_deref(), None | Some("game"))
+}
+
 impl Launcher {
     pub(crate) fn inventory_owner(&self) -> Option<&accounts::Steam> {
         let s = &self.rt.inventory;
@@ -183,49 +199,60 @@ impl Launcher {
         self.rt.all_steam().find(|u| s.matches(u))
     }
     pub(crate) fn inventory_games(&self) -> Vec<(u32, String)> {
-        let mut games = vec![(COMMUNITY, "Сообщество Steam".into())];
+        let mut games = vec![(COMMUNITY, COMMUNITY_TITLE.into())];
         let mut ids = HashSet::from([COMMUNITY]);
         let Some(user) = self.inventory_owner() else {
             return games;
         };
-        // A free-to-play title may still have items after leaving the library.
-        for (id, name) in STANDARD {
-            if !self.blocked(id, name) {
-                games.push((id, name.into()));
-                ids.insert(id);
-            }
-        }
         if let Some(owned) = user.games.as_ref() {
-            let from = games.len();
-            for g in owned.iter().filter(|g| {
-                g.appid > 0
-                    && !g.name.is_empty()
-                    && matches!(g.app_type.as_deref(), None | Some("game"))
-            }) {
-                if !self.blocked(g.appid, &g.name) && ids.insert(g.appid) {
+            for g in owned.iter() {
+                if ids.insert(g.appid) && library_game(g) && !self.blocked(g.appid, &g.name) {
                     games.push((g.appid, g.name.clone()));
                 }
             }
-            games[from..].sort_by_cached_key(|(_, name)| name.to_lowercase());
+            games[1..].sort_by_cached_key(|(_, name)| name.to_lowercase());
+        }
+        // Steam's per-app inventory API does not enumerate games. Keep access
+        // to unowned games without probing the whole library or guessing titles.
+        let s = &self.rt.inventory;
+        let requested = s.requested_app();
+        for id in requested.into_iter().chain(s.recent.iter().copied()) {
+            if ids.insert(id) && self.external_inventory_allowed(id) {
+                games.push((id, format!("Steam · AppID {id}")));
+            }
+        }
+        if s.picker == Picker::Game && !s.query.trim().is_empty() {
+            let query = s.query.trim().to_lowercase();
+            games.retain(|(id, name)| {
+                Some(*id) == requested || name.to_lowercase().contains(&query)
+            });
         }
         games
     }
+    fn external_inventory_allowed(&self, id: u32) -> bool {
+        valid_app(id)
+            && !self.blocked(id, "")
+            && !self.games.iter().any(|g| g.steam == id && self.hidden(g))
+    }
+    pub(crate) fn inventory_context(&self) -> Option<(&accounts::Steam, Cow<'_, str>)> {
+        let user = self.inventory_owner()?;
+        let s = &self.rt.inventory;
+        if s.app == COMMUNITY {
+            return Some((user, Cow::Borrowed(COMMUNITY_TITLE)));
+        }
+        if let Some(g) = user
+            .games
+            .as_ref()
+            .and_then(|v| v.iter().find(|g| g.appid == s.app))
+        {
+            return (library_game(g) && !self.blocked(s.app, &g.name))
+                .then_some((user, Cow::Borrowed(&g.name)));
+        }
+        (s.recent.contains(&s.app) && self.external_inventory_allowed(s.app))
+            .then(|| (user, Cow::Owned(format!("Steam · AppID {}", s.app))))
+    }
     pub(crate) fn inventory_valid(&self) -> bool {
-        let Some(user) = self.inventory_owner() else {
-            return false;
-        };
-        let app = self.rt.inventory.app;
-        app == COMMUNITY
-            || (app != 0
-                && !self.blocked(app, "")
-                && (STANDARD
-                    .iter()
-                    .any(|&(id, title)| id == app && !self.blocked(app, title))
-                    || user.games.as_ref().is_some_and(|games| {
-                        games
-                            .iter()
-                            .any(|g| g.appid == app && !self.blocked(app, &g.name))
-                    })))
+        self.inventory_context().is_some()
     }
     pub(crate) fn reconcile_inventory(&mut self) {
         if self.rt.inventory.owner != 0 && !self.inventory_valid() {
@@ -265,6 +292,24 @@ impl Launcher {
             .collect()
     }
     fn open_inventory(&mut self, slot: Option<u64>, app: u32, cx: &mut Cx) {
+        let mut recent = Vec::new();
+        if let Some(user) = self
+            .inventory_owner()
+            .filter(|u| slot == Some(u.generation))
+        {
+            let external = app != COMMUNITY
+                && self.rt.inventory.requested_app() == Some(app)
+                && !user
+                    .games
+                    .as_ref()
+                    .is_some_and(|v| v.iter().any(|g| g.appid == app));
+            recent = std::mem::take(&mut self.rt.inventory.recent);
+            if external {
+                recent.retain(|id| *id != app);
+                recent.insert(0, app);
+                recent.truncate(12);
+            }
+        }
         let binding = self
             .rt
             .all_steam()
@@ -283,6 +328,7 @@ impl Launcher {
         s.owner = id;
         s.slot = generation;
         s.remote = remote;
+        s.recent = recent;
         s.app = app;
         s.profile = self.rt.profile_key;
         self.request_inventory(cx);
@@ -619,6 +665,54 @@ mod tests {
             assert_eq!(s.items[0].asset, 10);
         }
     }
+    #[gpui::test]
+    fn picker_uses_the_selected_library_and_remembers_explicit_ids_only_for_that_owner(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        app.update(cx, |a, cx| {
+            a.preview_inventory("inventory", cx);
+            let game = &a.rt.steam.games.as_ref().unwrap()[0];
+            let owned = game.appid;
+            let title = game.name.clone();
+            a.inventory_action(Action::Choose(Picker::Game), cx);
+            assert_eq!(
+                a.inventory_games(),
+                [(COMMUNITY, COMMUNITY_TITLE.into()), (owned, title)]
+            );
+            let extra = 8_000_123;
+            for value in ["0", "+123", "2147483648", "4294967296", "8000123x"] {
+                a.rt.inventory.query = value.into();
+                assert!(a.rt.inventory.requested_app().is_none());
+            }
+            a.rt.inventory.query = extra.to_string();
+            assert_eq!(
+                a.inventory_games(),
+                [(extra, format!("Steam · AppID {extra}"))]
+            );
+            a.rt.hidden_steam.insert(extra);
+            a.inventory_action(Action::Game(extra), cx);
+            assert_eq!(a.rt.inventory.app, COMMUNITY);
+            assert!(a.inventory_games().is_empty());
+            a.rt.hidden_steam.clear();
+            a.rt.inventory.query = owned.to_string();
+            a.inventory_action(Action::Game(extra), cx);
+            assert_eq!(a.rt.inventory.app, COMMUNITY);
+            assert_eq!(a.inventory_games()[0].0, owned);
+            a.rt.inventory.query = extra.to_string();
+            a.inventory_action(Action::Game(extra), cx);
+            assert_eq!(a.rt.inventory.app, extra);
+            assert!(a.inventory_valid());
+            a.inventory_action(Action::Choose(Picker::Game), cx);
+            a.inventory_action(Action::Game(COMMUNITY), cx);
+            assert!(a.inventory_games().iter().any(|g| g.0 == extra));
+            let slot = a.rt.accounts.steam[0].generation;
+            a.inventory_action(Action::Choose(Picker::Account), cx);
+            a.inventory_action(Action::Owner(slot), cx);
+            assert!(!a.inventory_games().iter().any(|g| g.0 == extra));
+        })
+    }
+
     #[gpui::test]
     fn listing_and_prices_are_bound_to_the_visible_item_and_owner(cx: &mut gpui::TestAppContext) {
         let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));

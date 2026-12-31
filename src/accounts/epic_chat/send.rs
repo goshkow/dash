@@ -154,7 +154,7 @@ impl Body<'_> {
     }
 }
 
-fn text(value: &str) -> Result<&str> {
+pub(crate) fn text(value: &str) -> Result<&str> {
     let value = value.trim();
     if value.is_empty()
         || value.encode_utf16().count() > MAX_CHARS
@@ -230,11 +230,12 @@ impl Sender {
             super::super::epic_social::confirmed_friend(api, &owner, &peer).await?;
             let policy = policy::current(&client, token, &owner).await?;
             let thread = conversation(&client, token, &owner, &peer).await?;
-            let checked = match policy.filter {
-                Some(filter) => filter.check(&client, token, msg).await?,
-                None => msg.to_owned(),
+            let checked = if let Some(filter) = policy.filter {
+                let filtered = filter.check(&client, token, msg).await?;
+                Some(text(&filtered)?.to_owned())
+            } else {
+                None
             };
-            text(&checked)?;
             if !state
                 .signer
                 .as_ref()
@@ -251,7 +252,7 @@ impl Sender {
             mid: &request_id()?,
             sid: &owner,
             rid: thread.as_deref(),
-            msg: text(&checked)?,
+            msg: checked.as_deref().unwrap_or(msg),
             tst: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| INVALID)?

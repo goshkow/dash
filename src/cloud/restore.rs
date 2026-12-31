@@ -177,14 +177,15 @@ impl Launcher {
                     }
                     _ => return Err("Не удалось открыть выбранное сохранение"),
                 };
-                if !weak
-                    .update(cx, |app, _| {
-                        app.copying_cloud_file(&source, revision, selection)
-                            && app.page == P::Cloud(i)
+                let mut active = || {
+                    weak.update(cx, |app, _| {
+                        app.page == P::Cloud(i)
+                            && app.copying_cloud_file(&source, revision, selection)
                             && !app.cloud_game_busy(i)
                     })
                     .unwrap_or(false)
-                {
+                };
+                if !active() {
                     return Err(Self::CLOUD_BUSY);
                 }
                 let service = accounts::service().ok_or("Облачный сервис недоступен")?;
@@ -192,7 +193,11 @@ impl Launcher {
                     .spawn(source.clone().read_one(file, cancelled))
                     .await
                     .map_err(|_| "Не удалось получить копию из облака")??;
-
+                // The game can start during the download. Do not acquire the
+                // exclusive local save handle on behalf of an obsolete review.
+                if !active() {
+                    return Err(Self::CLOUD_BUSY);
+                }
                 cx.background_executor()
                     .spawn(async move {
                         let candidate = restore_file::inspect(path, &file.name, &data)?;

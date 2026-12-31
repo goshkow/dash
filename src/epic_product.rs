@@ -3,7 +3,7 @@
 use crate::{
     library::{
         self,
-        network::{epic_base_game, epic_layout_usable, epic_preorder, modules, storefront_get},
+        network::{epic_base_game, epic_layout_currency, epic_preorder, modules, storefront_get},
         search, Region,
     },
     model::Store,
@@ -60,24 +60,36 @@ fn first<'a>(values: &[&'a str]) -> &'a str {
 }
 
 fn slug_for(slug: &str, title: &str) -> Option<String> {
-    let s = slug.trim();
-    let value = if s.is_empty() {
-        let url = search::epic_uri(title, "");
-        if let Some((_, key)) = url.rsplit_once("/p/") {
-            key.to_string()
-        } else {
-            search::slug(title)?
-        }
-    } else {
-        s.to_owned()
-    };
+    if slug.trim().is_empty() {
+        return normalized_slug(&search::slug(title)?).map(str::to_owned);
+    }
+    normalized_slug(slug).map(str::to_owned)
+}
+
+pub(crate) fn normalized_slug(raw: &str) -> Option<&str> {
+    let value = raw.trim();
     let key = value
         .strip_prefix("/p/")
         .or_else(|| value.strip_prefix("p/"))
-        .unwrap_or(&value)
-        .trim_end_matches("/home");
+        .unwrap_or(value);
+    let key = key.strip_suffix('/').unwrap_or(key);
+    let key = key.strip_suffix("/home").unwrap_or(key);
     product_slug(key)?;
-    Some(key.to_owned())
+    Some(key)
+}
+
+// Keep malformed nonempty slugs distinct for matching and cache keys.
+// Only an absent slug may fall back to a lookup by title.
+pub(crate) fn page_key(raw: &str) -> &str {
+    normalized_slug(raw).unwrap_or_else(|| raw.trim())
+}
+
+// Use the same acceptance rule for the language fallback and the day-long
+// document cache. An unrelated page must not prevent a later retry.
+pub(crate) fn product_document(v: &Value, product: &str) -> bool {
+    (text(&v["_slug"]).is_empty() || v["_slug"] == product)
+        && (items(&v["pages"]).any(|p| p["type"] == "productHome" || p["_slug"] == "home")
+            || v["data"].as_object().is_some_and(|d| !d.is_empty()))
 }
 
 // Epic's /p/game--edition URLs share one CMS document at products/game.
@@ -287,26 +299,14 @@ pub(crate) fn offer_deadline(row: &Value, now: i64) -> Option<Option<i64>> {
 }
 
 fn index_layout(country: &str, data: &Value) -> HashMap<String, Offer> {
+    let Some(currency) = epic_layout_currency(data, country) else {
+        return HashMap::new();
+    };
     let sections = modules(data);
     let rows = sections
         .iter()
         .flat_map(|m| items(&m["offers"]))
         .map(|r| &r["offer"]);
-    let mut currencies = HashMap::<&str, usize>::new();
-    for row in rows.clone() {
-        let currency = text(&row["price"]["totalPrice"]["currencyCode"]);
-        if currency.len() == 3 && currency.bytes().all(|c| c.is_ascii_uppercase()) {
-            *currencies.entry(currency).or_default() += 1;
-        }
-    }
-    let currency = match country {
-        "US" => "USD",
-        "UA" => "UAH",
-        _ => currencies
-            .into_iter()
-            .max_by_key(|&(code, n)| (n, code))
-            .map_or("", |x| x.0),
-    };
     let mut offers = HashMap::new();
     let now = library::now() as i64;
     for row in rows {
@@ -318,26 +318,23 @@ fn index_layout(country: &str, data: &Value) -> HashMap<String, Offer> {
         {
             continue;
         }
-        let slug = if edition {
+        let raw = if edition {
             // catalogNs always points to the base game, also on deluxe offers.
-            let Some(slug) = items(&row["offerMappings"])
+            items(&row["offerMappings"])
                 .find(|m| m["pageType"] == "offer")
                 .map(|m| text(&m["pageSlug"]))
-                .filter(|s| s.contains("--") && product_slug(s).is_some())
-            else {
-                continue;
-            };
-            slug
+                .unwrap_or_default()
         } else {
             items(&row["offerMappings"])
                 .chain(items(&row["catalogNs"]["mappings"]))
                 .find(|m| m["pageType"] == "productHome")
                 .map(|m| text(&m["pageSlug"]))
                 .unwrap_or_else(|| text(&row["productSlug"]))
-                .trim_end_matches("/home")
         };
-        if product_slug(slug).is_none()
-            || !edition && slug.contains("--")
+        let Some(slug) = normalized_slug(raw) else {
+            continue;
+        };
+        if edition != slug.contains("--")
             || offers.contains_key(slug)
             || text(&row["id"]).is_empty()
             || text(&row["namespace"]).is_empty()
@@ -384,9 +381,6 @@ impl CatalogCache {
     fn remember(&self, country: &str, data: &Value) {
         // A per-offer timeout permits a brief positive index. Only complete
         // layouts can establish an absent offer or replace a fresh full index.
-        if !epic_layout_usable(data, country) {
-            return;
-        }
         let offers = index_layout(country, data);
         if offers.is_empty() {
             return;
@@ -810,14 +804,8 @@ pub(crate) fn fetch_page(
         ["ru", "en-US"]
             .iter()
             .find_map(|lang| {
-                storefront_get(CMS, &format!("/api/{lang}/content/products/{product}")).filter(
-                    |v| {
-                        (text(&v["_slug"]).is_empty() || v["_slug"] == product)
-                            && (items(&v["pages"])
-                                .any(|p| p["type"] == "productHome" || p["_slug"] == "home")
-                                || v["data"].is_object())
-                    },
-                )
+                storefront_get(CMS, &format!("/api/{lang}/content/products/{product}"))
+                    .filter(|v| product_document(v, product))
             })
             .unwrap_or_default()
     };
@@ -918,6 +906,22 @@ mod tests {
                     "discountPrice":100,"originalPrice":100,"fmtPrice":{"discountPrice":"1 $"}}}
             }}]}]}
         ]}}}})
+    }
+
+    #[test]
+    fn incomplete_offers_cannot_override_the_storefront_currency_on_product_pages() {
+        let mut layout = sample_layout();
+        let rows = layout["data"]["Storefront"]["storefrontModulesPaginated"]["modules"][0]
+            ["modules"][0]["offers"]
+            .as_array_mut()
+            .unwrap();
+        let price = &mut rows[0]["offer"]["price"]["totalPrice"];
+        price["currencyCode"] = json!("CAD");
+        price["fmtPrice"]["discountPrice"] = json!("1 CA$");
+        let incomplete = json!({"offer":{"price":{"totalPrice":{"currencyCode":"USD"}}}});
+        rows.extend([incomplete.clone(), incomplete]);
+        let offers = index_layout("CA", &layout);
+        assert_eq!(offers["sample"].price.as_ref().unwrap().label, "1 CA$");
     }
 
     #[test]
@@ -1319,11 +1323,15 @@ mod tests {
             "https://example.net",
             "x?value=1",
             "game/team",
+            "game/home/home",
             "a%2fb",
         ] {
             assert!(slug_for(value, "example").is_none());
         }
         assert_eq!(slug_for("sample/home", "").as_deref(), Some("sample"));
+        assert_eq!(normalized_slug(" /p/sample/home/ "), Some("sample"));
+        assert_eq!(normalized_slug("p/sample--deluxe/"), Some("sample--deluxe"));
+        assert_eq!(page_key("/p/"), "/p/");
         for value in [
             "file:///game",
             "https://cdn1.epicgames.com@host/shot.jpg",

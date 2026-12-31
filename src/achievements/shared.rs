@@ -187,17 +187,23 @@ impl Launcher {
             .get(&self.games[i].uid)
             .filter(|e| e.matches(user, app))
     }
+    fn active_steam_progress(&self, i: usize) -> Option<&crate::model::Game> {
+        let game = self.games.get(i)?;
+        self.steam_progress_matches(game, self.award_owner(game.steam))
+            .then_some(game)
+    }
     pub(crate) fn active_awards(&self, i: usize) -> &[Award] {
         if self.epic_awards_selected(i) {
             return self.active_epic_entry(i).map_or(&[], |e| e.rows.as_slice());
         }
-        self.games.get(i).map_or(&[], |g| g.awards.as_slice())
+        self.active_steam_progress(i)
+            .map_or(&[], |g| g.awards.as_slice())
     }
     pub(crate) fn active_trophies(&self, i: usize) -> Option<(u32, u32)> {
         if self.epic_awards_selected(i) {
             return self.active_epic_entry(i)?.progress;
         }
-        self.games.get(i)?.trophies
+        self.active_steam_progress(i)?.trophies
     }
     pub(crate) fn active_award_time(&self, i: usize, n: usize) -> Option<u32> {
         if self.epic_awards_selected(i) {
@@ -208,7 +214,7 @@ impl Launcher {
                 .copied()
                 .filter(|t| *t > 0);
         }
-        let g = self.games.get(i)?;
+        let g = self.active_steam_progress(i)?;
         self.award_time(g.steam, n, g.awards.get(n)?)
     }
     pub(crate) fn active_awards_pending(&self, i: usize) -> bool {

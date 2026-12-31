@@ -53,13 +53,16 @@ impl Launcher {
         });
     }
 
-    pub(crate) fn couch_splash_uid(&self) -> Option<&str> {
+    pub(crate) fn active_couch_splash(&self) -> Option<&Splash> {
         self.rt
             .couch
             .splash
             .as_ref()
             .filter(|s| !s.dismissed && s.profile == self.rt.profile_key)
-            .map(|s| s.uid.as_str())
+    }
+
+    pub(crate) fn couch_splash_uid(&self) -> Option<&str> {
+        self.active_couch_splash().map(|s| s.uid.as_str())
     }
 
     pub(crate) fn end_couch_splash(&mut self, uid: &str) -> bool {

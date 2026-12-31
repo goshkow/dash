@@ -17,6 +17,8 @@ pub(in crate::messenger) struct Inbox {
     // Short, one-shot verification of a changed DM outside the open leases.
     discovered: Option<Instant>,
     checked: Option<Instant>,
+    // Surface reads can complete out of order across desktop, TV and overlay.
+    last_head: Option<Instant>,
     // A scheduling hint becomes usable only after verifying the same DM.
     activity: Option<String>,
     poll: Option<(Status, Option<String>)>,
@@ -25,6 +27,7 @@ pub(in crate::messenger) struct Inbox {
     conversation: Option<String>,
     newest: u64,
     seen: VecDeque<String>,
+    unread_ids: HashMap<String, u64>,
     unread: Option<Row>,
 }
 
@@ -51,11 +54,27 @@ impl Inbox {
         self.same_session(app) && friend(app, peer) == Some(self.account.as_str())
     }
 
+    // Keep counts from older pages, including rows pushed beyond this page's
+    // boundary. A missing row inside the verified range has been withdrawn.
+    fn older_unread(&self, page: &epic_chat::Page, total: usize) -> usize {
+        let Some(first) = page.older.as_ref().and(page.rows.first()) else {
+            return 0;
+        };
+        let displaced = self
+            .unread_ids
+            .iter()
+            .filter(|&(id, time)| {
+                *time <= first.timestamp && !page.rows.iter().any(|r| r.id == *id)
+            })
+            .count();
+        total.saturating_sub(self.unread_ids.len() - displaced)
+    }
+
     fn observe(&mut self, page: &epic_chat::Page, now: u64, baseline: bool) -> usize {
         let changed = self.conversation.is_some() && self.conversation != page.conversation;
         if changed {
             self.seen.clear();
-            self.unread = None;
+            self.unread_ids.clear();
             self.newest = 0;
         }
         // A DM can be created after the user opened an empty conversation.
@@ -65,18 +84,10 @@ impl Inbox {
             self.newest = self.newest.max(now);
         }
         self.conversation.clone_from(&page.conversation);
-        // A later verified page can withdraw or edit the last alert. Never
-        // keep serving its old body, or leave an impossible read marker.
-        if let Some(last) = &mut self.unread {
-            if let Some(row) = page.rows.iter().find(|r| r.id == last.id && !r.sent) {
-                last.text.clone_from(&row.text);
-            } else if baseline
-                || page.rows.is_empty()
-                || page.rows.iter().any(|r| r.timestamp > last.timestamp)
-            {
-                self.unread = None;
-            }
-        }
+        // Deleting the tail can leave an older, nonempty page. Keep only
+        // unread IDs still present on this head, never withdrawn message text.
+        self.unread_ids
+            .retain(|id, _| page.rows.iter().any(|r| !r.sent && r.id == *id));
         let mut count = 0;
         let mut newest = self.newest;
         let overlap = page.rows.iter().rposition(|r| self.seen.contains(&r.id));
@@ -95,8 +106,14 @@ impl Inbox {
                 continue;
             }
             count += 1;
-            self.unread = Some(row.clone());
+            self.unread_ids.insert(row.id.clone(), row.timestamp);
         }
+        self.unread = page
+            .rows
+            .iter()
+            .rev()
+            .find(|row| self.unread_ids.contains_key(&row.id))
+            .cloned();
         self.newest = newest;
         while self.seen.len() > PAGE_ROWS * 3 {
             self.seen.pop_front();
@@ -185,7 +202,6 @@ impl Launcher {
     }
 
     pub(crate) fn epic_alert_text(&self, peer: Peer) -> Option<&str> {
-        friend(self, peer)?;
         let inbox = self.rt.messenger.epic_alerts.get(&peer)?;
         if !inbox.current(self, peer) {
             return None;
@@ -193,10 +209,21 @@ impl Launcher {
         inbox.alert_text(library::now())
     }
 
-    pub(super) fn epic_updates(
+    fn epic_updates(
         &mut self,
         peer: Peer,
         load: Load,
+        result: &Result<epic_chat::Page, &'static str>,
+        cx: &mut Cx,
+    ) {
+        self.epic_response(peer, load, Instant::now(), result, cx);
+    }
+
+    pub(super) fn epic_response(
+        &mut self,
+        peer: Peer,
+        load: Load,
+        started: Instant,
         result: &Result<epic_chat::Page, &'static str>,
         cx: &mut Cx,
     ) {
@@ -243,6 +270,10 @@ impl Launcher {
                 ..Default::default()
             };
         }
+        if inbox.last_head.is_some_and(|last| started < last) {
+            return;
+        }
+        inbox.last_head = Some(started);
         let now = library::now();
         // A manual reopen after the background lease expired is a fresh
         // baseline. Never ring for messages fetched from unattended history.
@@ -250,6 +281,8 @@ impl Launcher {
             || !(inbox.active(Instant::now())
                 || load == Load::Background && inbox.discovering(Instant::now()));
         inbox.discovered = None;
+        let previous = inbox.unread.take();
+        let older = inbox.older_unread(page, state.unread.get(&peer).copied().unwrap_or_default());
         let count = inbox.observe(page, now, baseline);
         inbox.checked = Some(Instant::now());
         inbox.failures = 0;
@@ -264,13 +297,16 @@ impl Launcher {
             if state.unread.remove(&peer).is_some() {
                 cx.notify();
             }
-        } else if count > 0 {
+        } else {
             let unread = state.unread.entry(peer).or_default();
-            *unread = unread.saturating_add(count);
-            if inbox.alert_text(now).is_some() {
+            let total = older.saturating_add(inbox.unread_ids.len());
+            if *unread != total || previous != inbox.unread {
+                *unread = total;
+                cx.notify();
+            }
+            if count > 0 && inbox.alert_text(now).is_some() {
                 self.chat_incoming(peer, Instant::now(), cx);
             }
-            cx.notify();
         }
         if load != Load::Background {
             self.start_epic_notifications(cx);
@@ -285,7 +321,7 @@ pub(super) fn read_visible<S: Surface>(chat: &mut S, cx: &mut Context<S>) {
     let Some(inbox) = app.rt.messenger.epic_alerts.get(&peer) else {
         return;
     };
-    if !inbox.current(app, peer) || !available(app, peer) {
+    if !inbox.current(app, peer) {
         return;
     }
     let Some(last) = inbox.unread.as_ref().map(|r| r.id.clone()) else {
@@ -310,6 +346,7 @@ pub(super) fn read_visible<S: Surface>(chat: &mut S, cx: &mut Context<S>) {
         let state = &mut app.rt.messenger;
         if let Some(inbox) = state.epic_alerts.get_mut(&peer) {
             inbox.unread = None;
+            inbox.unread_ids.clear();
         }
         state.alerts.retain(|p| *p != peer);
         if state.unread.remove(&peer).is_some() {
@@ -813,6 +850,24 @@ mod tests {
     }
 
     #[test]
+    fn epic_pagination_keeps_displaced_unread_but_not_withdrawn_rows() {
+        let mut inbox = Inbox::default();
+        let start = page("dm", &[("old", 995, false)]);
+        assert_eq!(inbox.observe(&start, 1000, true), 0);
+        let replies = page("dm", &[("a", 1001, false), ("b", 1003, false)]);
+        assert_eq!(inbox.observe(&replies, 1003, false), 2);
+        let mut shifted = page("dm", &[("mine", 1002, true), ("c", 1004, false)]);
+        shifted.older = Some(epic_chat::Cursor {
+            conversation: "dm".into(),
+            before: "mine".into(),
+        });
+        assert_eq!(inbox.older_unread(&shifted, 2), 1);
+        assert_eq!(inbox.observe(&shifted, 1004, false), 1);
+        assert_eq!(inbox.unread_ids.len(), 1);
+        assert_eq!(inbox.older_unread(&shifted, 2), 1);
+    }
+
+    #[test]
     fn slow_rotation_counts_unread_once_without_a_stale_popup() {
         let mut inbox = Inbox::default();
         let first = page("dm", &[("a", 1000, false)]);
@@ -974,6 +1029,41 @@ mod tests {
             app
         });
         (app, peer)
+    }
+
+    #[gpui::test]
+    fn withdrawn_epic_tail_falls_back_to_unread_only_and_ignores_late_heads(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, peer) = epic_fixture(cx);
+        let now = library::now();
+        let old = ("older", now - 60, false);
+        let first = ("a", now + 1, false);
+        let last = ("b", now + 1, false);
+        app.update(cx, |a, cx| {
+            a.epic_updates(peer, Load::Manual, &Ok(page("dm", &[old])), cx);
+            let late = Instant::now() - Duration::from_secs(1);
+            a.epic_updates(peer, Load::Poll, &Ok(page("dm", &[old, first, last])), cx);
+            assert_eq!(a.rt.messenger.total_unread(), 2);
+            assert_eq!(a.epic_alert_text(peer), Some("message b"));
+
+            let mut edited = page("dm", &[old, first]);
+            edited.older = Some(epic_chat::Cursor {
+                conversation: "dm".into(),
+                before: "older".into(),
+            });
+            edited.rows[1].text = "edited".into();
+            a.epic_updates(peer, Load::Poll, &Ok(edited), cx);
+            assert_eq!(a.rt.messenger.total_unread(), 1);
+            assert_eq!(a.epic_alert_text(peer), Some("edited"));
+            a.epic_response(peer, Load::Poll, late, &Ok(page("dm", &[old])), cx);
+            assert_eq!(a.epic_alert_text(peer), Some("edited"));
+
+            a.epic_updates(peer, Load::Poll, &Ok(page("dm", &[old])), cx);
+            assert_eq!(a.rt.messenger.total_unread(), 0);
+            assert!(a.epic_alert_text(peer).is_none());
+            assert!(a.epic_unread_preview(peer).is_none());
+        });
     }
 
     fn discover(

@@ -1,6 +1,6 @@
 use super::*;
 use crate::install::{
-    epic::{checked_manifest, decode_chunk, install_size, tests::encoded_chunk, word},
+    epic::{checked_manifest, decode_chunk, install_size, tests::encoded_chunk, word, InstallHint},
     tests::progress,
 };
 use egs_api::api::types::asset_manifest::Element;
@@ -525,7 +525,7 @@ fn body(level: u32) -> Vec<u8> {
     // window intact and give the encoded size its own distinct value.
     let tail = meta + word(&body, meta).unwrap() as usize;
     body[tail - 8..tail].copy_from_slice(&1234u64.to_le_bytes());
-    if level == 22 {
+    if level >= 22 {
         let section = word(&body, meta).unwrap();
         let end = meta + section as usize;
         body[meta..meta + 4].copy_from_slice(&(section + 36).to_le_bytes());
@@ -671,6 +671,33 @@ fn plain_v5_uses_extended_header_and_little_endian_url() {
         chunk[40] = compressed;
         chunk[62] += 1;
         assert!(decode_chunk(&chunk, ID, Some(hash)).is_none());
+    }
+}
+
+#[test]
+fn game_import_and_install_agree_on_plain_v5_builds() {
+    for (header, level) in [(23, 23), (24, 23), (24, 24)] {
+        let payload = body(level);
+        let raw = wrap(&payload, header, true);
+        let hint = InstallHint::read(&raw).unwrap();
+        assert!(hint.matches_executable("Game.exe"));
+        let m = checked(raw);
+        assert_eq!(m.manifest_file_version, u128::from(level));
+        assert_eq!(install_size(&m, &progress()), Ok(DATA.len() as u64));
+        assert_eq!(
+            link(&m, ID).unwrap().as_str(),
+            "https://cdn.epicgames.com/pkg/ChunksV5/plain/07/ewAAAAAAAAA_AQAAAAIAAAADAAAABAAAAA.chunk"
+        );
+        let mut protected = payload;
+        let chunks = word(&protected, 0).unwrap() as usize;
+        let end = chunks + word(&protected, chunks).unwrap() as usize;
+        protected[end - 36] = 1;
+        assert!(parse(&wrap(&protected, header, false)).is_none());
+    }
+    for (header, level) in [(25, 24), (24, 25)] {
+        let raw = wrap(&body(level), header, false);
+        assert!(InstallHint::read(&raw).is_none());
+        assert!(parse(&raw).is_none());
     }
 }
 

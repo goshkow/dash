@@ -191,6 +191,7 @@ pub struct Runtime {
     // Steam also reports games that were started before DASH.
     pub steam_game: u32,
     client_steam_user: u32,
+    steam_observed_at: Option<Instant>,
     pub(crate) external_games: native::activity_index::Active,
     pub(crate) activity_generation: u64,
     activity_index: std::sync::Arc<native::activity_index::Index>,
@@ -1001,7 +1002,7 @@ impl Launcher {
             } else {
                 slug
             };
-            if !exact.trim().trim_end_matches("/home").is_empty() {
+            if let Some(exact) = crate::epic_product::normalized_slug(exact) {
                 if let Some(details) = self.epic_product_quote(title, exact) {
                     // Rejected or expired quotes must not revive a cached deal.
                     return self.epic_session_price(details);
@@ -1264,25 +1265,27 @@ impl Launcher {
                             app.rt.catalog_plan(),
                             app.rt.prefs.search_folders().to_vec(),
                             !app.rt.prefs.disable_discovery,
+                            app.rt.selected_profile_key(),
                         )
                     })
                 }) else {
                     break;
                 };
-                let Some(((session, revision, previous), plan, folders, discover)) = ticket else {
+                let Some(((session, revision, previous), plan, folders, discover, profile)) = ticket
+                else {
                     continue;
                 };
                 let data = cx
                     .background_executor()
                     .spawn(async move {
                         let sources = library::Sources::detect();
-                        let stamp = sources.fingerprint_scan(&folders, discover);
+                        let stamp = sources.fingerprint_scan(&folders, discover, Some(profile));
                         if stamp == previous {
                             return None;
                         }
                         let report = plan.scan(&sources, false).ok()?;
                         // If a manifest is being written, wait for a stable snapshot.
-                        (stamp == sources.fingerprint_scan(&folders, discover))
+                        (stamp == sources.fingerprint_scan(&folders, discover, Some(profile)))
                             .then_some((stamp, report))
                     })
                     .await;
@@ -1498,7 +1501,7 @@ impl Launcher {
             let (folders, discover) = folders.unwrap_or_else(|| options(&Prefs::load(profile)));
             // If a manifest changes during this read, the next poll must
             // still see a difference and refresh the startup result.
-            let stamp = sources.fingerprint_scan(&folders, discover);
+            let stamp = sources.fingerprint_scan(&folders, discover, Some(profile));
             let report = plan.scan(&sources, gate)?;
             Ok::<_, u8>((stamp, report))
         });
@@ -2867,10 +2870,8 @@ impl Launcher {
         }
         if !request.slug.is_empty()
             && !pair.1.is_empty()
-            && !request
-                .slug
-                .trim_end_matches("/home")
-                .eq_ignore_ascii_case(pair.1.trim_end_matches("/home"))
+            && !crate::epic_product::page_key(&request.slug)
+                .eq_ignore_ascii_case(crate::epic_product::page_key(&pair.1))
         {
             // The title lookup found another edition. Keep the known route
             // and never borrow that edition's Steam artwork or offer.
@@ -3461,12 +3462,14 @@ impl Launcher {
                     }
                 }
             }
-            Remove(key) if self.removal_key(i) != Some(key) => {
+            Remove(key) | RemoveChecked(key) if self.removal_key(i) != Some(key) => {
                 self.notice("Игра или путь изменились. Выберите игру ещё раз.");
             }
             Remove(_) if self.demo => self.act(A::Delete(i), cx),
             Remove(_) if store == Store::Local => self.command(Cmd::Forget(i), cx),
             Remove(_) => self.manage_storage(i, None, cx),
+            RemoveChecked(_) if self.demo || store == Store::Local => {}
+            RemoveChecked(_) => self.remove_checked(i, cx),
         }
     }
     pub fn wake_transfers(&self) {
@@ -3628,7 +3631,7 @@ impl Launcher {
                     !r.ambiguous
                         && (g.epic_slug.is_empty()
                             || r.epic_slug.is_empty()
-                            || g.epic_slug == r.epic_slug)
+                            || g.matches_epic_slug(&r.epic_slug))
                         && g.matches_name(&r.title)
                 }) {
                     row.epic = true;
@@ -3638,7 +3641,7 @@ impl Launcher {
                 } else if g.score(&self.store_query, true) >= 80
                     && !results.rows.iter().any(|r| {
                         r.epic
-                            && (r.epic_slug == g.epic_slug && !g.epic_slug.is_empty()
+                            && (g.matches_epic_slug(&r.epic_slug)
                                 || r.ambiguous && g.matches_name(&r.title))
                     })
                 {
@@ -3661,7 +3664,7 @@ impl Launcher {
                         && r.steam.is_none()
                         && (g.epic_slug.is_empty()
                             || r.epic_slug.is_empty()
-                            || g.epic_slug == r.epic_slug)
+                            || g.matches_epic_slug(&r.epic_slug))
                         && g.matches_name(&r.title)
                 }) {
                     let price = shop
@@ -4079,9 +4082,8 @@ impl Launcher {
             self.act(self.product(i), cx);
             return;
         };
-        if matches!(source.target, Target::Steam(_) | Target::Epic(_))
-            && !self.account_owns(&source.target)
-        {
+        let account_target = matches!(source.target, Target::Steam(_) | Target::Epic(_));
+        if account_target && !self.account_owns(&source.target) {
             self.request_library_access(&source.target, cx);
             return;
         }
@@ -4090,14 +4092,19 @@ impl Launcher {
             return;
         }
         let installed = invite.is_some() || g.installed();
-        let launch_owner = invite
-            .map(|v| v.1)
-            .or_else(|| self.rt.preferred_owner(&source.target));
-        if self.account_owns(&source.target) && launch_owner.is_none() {
-            self.rt.accounts.pending_install = None;
-            self.popup = D::Owners(i);
-            return;
-        }
+        let launch_owner = if account_target {
+            let Some(owner) = invite
+                .map(|v| v.1)
+                .or_else(|| self.rt.preferred_owner(&source.target))
+            else {
+                self.rt.accounts.pending_install = None;
+                self.popup = D::Owners(i);
+                return;
+            };
+            Some(owner)
+        } else {
+            None
+        };
         if invite.is_none() {
             if let Some(index) = self.transfer_for(g) {
                 self.control_transfer(index, cx);
@@ -4106,8 +4113,7 @@ impl Launcher {
         }
         // A queued click, owner picker or agreement can outlive the scan
         // that offered Play. Only an explicit check may start a repair.
-        if matches!(source.target, Target::Steam(_) | Target::Epic(_)) && self.needs_repair(&source)
-        {
+        if account_target && self.needs_repair(&source) {
             self.rt.accounts.chosen = None;
             self.notice(REPAIR_REQUIRED);
             return;
@@ -4131,30 +4137,19 @@ impl Launcher {
         }
         let uid = g.uid.clone();
         let profile = self.rt.profile_key;
-        if matches!(source.target, Target::Steam(_))
-            && launch_owner.is_some_and(|owner| {
-                !self
-                    .rt
-                    .all_steam()
-                    .any(|a| a.generation == owner && a.connected())
-            })
-        {
-            self.notice("Войдите в аккаунт Steam, на котором есть эта игра.");
-            return;
-        }
-        if matches!(source.target, Target::Steam(_))
-            && self
-                .rt
-                .all_steam()
-                .any(|s| Some(s.generation) == launch_owner && s.licenses_changing)
-        {
-            self.notice(
-                "Steam обновляет лицензии. Дождитесь окончания проверки и повторите запуск.",
-            );
-            return;
-        }
         let baseline = g.time as u64 * 60;
         if let (Target::Steam(id), Some(owner)) = (&source.target, launch_owner) {
+            let session = self.rt.all_steam().find(|s| s.generation == owner);
+            let Some(session) = session.filter(|s| s.connected()) else {
+                self.notice("Войдите в аккаунт Steam, на котором есть эта игра.");
+                return;
+            };
+            if session.licenses_changing {
+                self.notice(
+                    "Steam обновляет лицензии. Дождитесь окончания проверки и повторите запуск.",
+                );
+                return;
+            }
             if prepared.is_some() {
                 // This is the same click returning from the worker. Never open
                 // a second agreement or reuse an approval from another build.
@@ -4207,7 +4202,7 @@ impl Launcher {
         };
         let ok = if epic.is_some() {
             true
-        } else if self.account_owns(&source.target) {
+        } else if let Target::Steam(_) = &source.target {
             let mode = settings.mode.as_deref();
             let Some(session) = launch_owner else {
                 return;
@@ -4578,18 +4573,6 @@ impl Launcher {
                 let time = if running {now()}else{previous};
                 let elapsed = time.saturating_sub(previous).min(15);
                 previous = time;
-                let client_reports_game = if uses_steam_client
-                    && running
-                    && confirmed_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
-                {
-                    let (act_app, _) = cx
-                        .background_executor()
-                        .spawn(async { native::steam_activity() })
-                        .await;
-                    Some(act_app)
-                } else {
-                    None
-                };
                 let update = weak.update(cx, |app, cx| {
                     if uses_steam_client && !app.rt.owns_steam_handoff(&uid, serial) {
                         return false;
@@ -4607,19 +4590,13 @@ impl Launcher {
                                     (app.rt.steam_game, app.rt.client_steam_user),
                                 );
                             }
-                            if !uses_steam_client {
-                                link.playing(*id,running && !different_owner &&
-                                    app.can_share_playing(*id,owner,profile,&uid));
-                            } else if done && dash_reported_playing {
-                                link.playing(*id, false);
-                                dash_reported_playing = false;
-                            } else if running && client_reports_game == Some(*id) && dash_reported_playing {
-                                link.playing(*id, false);
-                                dash_reported_playing = false;
-                            } else if running && client_reports_game.is_some_and(|a| a != *id) {
-                                dash_reported_playing = true;
-                                link.playing(*id, !different_owner &&
-                                    app.can_share_playing(*id,owner,profile,&uid));
+                            let report = running && !different_owner
+                                && confirmed_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+                                && app.rt.needs_steam_presence(*id, Instant::now())
+                                && app.can_share_playing(*id, owner, profile, &uid);
+                            if report || dash_reported_playing {
+                                link.playing(*id, report);
+                                dash_reported_playing = report;
                             }
                         }
                     }
@@ -4927,19 +4904,7 @@ impl Launcher {
                 let Some(g) = self.games.get(i) else {
                     return;
                 };
-                if !g.epic_slug.is_empty() {
-                    library::search::epic_uri(&g.title, &g.epic_slug)
-                } else if let Some((_, slug)) = self
-                    .rt
-                    .matches
-                    .get(&g.uid)
-                    .and_then(Option::as_ref)
-                    .filter(|(_, s)| !s.is_empty())
-                {
-                    library::search::epic_uri(&g.title, slug)
-                } else {
-                    epic_product(g)
-                }
+                library::search::epic_uri(&g.title, self.epic_product_slug(i))
             }
             Route::Article(id, n) => {
                 let Some(story) = self.rt.news.get(&id).and_then(|v| v.get(n)) else {
@@ -5012,8 +4977,7 @@ fn acquired_game(old: &Game, games: &[Game]) -> Option<usize> {
         g.owned
             && g.store != Store::Local
             && (!old.uid.starts_with("store:epic-edition:")
-                || (!old.epic_slug.is_empty()
-                    && old.epic_slug == g.epic_slug
+                || (g.matches_epic_slug(&old.epic_slug)
                     && g.available(Some(Store::Epic), false)))
             && g.accepts_offer(old.steam, &old.epic_items, &old.epic_slug)
     };
@@ -5027,7 +4991,7 @@ fn acquired_game(old: &Game, games: &[Game]) -> Option<usize> {
         owned(g)
             && (old.steam == 0 || g.steam == 0)
             && if !old.epic_slug.is_empty() && !g.epic_slug.is_empty() {
-                old.epic_slug == g.epic_slug
+                g.matches_epic_slug(&old.epic_slug)
             } else {
                 g.matches_name(&old.title) || old.matches_name(&g.title)
             }
@@ -5043,19 +5007,6 @@ fn apply_metadata(g: &mut Game, id: u32) {
     if g.key == "custom" || g.key.starts_with("epic-") || g.key.starts_with("store-") {
         g.key = art::register(format!("steam-{id}"), Default::default());
     }
-}
-fn epic_product(g: &Game) -> String {
-    let slug = match g.key {
-        "dbd" => "dead-by-daylight",
-        "alan-wake" => "alan-wake",
-        "aw2" => "alan-wake-2",
-        "fortnite" => "fortnite",
-        "cyberpunk" => "cyberpunk-2077",
-        "rdr2" => "red-dead-redemption-2",
-        "gta" => "grand-theft-auto-v",
-        _ => g.epic_slug.as_str(),
-    };
-    library::search::epic_uri(&g.title, slug)
 }
 
 fn valid_file(p: &std::path::Path) -> bool {
@@ -5179,7 +5130,7 @@ mod tests {
             assert_eq!(a.games[i].steam, 0);
 
             let accepted = a.begin_counterpart(i);
-            assert!(a.finish_counterpart(&accepted, (15, "orbit-deluxe/home".into())));
+            assert!(a.finish_counterpart(&accepted, (15, "/p/orbit-deluxe/home".into())));
             assert_eq!(a.stores(i), (15, true));
             assert_eq!(a.games[i].key, "steam-15");
             assert!(!a.finish_counterpart(&old, (12, "orbit-deluxe".into())));

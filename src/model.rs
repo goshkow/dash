@@ -227,6 +227,12 @@ impl Game {
             && items.iter().all(|i| self.epic_licenses().any(|k| i == k))
     }
 
+    pub(crate) fn matches_epic_slug(&self, slug: &str) -> bool {
+        use crate::epic_product::normalized_slug;
+        normalized_slug(&self.epic_slug)
+            .is_some_and(|own| normalized_slug(slug) == Some(own))
+    }
+
     /// Matching names and suggested Steam counterparts cannot override
     /// conflicting catalog IDs. A genuine Steam target can still be acquired.
     pub(crate) fn accepts_offer(&self, steam: u32, items: &[String], slug: &str) -> bool {
@@ -248,7 +254,7 @@ impl Game {
                 return false;
             }
         }
-        slug.is_empty() || self.epic_slug.is_empty() || self.epic_slug == slug
+        slug.is_empty() || self.epic_slug.is_empty() || self.matches_epic_slug(slug)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -490,6 +496,18 @@ pub fn count(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn epic_offer_matching_keeps_editions_distinct_across_url_forms() {
+        let mut game = Game::new("custom", "Orbit", Store::Epic, (0, 0), 0, '-', "", None, 0);
+        assert!(!game.matches_epic_slug(""));
+        game.epic_slug = "/p/orbit--deluxe/home".into();
+        assert!(game.accepts_offer(0, &[], "orbit--deluxe"));
+        assert!(!game.accepts_offer(0, &[], "orbit"));
+        assert!(!game.accepts_offer(0, &[], "orbit--standard"));
+        game.epic_slug = "../bad".into();
+        assert!(!game.matches_epic_slug("../bad"));
+    }
+
     #[test]
     fn library_art_is_scoped_to_the_game_and_slot() {
         use crate::art::Kind::*;

@@ -4,9 +4,12 @@ use super::*;
 use crate::native::activity_index::{Active, Index, Source};
 use std::sync::Arc;
 
+const POLL: Duration = Duration::from_secs(2);
+
 struct Observation {
     index: Arc<Index>,
     watched: Active,
+    started: Instant,
 }
 
 impl Runtime {
@@ -18,6 +21,7 @@ impl Runtime {
 
     fn observation(&self, scan: bool) -> Observation {
         Observation {
+            started: Instant::now(),
             index: self.activity_index.clone(),
             watched: self
                 .launch_sources
@@ -26,6 +30,15 @@ impl Runtime {
                 .cloned()
                 .collect(),
         }
+    }
+
+    // Share the account and AppID observed together by the background watcher.
+    // If it stalls, a stale zero must not make DASH announce a running game.
+    pub(super) fn needs_steam_presence(&self, app: u32, at: Instant) -> bool {
+        self.steam_game != app
+            && self
+                .steam_observed_at
+                .is_some_and(|t| at.saturating_duration_since(t) < POLL * 2)
     }
 
     pub(super) fn observed_game(&self, game: &Game) -> bool {
@@ -209,6 +222,7 @@ impl Launcher {
         self.rt
             .background_games
             .observe_external(id != 0 || !self.rt.external_games.is_empty());
+        self.rt.steam_observed_at = Some(observation.started);
         if self.set_steam_activity(id, client_user) {
             self.wake_transfers();
             cx.notify();
@@ -261,7 +275,7 @@ impl Launcher {
                     }
                 }
             }
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.background_executor().timer(POLL).await;
         })
         .detach();
     }
@@ -271,6 +285,18 @@ impl Launcher {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn steam_presence_requires_a_recent_sample_and_yields_to_the_client() {
+        let mut rt = Runtime::default();
+        let now = Instant::now();
+        assert!(!rt.needs_steam_presence(42, now));
+        rt.steam_observed_at = Some(now);
+        assert!(rt.needs_steam_presence(42, now + POLL));
+        assert!(!rt.needs_steam_presence(42, now + POLL * 2));
+        rt.steam_game = 42;
+        assert!(!rt.needs_steam_presence(42, now));
+    }
 
     #[gpui::test]
     fn file_operations_require_a_provably_separate_copy(cx: &mut gpui::TestAppContext) {

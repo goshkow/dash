@@ -182,7 +182,7 @@ impl Launcher {
         mut items: &'a [String],
     ) -> Option<ProductMatch<'a>> {
         let key = model::normalize(title);
-        let mut slug = slug.trim_end_matches("/home");
+        let mut slug = epic_product::page_key(slug);
         if key.is_empty() || (exact && steam == 0 && slug.is_empty()) {
             return None;
         }
@@ -201,9 +201,7 @@ impl Launcher {
             if let Some(page) = shop {
                 let mut matching = page.epic_sales.iter().filter(|sale| {
                     if !slug.is_empty() {
-                        sale.slug
-                            .trim_end_matches("/home")
-                            .eq_ignore_ascii_case(slug)
+                        epic_product::page_key(&sale.slug).eq_ignore_ascii_case(slug)
                     } else {
                         steam != 0 && sale.steam == Some(steam)
                     }
@@ -214,7 +212,7 @@ impl Launcher {
                     }
                     items = &sale.epic_items;
                     if slug.is_empty() {
-                        slug = sale.slug.trim_end_matches("/home");
+                        slug = epic_product::page_key(&sale.slug);
                     }
                 }
             }
@@ -239,7 +237,7 @@ impl Launcher {
                 if exact {
                     if edition {
                         return g.steam == 0
-                            && g.epic_slug.eq_ignore_ascii_case(slug)
+                            && epic_product::page_key(&g.epic_slug).eq_ignore_ascii_case(slug)
                             && g.accepts_offer(steam, items, slug);
                     }
                     return g.steam == steam;
@@ -467,8 +465,7 @@ impl Launcher {
             && !game.uid.starts_with("store:epic-edition:")
             && ((self.region.includes(Store::Steam) && game.steam == 0)
                 || (self.region.includes(Store::Epic)
-                    && crate::epic_product::product_slug(game.epic_slug.trim_end_matches("/home"))
-                        .is_none()))
+                    && epic_product::normalized_slug(&game.epic_slug).is_none()))
     }
 
     pub fn waiting_for_store(&self, i: usize) -> bool {

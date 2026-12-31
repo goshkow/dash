@@ -43,9 +43,7 @@ fn single(index: &mut HashMap<String, Option<Key>>, value: String, key: Key) {
 }
 
 fn page_slug(slug: &str) -> String {
-    slug.trim_end_matches('/')
-        .trim_end_matches("/home")
-        .to_ascii_lowercase()
+    crate::epic_product::page_key(slug).to_ascii_lowercase()
 }
 
 impl super::State {
@@ -135,8 +133,7 @@ struct Exclusions {
     items: HashSet<String>,
 }
 fn base(slug: &str) -> &str {
-    slug.trim_end_matches('/')
-        .trim_end_matches("/home")
+    crate::epic_product::page_key(slug)
         .split("--")
         .next()
         .unwrap_or("")
@@ -608,6 +605,7 @@ mod tests {
         assert_eq!(b.keys.len(), 2);
         assert!(b.find("One", "").is_none());
         assert_eq!(b.find("One", "b/home"), Some(b.keys[1]));
+        assert_eq!(b.find("One", "/p/b/home/"), Some(b.keys[1]));
         assert!(b.find("Two", "a").is_none());
         b.ticket = 11;
         b.busy = true;

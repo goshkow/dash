@@ -130,6 +130,7 @@ pub(super) mod tests {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
         };
         Queue {

@@ -53,6 +53,7 @@ mod update;
 mod video;
 mod voice;
 mod wishlist;
+mod window_state;
 mod workshop;
 use studio::*;
 mod fixtures;
@@ -1944,20 +1945,27 @@ impl Render for Launcher {
         if std::mem::take(&mut deck.animating) {
             w.request_animation_frame();
         }
-        if std::mem::take(&mut deck.dirty) && !self.demo && self.rt.session > 0 && !self.rt.loading
+        if deck.dirty && !self.demo && self.rt.session > 0 && !self.rt.loading
+            && self.rt.profile_key == self.rt.selected_profile_key()
         {
+            let deck = self.rt.curation.get_mut();
+            deck.dirty = false;
             self.rt.prefs.seen = deck.history.clone();
             self.rt.revision += 1;
-            let user = self.rt.profile_key;
+            let profile = self.rt.profile_key;
+            let session = self.rt.session;
+            let revision = self.rt.revision;
             let ticket = library::Prefs::ticket();
             let prefs = self.rt.prefs.clone();
             let write = cx
                 .background_executor()
-                .spawn(async move { prefs.save_version(user, ticket) });
+                .spawn(async move { prefs.save_version(profile, ticket) });
             cx.spawn(async move |weak, cx| {
                 if write.await.is_err() {
                     let _ = weak.update(cx, |app, cx| {
-                        if app.rt.user == user {
+                        if app.rt.session == session && app.rt.profile_key == profile
+                            && app.rt.revision == revision
+                        {
                             app.notice("Не удалось сохранить историю рекомендаций");
                             cx.notify();
                         }
@@ -2190,7 +2198,12 @@ fn main() -> Result<()> {
     Application::with_platform(Rc::new(platform))
         .with_assets(art::Files)
         .run(move |cx| {
-            let screen = cx.primary_display().unwrap().visible_bounds().size;
+            let Some(display) = cx.primary_display().or_else(|| cx.displays().into_iter().next()) else {
+                native::log("DASH: no display available");
+                cx.quit();
+                return;
+            };
+            let screen = display.visible_bounds().size;
             let (sw, sh) = (f32::from(screen.width), f32::from(screen.height));
             let size_w = (sw * 0.91).min(1680.);
             let size_h = (sh * 0.92).min(1080.);
@@ -2228,7 +2241,7 @@ fn main() -> Result<()> {
                         WindowBounds::Windowed(bounds)
                     }
                 })),
-                window_min_size: Some(size(px(920.), px(600.))),
+                window_min_size: Some(size(px(window_state::MIN_WIDTH), px(window_state::MIN_HEIGHT))),
                 app_id: Some("DASH.Launcher".into()),
                 ..Default::default()
             };
@@ -2447,35 +2460,9 @@ fn main() -> Result<()> {
                             }
                         })
                         .detach();
-                        let mut last = None;
-                        cx.observe_window_bounds(w, move |_, w, _| {
-                            let b = w.window_bounds();
-                            let max = matches!(b, WindowBounds::Maximized(_));
-                            let (WindowBounds::Windowed(rect) | WindowBounds::Maximized(rect)) = b
-                            else {
-                                return;
-                            };
-                            let state = (
-                                [
-                                    f32::from(rect.origin.x),
-                                    f32::from(rect.origin.y),
-                                    f32::from(rect.size.width),
-                                    f32::from(rect.size.height),
-                                ],
-                                max,
-                            );
-                            if state.0[2] >= 918.
-                                && state.0[3] >= 598.
-                                && state.0[0] > -30000.
-                                && last != Some(state)
-                            {
-                                last = Some(state);
-                                let _ = std::fs::create_dir_all(library::data_path());
-                                let _ = std::fs::write(
-                                    library::data_path().join("window.json"),
-                                    serde_json::to_vec(&state).unwrap(),
-                                );
-                            }
+                        let recorder = window_state::Recorder::default();
+                        cx.observe_window_bounds(w, move |_, w, cx| {
+                            recorder.observe(w.window_bounds(), cx.background_executor());
                         })
                         .detach();
                     }
@@ -4011,9 +3998,7 @@ fn restore_window(cx: &App) -> Option<WindowBounds> {
     if cfg!(feature = "previews") {
         return None;
     }
-    let ([x, y, w, h], max): ([f32; 4], bool) =
-        serde_json::from_slice(&std::fs::read(library::data_path().join("window.json")).ok()?)
-            .ok()?;
+    let ([x, y, w, h], max) = window_state::load(&library::data_path())?;
     let screen = cx
         .displays()
         .into_iter()
@@ -4031,7 +4016,7 @@ fn restore_window(cx: &App) -> Option<WindowBounds> {
         f32::from(screen.size.width),
         f32::from(screen.size.height),
     );
-    let (w, h) = (w.max(920.).min(sw), h.max(600.).min(sh));
+    let (w, h) = (w.max(window_state::MIN_WIDTH).min(sw), h.max(window_state::MIN_HEIGHT).min(sh));
     let rect = Bounds::new(
         point(px(x.max(a).min(a + sw - w)), px(y.max(b).min(b + sh - h))),
         size(px(w), px(h)),

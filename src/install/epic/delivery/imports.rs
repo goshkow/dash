@@ -2,8 +2,12 @@
 //! manifest supplies possible locations only. The authorized manifest alone
 //! supplies the hashes, destinations, selection, and download plan.
 use super::*;
+use std::collections::HashSet;
 
 type Hash = [u8; 20];
+// Only negative results survive between manifests. A different offset,
+// length or expected digest is a different candidate, never proof of data.
+type Failed = HashSet<(Arc<str>, u64, u64, Hash)>;
 
 pub(super) fn digest(hash: Option<&str>) -> Option<Hash> {
     let text = usable_digest(hash)?;
@@ -17,7 +21,7 @@ pub(super) fn digest(hash: Option<&str>) -> Option<Hash> {
     Some(bytes)
 }
 
-fn candidate(root: &Path, name: &str) -> Option<fs::File> {
+fn candidate(root: &Path, name: &str) -> Option<(fs::File, Arc<str>)> {
     let rel = relative(name).ok()?;
     if rel
         .components()
@@ -27,7 +31,8 @@ fn candidate(root: &Path, name: &str) -> Option<fs::File> {
     {
         return None;
     }
-    partial_file(&checked(root, &rel).ok()?, false).ok()?
+    let file = partial_file(&checked(root, &rel).ok()?, false).ok()??;
+    Some((file, rel.to_str()?.to_lowercase().into()))
 }
 
 pub(super) fn reuse(
@@ -61,6 +66,7 @@ pub(super) fn reuse(
         .collect();
     // Sort newest first so stale or DLC manifests never shadow the active build.
     paths.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut failed = Failed::new();
     for (_, path) in paths.into_iter().take(8) {
         job.progress.check()?;
         let Ok(Some(file)) = partial_file(&path, false) else {
@@ -82,10 +88,10 @@ pub(super) fn reuse(
             continue;
         }
         drop(bytes);
-        // Reuse by verified file/chunk SHA-1 regardless of BuildPatch app_name aliases.
-        let before = needs.iter().filter(|n| !n.spans.is_empty()).count();
-        reuse_layout(job, current, &old, needs, write)?;
-        if needs.iter().filter(|n| !n.spans.is_empty()).count() < before {
+        // A DLC or patch may satisfy only some requests. Keep looking for
+        // the rest within the same byte and file budgets.
+        reuse_layout(job, current, &old, needs, &mut failed, write)?;
+        if needs.iter().all(|n| n.spans.is_empty()) {
             break;
         }
     }
@@ -97,17 +103,14 @@ fn reuse_layout(
     current: &DownloadManifest,
     old: &DownloadManifest,
     needs: &mut [Need<'_>],
+    failed: &mut Failed,
     write: &mut impl FnMut(Span, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let p = &job.progress;
-    let mut wanted = HashMap::<Hash, Vec<usize>>::new();
     let mut files = HashMap::<(Hash, u128), Vec<(usize, usize)>>::new();
     let mut targets = HashMap::new();
     for (i, need) in needs.iter().enumerate() {
         p.check()?;
-        if let Some(hash) = digest(need.hash) {
-            wanted.entry(hash).or_default().push(i);
-        }
         for (j, span) in need.spans.iter().enumerate() {
             let file = current
                 .file_manifest_list
@@ -126,6 +129,9 @@ fn reuse_layout(
     let mut buf = Vec::new();
     for old_file in &old.file_manifest_list {
         p.check()?;
+        if files.is_empty() {
+            break;
+        }
         // A renamed file can consist entirely of partial chunks. Verify
         // the complete source against the new file hash before using slices.
         let Some(hash) = digest(Some(&old_file.file_hash)) else {
@@ -135,13 +141,19 @@ fn reuse_layout(
         let Some(indices) = files.get(&key) else {
             continue;
         };
-        let Some(mut file) = candidate(&job.dir, &old_file.filename) else {
+        let Some((mut file, path)) = candidate(&job.dir, &old_file.filename) else {
             continue;
         };
-        if !file.metadata().is_ok_and(|m| u128::from(m.len()) == key.1)
-            || !matches_contents(&mut file, &old_file.file_hash, Some(p)).unwrap_or(false)
-        {
+        let Ok(len) = u64::try_from(key.1) else {
+            continue;
+        };
+        let range = (path, 0, len, hash);
+        if failed.contains(&range) || !file.metadata().is_ok_and(|m| m.len() == len) {
+            continue;
+        }
+        if !matches_contents(&mut file, &old_file.file_hash, Some(p)).unwrap_or(false) {
             p.check()?;
+            failed.insert(range);
             continue;
         }
         for &(i, j) in indices {
@@ -158,8 +170,15 @@ fn reuse_layout(
     }
     drop(files);
     drop(targets);
-    for need in needs.iter_mut() {
+    let mut wanted = HashMap::<Hash, Vec<usize>>::new();
+    for (i, need) in needs.iter_mut().enumerate() {
+        p.check()?;
         need.spans.retain(|span| span.len != 0);
+        if !need.spans.is_empty() {
+            if let Some(hash) = digest(need.hash) {
+                wanted.entry(hash).or_default().push(i);
+            }
+        }
     }
     for old_file in &old.file_manifest_list {
         p.check()?;
@@ -192,13 +211,15 @@ fn reuse_layout(
             let Some(indices) = wanted.get(&hash) else {
                 continue;
             };
-            if indices.iter().all(|&i| needs[i].spans.is_empty()) {
-                continue;
-            }
-            let Some(file) = source.get_or_insert_with(|| candidate(&job.dir, &old_file.filename))
+            let Some((file, path)) =
+                source.get_or_insert_with(|| candidate(&job.dir, &old_file.filename))
             else {
                 break;
             };
+            let range = (path.clone(), start, length, hash);
+            if failed.contains(&range) {
+                continue;
+            }
             if file.seek(SeekFrom::Start(start)).is_err()
                 || !reuse_chunk(
                     file,
@@ -209,6 +230,7 @@ fn reuse_layout(
                     p,
                 )?
             {
+                failed.insert(range);
                 continue;
             }
             for &i in indices {

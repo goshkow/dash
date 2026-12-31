@@ -212,7 +212,7 @@ impl Launcher {
         } else {
             &game.epic_slug
         };
-        value.trim().trim_end_matches("/home")
+        epic_product::page_key(value)
     }
 
     pub(crate) fn edition_key(&self, i: usize, slug: &str) -> u64 {
@@ -260,7 +260,7 @@ impl Launcher {
             })
     }
     fn epic_details_key(title: &str, slug: &str) -> String {
-        let slug = slug.trim().trim_end_matches("/home");
+        let slug = epic_product::page_key(slug);
         if slug.is_empty() {
             format!("title:{}", title.trim().to_lowercase())
         } else {
@@ -306,10 +306,7 @@ impl Launcher {
         }
         let mut matches = page.epic_sales.iter().filter(|row| {
             row.steam == Some(game.steam)
-                && row
-                    .slug
-                    .trim_end_matches("/home")
-                    .eq_ignore_ascii_case(slug)
+                && epic_product::page_key(&row.slug).eq_ignore_ascii_case(slug)
                 && (game.epic_items.is_empty() || row.epic_items == game.epic_items)
         });
         let row = matches.next()?;
@@ -1139,7 +1136,7 @@ mod cache_tests {
                     ..steam.clone()
                 },
                 steam: Some(42),
-                slug: "orbit/home".into(),
+                slug: "/p/orbit/home/".into(),
                 epic_items: vec!["studio:base".into()],
                 rank: 0,
                 score: 0,

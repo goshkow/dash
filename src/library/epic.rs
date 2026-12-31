@@ -75,13 +75,15 @@ fn is_item(p: &Path) -> bool {
     p.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("item"))
 }
-pub(super) fn sources(eg: &Path, base: &Path, watch: &mut Vec<PathBuf>) {
+pub(super) fn sources(eg: &Path, base: &Path, watch: &mut Vec<PathBuf>, preview: bool) {
     watch.push(eg.join("installations.jsonl"));
     watch.push(eg.join("cache/disk-size-cache.json"));
     watch.push(eg.join("settings/app-settings.json"));
     if let Some(path) = library_cache(&eg.join("cache/prod")) {
-        watch.push(path.with_file_name("playtime-cache.json"));
-        watch.push(path.with_file_name("collection-items-EGS_STATIC_FAV_COLLECTION.json"));
+        if preview {
+            watch.push(path.with_file_name("playtime-cache.json"));
+            watch.push(path.with_file_name("collection-items-EGS_STATIC_FAV_COLLECTION.json"));
+        }
         watch.push(path);
     }
     watch.push(base.join("UnrealEngineLauncher/LauncherInstalled.dat"));
@@ -508,9 +510,8 @@ pub(super) fn load(r: &mut Report, eg: &Path, base: &Path, preview_local_profile
             if favorites.contains(text(&key["itemId"])) {
                 r.favorites.push(g.uid.clone());
             }
-            g.epic_slug = text(&item["productSlug"]).to_string();
-            if g.epic_slug.is_empty() && title.eq_ignore_ascii_case("Fortnite") {
-                g.epic_slug = "fortnite".into();
+            if let Some(slug) = crate::epic_product::normalized_slug(text(&item["productSlug"])) {
+                g.epic_slug = slug.to_owned();
             }
             if g.key == "custom" {
                 let slug = title.to_lowercase().replace(' ', "-");
@@ -522,8 +523,7 @@ pub(super) fn load(r: &mut Report, eg: &Path, base: &Path, preview_local_profile
                     .flatten()
                     .find(|(k, _)| k.ends_with(&suffix))
                 {
-                    g.epic_slug = slug.clone();
-                    // Localize known public art only. Original links come from Epic's product cache.
+                    // This cache identifies artwork by title, not a product or edition.
                     let urls = ["portraitUrl", "landscapeUrl", "logoUrl"]
                         .map(|field| text(&entry["art"][field]).to_string());
                     if !urls[0].is_empty() || !urls[1].is_empty() {
@@ -909,8 +909,14 @@ fn v2_cache_joins_by_catalog_key_and_scopes_personal_stats() {
         "platform":"Windows","complete":true,"dir":dir});
     fs::write(tmp.path().join("installations.jsonl"), install.to_string()).unwrap();
     let library = serde_json::json!({"items":[{"recordType":"APPLICATION","owned":true,"title":"Orbit",
+        "productSlug":"/p/orbit--deluxe/home",
         "appId":{"namespaceId":"ns","itemId":"id","appName":"game","platform":"Windows"}}]});
     fs::write(account.join("library-cache.json"), library.to_string()).unwrap();
+    fs::write(
+        tmp.path().join("cache/prod/product-art-cache.json"),
+        r#"{"entries":{"base:orbit":{}}}"#,
+    )
+    .unwrap();
     let sizes = serde_json::json!({"entries":[
         {"app_id":{"namespaceId":"other","itemId":"id","appName":"game"},"bytes":404},
         {"app_id":{"namespaceId":"ns","itemId":"id","appName":"game"},"bytes":321.0}
@@ -933,6 +939,7 @@ fn v2_cache_joins_by_catalog_key_and_scopes_personal_stats() {
         load(&mut report, tmp.path(), tmp.path(), preview);
         assert_eq!(report.games.len(), 1);
         assert_eq!(report.games[0].sources[0].bytes, 321);
+        assert_eq!(report.games[0].epic_slug, "orbit--deluxe");
         assert_eq!(report.games[0].time, if preview { 2 } else { 0 });
         assert_eq!(!report.favorites.is_empty(), preview);
     }

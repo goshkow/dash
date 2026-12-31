@@ -72,8 +72,17 @@ impl Launcher {
         d = d.child(label(0., 126., w * 0.50, caption, 20., BOLD, WHITE));
         let mut y = 160.;
         if !accounts {
-            d=d.child(field(s,w*0.5,106.,w*0.5,"Найти игру",cx))
-                .child(label(0.,173.,w,"Список игр вашей библиотеки и популярных инвентарей. Набор предметов зависит от игры.",14.,REG,MUTED));
+            d = d
+                .child(field(s, w * 0.5, 106., w * 0.5, "Название или AppID", cx))
+                .child(label(
+                    0.,
+                    173.,
+                    w,
+                    "Для игры вне библиотеки введите её Steam AppID.",
+                    14.,
+                    REG,
+                    MUTED,
+                ));
             y = 201.;
         }
         let mut entries = Vec::new();
@@ -93,17 +102,8 @@ impl Launcher {
                 ));
             }
         } else {
-            let query = s.query.trim().to_lowercase();
             for (id, name) in self.inventory_games() {
-                if !query.is_empty() && !name.to_lowercase().contains(&query) {
-                    continue;
-                }
-                let key = self
-                    .games
-                    .iter()
-                    .find(|g| g.steam == id && !self.hidden(g))
-                    .map(|g| g.library_art(Small));
-                entries.push((name, Action::Game(id), s.app == id, key));
+                entries.push((name, Action::Game(id), s.app == id, Some(id)));
             }
         }
         if entries.is_empty() {
@@ -114,7 +114,7 @@ impl Launcher {
         let full = y + (entries.len().div_ceil(cols) as f32) * 76. + 30.;
         let from = (((self.scroll - y) / 76.).max(0.) as usize).saturating_sub(1) * cols;
         let visible = (h / 76.).ceil() as usize + 3;
-        for (i, (name, action, active, key)) in entries
+        for (i, (name, action, active, app)) in entries
             .into_iter()
             .enumerate()
             .skip(from)
@@ -136,6 +136,12 @@ impl Launcher {
                 16.,
                 if active { WHITE } else { MUTED },
             ));
+            let key = app.and_then(|id| {
+                self.games
+                    .iter()
+                    .find(|g| g.steam == id && !self.hidden(g))
+                    .map(|g| g.library_art(Small))
+            });
             item = if let Some(key) = key {
                 item.child(rect(11., 11., 43., 43.).child(picture(key, Small, 43., 43., 8.)))
             } else {
@@ -428,7 +434,7 @@ impl Launcher {
                 BOLD,
                 WHITE,
             ));
-        let Some(user) = self.inventory_owner().filter(|_| self.inventory_valid()) else {
+        let Some((user, caption)) = self.inventory_context() else {
             let top = (h * 0.34).max(130.);
             let action = if self.rt.all_steam().any(|u| u.connected()) {
                 ("Обновить", act(Action::Reload))
@@ -481,21 +487,6 @@ impl Launcher {
         if s.picker != Picker::Closed {
             return self.inventory_pick_list(d, w, h, cx);
         }
-        let caption = if s.app == COMMUNITY {
-            "Сообщество Steam".to_owned()
-        } else {
-            user.games
-                .as_ref()
-                .and_then(|v| v.iter().find(|x| x.appid == s.app))
-                .map(|g| g.name.clone())
-                .or_else(|| {
-                    self.inventory_games()
-                        .into_iter()
-                        .find(|(id, _)| *id == s.app)
-                        .map(|(_, n)| n)
-                })
-                .unwrap_or_default()
-        };
         let section = (w * 0.34).clamp(201., 313.);
         let refresh = 104.;
         d = d

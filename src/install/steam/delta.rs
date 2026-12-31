@@ -4,7 +4,7 @@ use super::*;
 use futures_util::{stream, StreamExt};
 use sha1::{Digest, Sha1};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io::{Seek, SeekFrom},
 };
@@ -59,7 +59,8 @@ pub(super) struct Prior<'a> {
     pub file: fs::File,
     pub root: &'a Path,
     pub rel: &'a Path,
-    pub lengths: Option<&'a [u32]>,
+    // The old layout belongs to the destination, never to a rename hint.
+    pub destination_lengths: Option<&'a [u32]>,
 }
 
 struct Local {
@@ -461,7 +462,9 @@ pub(super) fn prior<'a>(
 ) -> Result<Option<Prior<'a>>> {
     // Prefer a complete match by content even for an occupied path. Two
     // files can exchange names during the same update.
-    if let Some(other) = same_content.filter(|path| *path != rel) {
+    if let Some(other) =
+        same_content.filter(|path| !path.as_os_str().eq_ignore_ascii_case(rel.as_os_str()))
+    {
         if let Some(file) = other
             .to_str()
             .and_then(|name| installed_source(root, name).ok().flatten())
@@ -470,7 +473,7 @@ pub(super) fn prior<'a>(
                 file,
                 root,
                 rel: other,
-                lengths: None,
+                destination_lengths: lengths,
             }));
         }
     }
@@ -479,7 +482,7 @@ pub(super) fn prior<'a>(
         file,
         root,
         rel,
-        lengths,
+        destination_lengths: lengths,
     }))
 }
 
@@ -555,7 +558,7 @@ pub(super) fn plan_file<T>(
         file: mut old,
         root,
         rel: old_rel,
-        lengths,
+        destination_lengths,
     }) = next.take().filter(|_| !needed.is_empty())
     {
         // A rename hint comes from an earlier index. Only read the file at
@@ -571,7 +574,8 @@ pub(super) fn plan_file<T>(
         let base = Arc::new(root.to_owned());
         let old_rel = Arc::new(old_rel.to_owned());
         let mut shifted_first = false;
-        let lengths = lengths
+        let lengths = destination_lengths
+            .filter(|_| !alternate)
             .filter(|sizes| sizes.iter().map(|&len| u64::from(len)).sum::<u64>() == prior_len);
         let slots = if let Some(lengths) = lengths {
             // A previous manifest can have entirely different boundaries.
@@ -620,7 +624,10 @@ pub(super) fn plan_file<T>(
         blocks(scan_start);
         let mut misses = 0usize;
         let count = slots.len();
+        let try_shift = lengths.is_none() && prior_len != size;
+        let mut inspected = HashSet::new();
         'slots: for (index, (start, width, fallback)) in slots.into_iter().enumerate() {
+            progress.check()?;
             if needed.is_empty() {
                 break;
             }
@@ -643,17 +650,19 @@ pub(super) fn plan_file<T>(
             let shifted = size
                 .checked_sub(start)
                 .and_then(|remaining| prior_len.checked_sub(remaining))
-                .filter(|_| {
-                    lengths.is_none()
-                        && prior_len != size
-                        && (misses < 4 || misses % 16 == 0 || count - index <= 16)
-                });
+                .filter(|_| try_shift && (misses < 4 || misses % 16 == 0 || count - index <= 16));
             let mut candidates = [direct, shifted];
             if shifted_first {
                 candidates.reverse();
             }
             misses += 1;
             for offset in candidates.into_iter().flatten() {
+                // Inserting or removing whole chunks can align an EOF probe
+                // with a direct probe. Each read already satisfies every
+                // destination with that hash, even after a resumed swap.
+                if try_shift && !inspected.insert((offset, width)) {
+                    continue;
+                }
                 let id = match read_id(source, offset, width, &mut buf, progress) {
                     Ok(id) => id,
                     Err(DISK_ERROR) if alternate => break 'slots,
@@ -684,7 +693,7 @@ pub(super) fn plan_file<T>(
         }
         if alternate && !needed.is_empty() {
             scan_start = scan_end;
-            next = prior(root, rel, None, None)?;
+            next = prior(root, rel, None, destination_lengths)?;
         }
     }
     blocks(size);

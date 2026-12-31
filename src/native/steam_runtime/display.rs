@@ -4,8 +4,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Installation {
+    Missing,
+    NeedsService,
+    Ready,
+}
+
+impl Installation {
+    pub(crate) fn installed(self) -> bool {
+        self != Self::Missing
+    }
+
+    pub(crate) fn needs_service(self) -> bool {
+        self == Self::NeedsService
+    }
+}
+
 struct Cache {
-    last: Option<(Instant, bool)>,
+    last: Option<(Instant, Installation)>,
     // Dropping a cancelled GPUI task releases the slot without a timer.
     pending: Weak<()>,
 }
@@ -18,7 +35,7 @@ impl Cache {
         }
     }
 
-    fn request(&mut self, now: Instant) -> (Option<bool>, Option<Probe>) {
+    fn request(&mut self, now: Instant) -> (Option<Installation>, Option<Probe>) {
         let value = self.last.map(|(_, installed)| installed);
         if self.pending.strong_count() != 0
             || self
@@ -32,7 +49,7 @@ impl Cache {
         (value, Some(probe))
     }
 
-    fn finish(&mut self, probe: Probe, installed: bool, now: Instant) -> bool {
+    fn finish(&mut self, probe: Probe, installed: Installation, now: Instant) -> bool {
         // A setup may have invalidated this read while it was in flight.
         if !self.pending.ptr_eq(&Arc::downgrade(&probe.0)) {
             return false;
@@ -47,7 +64,13 @@ pub(crate) struct Probe(Arc<()>);
 
 impl Probe {
     pub(crate) fn run(self) -> bool {
-        let installed = super::resolve_steam_root().is_some();
+        let installed = if super::resolve_steam_root().is_none() {
+            Installation::Missing
+        } else if crate::native::steam_client::steam_service_installed() {
+            Installation::Ready
+        } else {
+            Installation::NeedsService
+        };
         CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -55,9 +78,9 @@ impl Probe {
     }
 }
 
-pub(crate) fn is_installed_for_display() -> (Option<bool>, Option<Probe>) {
+pub(crate) fn is_installed_for_display() -> (Option<Installation>, Option<Probe>) {
     if cfg!(any(test, feature = "previews")) {
-        return (Some(false), None);
+        return (Some(Installation::Missing), None);
     }
     CACHE
         .lock()
@@ -73,6 +96,7 @@ pub(super) fn invalidate() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Installation::*;
 
     #[test]
     fn settings_coalesce_probes_and_ignore_pre_install_results() {
@@ -83,19 +107,35 @@ mod tests {
         assert!(cache.request(now).1.is_none());
         drop(probe);
         let probe = cache.request(now).1.unwrap();
-        assert!(cache.finish(probe, false, now));
+        assert!(cache.finish(probe, Missing, now));
         let (missing, probe) = cache.request(now);
-        assert_eq!(missing, Some(false));
+        assert_eq!(missing, Some(Missing));
         assert!(probe.is_none());
         let later = now + Duration::from_secs(2);
         let old = cache.request(later).1.unwrap();
         cache = Cache::new();
         let fresh = cache.request(later).1.unwrap();
-        assert!(cache.finish(fresh, true, later));
-        assert!(!cache.finish(old, false, later));
-        assert_eq!(cache.request(later).0, Some(true));
+        assert!(cache.finish(fresh, Ready, later));
+        assert!(!cache.finish(old, Missing, later));
+        assert_eq!(cache.request(later).0, Some(Ready));
         let next = later + Duration::from_secs(2);
         let refresh = cache.request(next).1.unwrap();
-        assert!(!cache.finish(refresh, true, next));
+        assert!(!cache.finish(refresh, Ready, next));
+    }
+
+    #[test]
+    fn service_installation_refreshes_settings_even_when_the_runtime_is_unchanged() {
+        let mut cache = Cache::new();
+        let now = Instant::now();
+        let probe = cache.request(now).1.unwrap();
+        assert!(cache.finish(probe, NeedsService, now));
+        let status = cache.request(now).0.unwrap();
+        assert!(status.installed() && status.needs_service());
+        let later = now + Duration::from_secs(2);
+        let probe = cache.request(later).1.unwrap();
+        assert!(cache.finish(probe, Ready, later));
+        let status = cache.request(later).0.unwrap();
+        assert!(status.installed() && !status.needs_service());
+        assert!(!Missing.installed() && !Missing.needs_service());
     }
 }

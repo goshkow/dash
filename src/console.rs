@@ -2,6 +2,7 @@
 //! console. A foreground game keeps all inputs except the explicit DASH gesture.
 mod quick;
 use super::*;
+use crate::gamepad::{Action as PadAction, Guide};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -11,6 +12,54 @@ pub(super) struct Controls {
     initialized: bool,
     started: bool,
     switching: Option<(u64, u64, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Game(u64),
+    Desktop,
+    Console {
+        focus: couch::InputTarget,
+        quick: (usize, quick::Pick),
+        popup: D,
+        agreement: bool,
+        call: Option<u64>,
+        chat: Option<(u64, bool)>,
+        splash: Option<Instant>,
+    },
+}
+
+impl Route {
+    fn foreground(app: &Launcher) -> Self {
+        let Some(focus) = couch::InputTarget::current(app) else {
+            return Self::Desktop;
+        };
+        Self::Console {
+            focus,
+            quick: app.console.quick.focus(),
+            popup: app.popup,
+            agreement: app.agreement.is_some(),
+            call: app.controller_call_focus(),
+            chat: app.rt.couch.chat.as_ref().map(|c| (c.ticket, c.prompt())),
+            splash: app.active_couch_splash().map(|s| s.started),
+        }
+    }
+
+    fn poll(self, input: &mut gamepad::Poller) -> Vec<gamepad::Button> {
+        match self {
+            Self::Game(stamp) => input.poll_game(stamp),
+            Self::Desktop => input.poll_context(false, true),
+            Self::Console { .. } => input.poll(true),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PadTarget {
+    account: (u64, u64, u64),
+    session: u64,
+    route: Route,
+    controls: crate::controls::Settings,
 }
 
 impl Launcher {
@@ -68,11 +117,8 @@ impl Launcher {
         self.close_quick_panel();
         if self.rt.couch.active {
             self.clear_couch_return();
-        }
-        if self.rt.couch.active {
             self.end_couch(cx);
         } else {
-            self.control_video(video::Control::Stop, cx);
             self.begin_couch(cx);
         }
         self.last_frame = Instant::now();
@@ -118,100 +164,131 @@ impl Launcher {
         let weak = cx.weak_entity();
         w.spawn(cx, async move |cx| {
             let mut input = gamepad::Poller::default();
+            let mut account = None;
             loop {
-                let Ok(Some(wait)) = cx.update(|window, cx| {
-                    let foreground = window.is_window_active();
-                    weak.update(cx, |app, cx| {
-                        let foreground = foreground && app.launcher_foreground();
-                        let game_stamp = if foreground {
-                            None
-                        } else {
-                            app.game_focus_stamp()
-                        };
-                        let game = game_stamp.is_some();
-                        if (!foreground && !game)
-                            || app.rt.loading
-                            || app.rt.login.active()
-                            || app.needs_welcome()
-                            || app.changing_profile()
-                        {
-                            input.suspend();
-                            return 100;
-                        }
-                        app.rt.prefs.controls.configure(&mut input);
-                        let buttons = match game_stamp {
-                            Some(stamp) => input.poll_game(stamp),
-                            None => input.poll(true),
-                        };
-                        let wait = if input.connected() { 16 } else { 100 };
-                        let console = app.rt.couch.active || app.couch_page_open();
-                        if input.connected() && app.rt.couch.playstation != input.playstation() {
-                            app.rt.couch.playstation = input.playstation();
-                            if console && !app.rt.couch.keyboard {
-                                cx.notify();
-                            }
-                        }
-                        if let Some(press) = input.take_guide() {
-                            if (game && app.game_focus_stamp() != game_stamp)
-                                || (foreground && !app.launcher_foreground())
-                            {
-                                return wait;
-                            }
-                            app.rt.couch.keyboard = false;
-                            match (foreground, game, press) {
-                                (_, true, gamepad::Guide::Short) => {
-                                    app.request_game_overlay();
-                                }
-                                (_, true, gamepad::Guide::Long) => app.return_from_current_game(cx),
-                                (true, _, _) if app.couch_page_open() => {
-                                    app.resume_couch_page(cx);
-                                }
-                                (true, _, _) if !app.rt.couch.active => app.toggle_couch(cx),
-                                (true, _, gamepad::Guide::Short) => app.toggle_quick_panel(cx),
-                                (true, _, gamepad::Guide::Long) if app.quick_open() => {
-                                    app.close_quick_panel();
-                                    cx.notify();
-                                }
-                                _ => {}
-                            }
-                            return wait;
-                        }
-                        if !foreground || !console {
-                            return wait;
-                        }
-                        if app.quick_open() {
-                            if let Some(&button) = buttons.first() {
-                                app.rt.couch.keyboard = false;
-                                app.quick_pad(button, cx);
-                            }
-                            return wait;
-                        }
-                        // A simultaneous press may never open the microphone.
-                        if buttons.len() > 1 && app.incoming_alert().is_some() {
-                            return wait;
-                        }
-                        let in_grid = app.rt.couch.active;
-                        for button in buttons {
-                            if app.rt.couch.active != in_grid {
-                                break;
-                            }
-                            app.rt.updater.activity();
-                            if !app.incoming_pad(button, cx) {
-                                app.couch_input(button, cx);
-                            }
-                        }
-                        wait
-                    })
-                    .ok()
+                let Ok(Some((target, sony))) = cx.update(|window, cx| {
+                    let app = weak.upgrade()?;
+                    let app = app.read(cx);
+                    Some((app.pad_target(window), app.rt.couch.playstation))
                 }) else {
                     break;
                 };
+                let Some(target) = target else {
+                    input.suspend();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    continue;
+                };
+                if account.replace(target.account) != Some(target.account) {
+                    input.suspend();
+                }
+                // Read one sample off the UI thread, just like the overlay. Empty XInput
+                // slots can block, so never queue a second poll behind a slow driver.
+                let started = Instant::now();
+                let route = target.route;
+                let controls = target.controls;
+                let (next, buttons) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        controls.configure(&mut input);
+                        let buttons = route.poll(&mut input);
+                        (input, buttons)
+                    })
+                    .await;
+                input = next;
+                let connected = input.connected();
+                let guide = input.take_guide();
+                let hints_changed = connected && sony != input.playstation();
+                if hints_changed || guide.is_some() || !buttons.is_empty() {
+                    let Ok(Some(())) = cx.update(|window, cx| {
+                        weak.update(cx, |app, cx| {
+                            // A click, profile change or Alt+Tab may have happened during
+                            // the read. Never forward its edge to the new destination.
+                            if app.pad_target(window) != Some(target) {
+                                return;
+                            }
+                            if hints_changed {
+                                app.rt.couch.playstation = input.playstation();
+                                if matches!(route, Route::Console { .. }) && !app.rt.couch.keyboard
+                                {
+                                    cx.notify();
+                                }
+                            }
+                            if let Some(action) =
+                                PadAction::fresh(started.elapsed(), guide, &buttons)
+                            {
+                                app.route_pad_action(route, action, cx);
+                            }
+                        })
+                        .ok()
+                    }) else {
+                        break;
+                    };
+                }
                 cx.background_executor()
-                    .timer(Duration::from_millis(wait))
+                    .timer(Duration::from_millis(if connected { 16 } else { 100 }))
                     .await;
             }
         })
         .detach();
+    }
+
+    fn pad_target(&self, window: &Window) -> Option<PadTarget> {
+        if self.rt.loading
+            || self.rt.login.active()
+            || self.needs_welcome()
+            || self.changing_profile()
+        {
+            return None;
+        }
+        let route = if window.is_window_active() && self.launcher_foreground() {
+            Route::foreground(self)
+        } else {
+            Route::Game(self.game_focus_stamp()?)
+        };
+        Some(PadTarget {
+            account: (
+                self.rt.profile_key,
+                self.rt.steam.generation,
+                self.rt.egs.generation,
+            ),
+            session: self.rt.session,
+            route,
+            controls: self.rt.prefs.controls,
+        })
+    }
+
+    fn route_pad_action(&mut self, route: Route, action: PadAction, cx: &mut Cx) {
+        self.rt.couch.keyboard = false;
+        match action {
+            PadAction::Guide(press) => match (route, press) {
+                (Route::Game(_), Guide::Short) => {
+                    self.request_game_overlay();
+                }
+                (Route::Game(_), Guide::Long) => self.return_from_current_game(cx),
+                (Route::Desktop, _) => self.toggle_couch(cx),
+                (Route::Console { .. }, _) if self.couch_page_open() => {
+                    self.resume_couch_page(cx);
+                }
+                (_, Guide::Short) => self.toggle_quick_panel(cx),
+                (_, Guide::Long) if self.quick_open() => {
+                    self.close_quick_panel();
+                    cx.notify();
+                }
+                _ => {}
+            },
+            PadAction::Button(button) => {
+                if self.quick_pad(button, cx) {
+                    return;
+                }
+                if self.incoming_pad(button, cx) {
+                    self.rt.updater.activity();
+                } else {
+                    self.couch_input(button, cx);
+                }
+            }
+        }
     }
 
     pub fn couch_controller(&self, i: usize) -> Option<bool> {
@@ -258,6 +335,29 @@ impl Launcher {
 mod switch_tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn controller_read_is_bound_to_the_visible_destination(cx: &mut gpui::TestAppContext) {
+        use gamepad::Button::{Down, A};
+        let e = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        e.update(cx, |a, cx| {
+            assert!(Route::foreground(a) == Route::Desktop);
+            a.route_pad_action(Route::Desktop, PadAction::Guide(Guide::Short), cx);
+            let home = Route::foreground(a);
+            assert!(matches!(home, Route::Console { .. }));
+            a.route_pad_action(home, PadAction::Guide(Guide::Short), cx);
+            let menu = Route::foreground(a);
+            assert!(a.quick_open() && menu != home);
+            assert!(PadAction::fresh(Duration::ZERO, None, &[Down, A]).is_none());
+            a.route_pad_action(menu, PadAction::Button(Down), cx);
+            let library = Route::foreground(a);
+            assert!(library != menu);
+            a.route_pad_action(library, PadAction::Button(A), cx);
+            assert!(!a.quick_open() && a.rt.couch.tab == couch::Tab::Library);
+            assert!(Route::foreground(a) != library);
+        });
+    }
+
     #[gpui::test]
     fn resume_only_the_chosen_account_after_scan(cx: &mut gpui::TestAppContext) {
         for matched in [true, false] {

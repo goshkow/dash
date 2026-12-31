@@ -18,7 +18,8 @@ const PAGE_SIZE: u32 = 500;
 const MAX_FILES: u32 = 32_000;
 const MAX_PAGES: usize = 128;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Shared limit for both Cloud metadata and downloaded file contents.
+pub const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Cloud {

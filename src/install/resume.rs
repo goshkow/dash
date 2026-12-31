@@ -355,6 +355,7 @@ impl Receipt {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
             receipt: Some(self),
         })
@@ -676,7 +677,7 @@ mod tests {
                     ..Default::default()
                 };
                 queue.set_hold(schedule::Hold {
-                    playing,
+                    playing: playing.then_some(1),
                     outside: false,
                 });
                 queue.stop_for_exit();

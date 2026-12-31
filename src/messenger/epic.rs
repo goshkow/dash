@@ -2,7 +2,7 @@
 //! unread row per friend. Never feed Epic text
 //! to the Steam invite parser, reaction queue, receipts or disk cache.
 use super::*;
-use crate::accounts::epic_chat::{self, Row, MAX_CHARS};
+use crate::accounts::epic_chat::{self, Row};
 use egs_api::EpicGames;
 use std::sync::{Arc, Weak};
 mod notifications;
@@ -430,8 +430,7 @@ impl History {
 }
 
 pub(crate) fn allowed_text(text: &str) -> bool {
-    let text = text.trim();
-    !text.is_empty() && text.encode_utf16().count() <= MAX_CHARS
+    epic_chat::message_text(text).is_ok()
 }
 
 pub(crate) fn available(app: &Launcher, peer: Peer) -> bool {
@@ -772,6 +771,7 @@ fn request<S: Surface>(surface: &mut S, load: Load, cx: &mut Context<S>) {
         load
     };
     history.pause_refresh();
+    let started = Instant::now();
     let job = runtime.spawn(async move {
         let filtered = matches!(load, Load::Filtered | Load::Earlier { filtered: true });
         epic_chat::history(&api, &owner, &account, filtered, older).await
@@ -799,7 +799,7 @@ fn request<S: Surface>(surface: &mut S, load: Load, cx: &mut Context<S>) {
             ) {
                 return;
             }
-            chat.epic_apply(cx, |app, cx| app.epic_updates(peer, update, &result, cx));
+            chat.epic_apply(cx, |app, cx| app.epic_response(peer, update, started, &result, cx));
             let Some(parts) = chat.epic_parts() else { return };
             if let Some(h) = parts.history.as_mut() {
                 if let (Load::Earlier { .. }, Err(reason)) = (load, &result) {
@@ -1672,8 +1672,11 @@ mod tests {
         h.complete(&thread, Load::Manual, Err("Нет доступа"));
         assert!(!h.ready() && h.rows.is_empty());
         assert_eq!(thread.scroll.item_count(), 1);
+        let max = epic_chat::MAX_CHARS;
         assert!(!allowed_text("  "));
-        assert!(allowed_text(&"ф".repeat(MAX_CHARS)));
-        assert!(!allowed_text(&"🎮".repeat(MAX_CHARS / 2 + 1)));
+        assert!(!allowed_text("bad\0text"));
+        assert!(allowed_text("line 1\nline 2"));
+        assert!(allowed_text(&"ф".repeat(max)));
+        assert!(!allowed_text(&"🎮".repeat(max / 2 + 1)));
     }
 }

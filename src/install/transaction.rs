@@ -131,6 +131,8 @@ pub(super) struct Journal {
     // Same directory means update, different directory means move, None means remove.
     destination: Option<PathBuf>,
     changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "removal::Plan::is_empty")]
+    deferred: removal::Plan,
 }
 
 // File identity survives a same-volume rename. Content equality alone cannot
@@ -167,6 +169,10 @@ struct Prepared<'a> {
     incoming: Vec<Option<Locked>>,
 }
 
+// Only originals verified immediately before the rename qualify. Hold a
+// bounded set through commit so large moves and removals avoid a second scan.
+type VerifiedBackups = std::collections::BTreeMap<usize, Locked>;
+
 // Windows can give consecutive writes identical timestamps. Keep a bounded
 // number of already-verified large game archives open for reading. For every
 // other reused file validate its contents again under the commit lock.
@@ -185,11 +191,11 @@ pub(super) struct Payload {
     steam_files: steam_files::Snapshot,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileTimes([i64; 3]);
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FileTimes([i64; 3]);
 
 impl FileTimes {
-    fn read(file: &fs::File) -> Option<Self> {
+    pub(super) fn read(file: &fs::File) -> Option<Self> {
         use windows_sys::Win32::Storage::FileSystem::{
             FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
         };
@@ -214,17 +220,21 @@ impl FileTimes {
 }
 
 fn is_asset_container(rel: &Path, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
     let ext = rel.extension().and_then(|s| s.to_str()).unwrap_or_default();
-    // Generic .bin and .dat files can be programs. Accept only known
-    // asset names for these extensions, and always hash the launch file.
-    let name = rel.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let bundle = name.ends_with(".bundle.bin") || matches!(name.as_str(),
-        "_.index.bin" | "_.index.high.bin" | "_.index.low.bin");
-    size != 0 && (bundle || matches!(ext.to_ascii_lowercase().as_str(),
+    // Generic .bin files, including game-specific indexes, can contain
+    // executable data. Only a compound bundle extension identifies an asset.
+    if ext.eq_ignore_ascii_case("bin") {
+        return rel.file_stem().and_then(|s| Path::new(s).extension())
+            .is_some_and(|s| s.eq_ignore_ascii_case("bundle"));
+    }
+    matches!(ext.to_ascii_lowercase().as_str(),
         "pak" | "vpk" | "ucas" | "utoc" | "bundle" | "ggpk" | "archive"
         | "pck" | "rpf" | "bsa" | "ba2" | "forge" | "cas" | "cpk" | "assets"
         | "res" | "resource" | "wem" | "bank" | "bnk" | "bik" | "bk2" | "webm"
-        | "mp4" | "dds" | "ogg" | "wav" | "texture" | "stream" | "idx"))
+        | "mp4" | "dds" | "ogg" | "wav" | "texture" | "stream" | "idx")
 }
 
 impl Payload {
@@ -513,7 +523,13 @@ impl Journal {
             source: source.to_owned(),
             destination: destination.map(Path::to_owned),
             changes,
+            deferred: removal::Plan::default(),
         }
+    }
+
+    pub(super) fn with_removal(mut self, plan: removal::Plan) -> Self {
+        self.deferred = plan.into_journal();
+        self
     }
 
     fn backup_name(&self) -> String {
@@ -534,13 +550,16 @@ impl Journal {
             }
         }
         #[cfg(not(any(test, feature = "previews")))]
-        if crate::native::active(&self.source)
-            || self
-                .destination
-                .as_ref()
-                .is_some_and(|dir| dir != &self.source && crate::native::active(dir))
         {
-            return Err(BUSY);
+            let active = match self.destination.as_deref() {
+                Some(dir) if !library::discovery::same_folder(dir, &self.source) => {
+                    crate::native::active_any(&[&self.source, dir])
+                }
+                _ => crate::native::active(&self.source),
+            };
+            if active {
+                return Err(BUSY);
+            }
         }
         Ok(())
     }
@@ -564,6 +583,12 @@ impl Journal {
         }
         let steam = steam_protection::Guard::new(&self.source, self.destination.as_deref())?;
         self.check_clients()?;
+        if !self.deferred.is_empty() {
+            if self.destination.is_some() {
+                return Err(PATH_ERROR);
+            }
+            self.deferred.validate(&self.source, &steam)?;
+        }
         let update = self.destination.as_ref() == Some(&self.source);
         for c in &self.changes {
             if relative(c.path.to_str().ok_or(PATH_ERROR)?)? != c.path
@@ -651,27 +676,39 @@ impl Journal {
         })
     }
 
-    fn apply(&self, p: &Progress, prepared: &Prepared<'_>) -> Result<()> {
+    fn apply(&self, p: &Progress, prepared: &Prepared<'_>) -> Result<VerifiedBackups> {
         let ids = &prepared.operation.ids;
         if ids.len() != self.changes.len() || prepared.incoming.len() != ids.len() {
             return Err(RECOVERY);
         }
         let backup = self.backup()?;
+        let mut verified = VerifiedBackups::new();
         if self.changes.iter().any(|change| change.existed) {
             fs::create_dir(&backup).map_err(|_| DISK_ERROR)?;
         }
         // Pass 1: move all retired/replaced existing files to backup FIRST so
         // file <-> directory transitions (e.g. file `foo` replaced by `foo/bar`
         // or dir `foo/old` replaced by file `foo`) never collide.
-        for (change, proof) in self.changes.iter().zip(ids) {
+        let moving = self.destination.as_ref().is_some_and(|dir| dir != &self.source);
+        for (i, (change, proof)) in self.changes.iter().zip(ids).enumerate() {
             p.check()?;
             if change.existed {
                 let path = checked(&self.source, &change.path)?;
-                let mut old = Locked::open(&path, proof.old, true)?;
-                if change.incoming.is_none() || self.destination.as_ref() != Some(&self.source) {
+                let keep_source = moving && storage::save_path(&change.path);
+                let mut old = Locked::open(&path, proof.old, !keep_source)?;
+                let verify = change.incoming.is_none() || moving;
+                if verify {
                     old.verify(change.original.as_ref().ok_or(PATH_ERROR)?, Some(p))?;
                 }
+                // A depot can include a default save. Publish the verified copy,
+                // but never remove the player's original from the source.
+                if keep_source {
+                    continue;
+                }
                 old.move_to(&checked(&backup, &change.path)?)?;
+                if verify && old.len >= KEEP_OPEN_SIZE && verified.len() < MAX_PINNED {
+                    verified.insert(i, old);
+                }
                 if change.incoming.is_none() {
                     remove_empty_parents(&path, &self.source);
                 }
@@ -685,7 +722,8 @@ impl Journal {
                 file.move_to(&checked(dir, &change.path)?)?;
             }
         }
-        p.check()
+        p.check()?;
+        Ok(verified)
     }
 
     // Idempotent, including another interruption during recovery. Never replace
@@ -731,18 +769,28 @@ impl Journal {
         change: &Change,
         saved: &Path,
         proof: Ids,
+        verified: Option<Locked>,
         held: Option<&Locked>,
         processed: Option<&AtomicU64>,
     ) -> Result<()> {
         let stamp = change.original.as_ref().ok_or(RECOVERY)?;
-        let mut old = Locked::open(saved, proof.old, true)?;
-        // After the commit marker is durable, keep reporting disk I/O, but a
-        // late pause/cancel must not interrupt cleanup or undo the install.
-        if old.len != stamp.0
-            || !matches_contents_while(&mut old.file, &stamp.1, processed, || Ok(()))?
-        {
-            return Err(RECOVERY);
-        }
+        let old = if let Some(old) = verified {
+            if proof.old != Some(old.id) || old.len != stamp.0 {
+                return Err(RECOVERY);
+            }
+            old.confirms_path(saved)?;
+            old
+        } else {
+            // Recovery, replacements and unpinned files need a fresh hash.
+            // A late pause/cancel must not interrupt committed cleanup.
+            let mut old = Locked::open(saved, proof.old, true)?;
+            if old.len != stamp.0
+                || !matches_contents_while(&mut old.file, &stamp.1, processed, || Ok(()))?
+            {
+                return Err(RECOVERY);
+            }
+            old
+        };
         if let Some(incoming) = &change.incoming {
             let dir = self.destination.as_ref().ok_or(RECOVERY)?;
             let path = checked(dir, &change.path)?;
@@ -761,19 +809,27 @@ impl Journal {
         old.discard()
     }
 
-    fn finish(&self, ids: &[Ids], current: Option<(&Prepared<'_>, &Progress)>) -> Result<bool> {
+    fn finish(
+        &self,
+        ids: &[Ids],
+        current: Option<(&Prepared<'_>, &Progress, VerifiedBackups)>,
+    ) -> Result<bool> {
         let backup = self.backup()?;
+        let (incoming, progress, mut verified) = match current {
+            Some((prepared, p, backups)) => (Some(&prepared.incoming), Some(p), backups),
+            None => (None, None, VerifiedBackups::new()),
+        };
         let mut kept = false;
         for (i, change) in self.changes.iter().enumerate() {
             if change.existed {
                 let saved = checked(&backup, &change.path)?;
-                let processed = current.map(|(_, p)| &p.processed);
+                let processed = progress.map(|p| &p.processed);
                 let before = processed.map(|io| io.load(Ordering::Relaxed));
                 if saved.try_exists().map_err(|_| DISK_ERROR)? {
                     let proof = ids.get(i).copied().unwrap_or_default();
-                    let held = current.and_then(|(prepared, _)| prepared.incoming[i].as_ref());
+                    let held = incoming.and_then(|files| files[i].as_ref());
                     if self
-                        .discard_backup(change, &saved, proof, held, processed)
+                        .discard_backup(change, &saved, proof, verified.remove(&i), held, processed)
                         .is_err()
                     {
                         kept = true;
@@ -781,10 +837,10 @@ impl Journal {
                         remove_empty_parents(&saved, &backup);
                     }
                 }
-                // Modified or missing originals may need no read at all. Shrink
-                // the remaining plan instead of crediting bytes never read.
-                if let (Some((_, p)), Some(start), Some((size, _))) =
-                    (current, before, &change.original)
+                // Pinned, modified or missing originals may need no read at all.
+                // Shrink the remaining plan instead of crediting unread bytes.
+                if let (Some(p), Some(start), Some((size, _))) =
+                    (progress, before, &change.original)
                 {
                     let read = p.processed.load(Ordering::Relaxed).saturating_sub(start);
                     if let Some((_, total)) = p.apply_plan.get().filter(|_| read < *size) {
@@ -798,6 +854,12 @@ impl Journal {
             }
         }
         let _ = fs::remove_dir(backup);
+        if self.destination.as_ref().is_some_and(|dir| dir != &self.source) {
+            removal::prune(
+                &self.source,
+                self.changes.iter().map(|change| change.path.as_path()),
+            );
+        }
         Ok(kept)
     }
 
@@ -830,19 +892,22 @@ impl Journal {
             &serde_json::to_vec(operation).map_err(|_| PATH_ERROR)?,
             false,
         )?;
-        let result = self.apply(p, &prepared).and_then(|()| {
+        let result = self.apply(p, &prepared).and_then(|verified| {
             p.check()?;
             self.check_clients()?;
-            commit(&self.id)
+            commit(&self.id)?;
+            self.deferred.discard(&self.source, Some(p));
+            Ok(verified)
         });
-        if result.is_ok() {
-            match self.finish(&operation.ids, Some((&prepared, p))) {
-                Ok(false) => {}
+        let result = match result {
+            Ok(verified) => match self.finish(&operation.ids, Some((&prepared, p, verified))) {
+                Ok(false) => Ok(()),
                 Ok(true) => {
                     let _ = p.backup_note.set(format!(
                         "Исходные файлы сохранены в папке {}",
                         self.backup_name()
                     ));
+                    Ok(())
                 }
                 Err(_) => {
                     let _ = p.backup_note.set(
@@ -850,14 +915,16 @@ impl Journal {
                     );
                     return Ok(()); // Committed. Complete cleanup at next startup.
                 }
+            },
+            Err(error) => {
+                // Rollback needs exclusive access to move verified files back.
+                drop(prepared.incoming);
+                if self.rollback(&operation.ids).is_err() {
+                    return Err(RECOVERY);
+                }
+                Err(error)
             }
-        } else {
-            // Rollback needs exclusive access to move verified files back.
-            drop(prepared.incoming);
-            if self.rollback(&operation.ids).is_err() {
-                return Err(RECOVERY);
-            }
-        }
+        };
         // Retry briefly on transient AV/Defender locks so a committed install
         // does not leave a stale .txn file blocking launch until restart.
         let mut removed = false;
@@ -896,7 +963,18 @@ fn recover(root: &Path, path: &Path) -> Result<()> {
     if path != pending(root, &journal.target) || !ids_valid {
         return Err(PATH_ERROR);
     }
-    if record(root, &journal.target)?.is_some_and(|r| r.transaction == journal.id) {
+    if let Some(marker) = record(root, &journal.target)?.filter(|r| r.transaction == journal.id) {
+        // A store may reinstall the game while DASH is down. Even unchanged
+        // archives may belong to that new installation. In doubt leave them.
+        if !journal.deferred.is_empty()
+            && marker.removed
+            && marker.index.is_empty()
+            && marker.directory == journal.source
+            && removal::still_removed(&marker)
+            && storage::exclusive_import(root, &marker).is_ok()
+        {
+            journal.deferred.discard(&journal.source, None);
+        }
         journal.finish(&ids, None)?;
     } else {
         journal.rollback(&ids)?;
@@ -1071,6 +1149,15 @@ mod tests {
     }
 
     #[test]
+    fn binary_indexes_do_not_skip_verification_by_game_specific_name() {
+        for name in ["_.index.bin", "_.index.high.bin", "_.index.low.bin", "engine.bin"] {
+            assert!(!is_asset_container(Path::new(name), 1));
+        }
+        assert!(is_asset_container(Path::new("base.BUNDLE.Bin"), 1));
+        assert!(!is_asset_container(Path::new("base.bundle.bin"), 0));
+    }
+
+    #[test]
     fn steam_patch_skips_only_unchanged_data_and_rechecks_identity_at_commit() {
         let root = tempfile::tempdir().unwrap();
         let rel = Path::new("base.pak");
@@ -1230,6 +1317,43 @@ mod tests {
             assert!(p.backup_note.get().is_none());
             assert!(!journal.backup().unwrap().exists());
         }
+    }
+
+    #[test]
+    fn large_move_keeps_verified_backup_locked_until_commit_or_rollback() {
+        use sha1::{Digest, Sha1};
+        let (root, mut journal) = publication(true);
+        let data = vec![b'x'; KEEP_OPEN_SIZE as usize];
+        let stamp = (KEEP_OPEN_SIZE, format!("{:x}", Sha1::digest(&data)));
+        let rel = Path::new("data/file.dat");
+        let live = journal.source.join(rel);
+        let saved = journal.backup().unwrap().join(rel);
+        let dir = journal.destination.as_ref().unwrap();
+        let partial = stage(dir, &journal.target).unwrap().join(rel);
+        fs::write(&live, &data).unwrap();
+        fs::write(&partial, &data).unwrap();
+        journal.changes[0].original = Some(stamp.clone());
+        journal.changes[0].incoming = Some(stamp);
+
+        assert_eq!(
+            journal.execute(root.path(), &progress(), |_| {
+                assert!(saved.exists() && fs::write(&saved, b"bad").is_err());
+                Err("rollback")
+            }),
+            Err("rollback")
+        );
+        assert!(live.is_file() && partial.is_file());
+        let p = progress();
+        journal.measure_patch(&Payload::default(), &p);
+        journal.execute(root.path(), &p, |_| Ok(())).unwrap();
+        let read = 2 * KEEP_OPEN_SIZE; // Incoming and original, once each.
+        assert_eq!(p.processed.load(Ordering::Relaxed), read);
+        assert_eq!(p.apply_counts(), Some((read, read)));
+        assert!(p.backup_note.get().is_none());
+        assert!(!live.exists() && !journal.backup().unwrap().exists());
+        assert!(!journal.source.join("data").exists());
+        assert!(journal.source.is_dir());
+        assert_eq!(fs::read(dir.join(rel)).unwrap(), data);
     }
 
     #[test]
@@ -1466,20 +1590,66 @@ mod tests {
         let marker = Record {
             title: String::new(),
             target: journal.target.clone(),
-            directory: journal.destination.clone().unwrap(),
-            entry: Entry::default(),
+            directory: journal.destination.clone().unwrap_or_else(|| journal.source.clone()),
+            entry: Entry { exe: "game.exe".into(), ..Default::default() },
             version: "2".into(),
             bytes: 3,
             index: String::new(),
             public_steam_dlc: vec![],
             epic_packages: Default::default(),
-            removed: false,
+            removed: journal.destination.is_none(),
             retained_exe: None,
             transaction: journal.id.clone(),
         };
         let record_path = root.join("steam-7.json");
         write(&record_path, &serde_json::to_vec(&marker).unwrap(), true).unwrap();
         record_path
+    }
+
+    #[test]
+    fn interrupted_removal_replays_only_same_files_of_the_same_removed_copy() {
+        for state in ["uncommitted", "committed", "reinstalled", "overlap"] {
+            let (root, mut journal) = fixture(b"abc", Some(stamp()));
+            journal.destination = None;
+            journal.changes[0].incoming = None;
+            let mut plan = removal::Plan::default();
+            let time = std::time::SystemTime::now() + Duration::from_secs(2);
+            // Snapshot enumerates the directory once. Install the entire
+            // fixture before the first lookup, just like a completed game.
+            let names = ["clean.pak", "gone.pak", "changed.pak", "replaced.pak"];
+            for name in names {
+                fs::write(journal.source.join(name), b"abc").unwrap();
+            }
+            for name in names {
+                assert!(plan.defer(&journal.source, Path::new(name), 3, time));
+            }
+            let journal = journal.with_removal(plan);
+            let path = interrupt(root.path(), &journal);
+            let game = &journal.source;
+            if state != "uncommitted" {
+                let marker = write_marker(root.path(), &journal);
+                if state == "overlap" {
+                    let mut other: Record = read(&marker).unwrap();
+                    other.removed = false;
+                    other.target = Target::Steam(8);
+                    fs::write(root.path().join("steam-8.json"), other.encoded().unwrap()).unwrap();
+                }
+                if state == "reinstalled" {
+                    fs::write(game.join("game.exe"), b"new").unwrap();
+                }
+                // Crash halfway through cleanup. A later name can refer to a
+                // different file, even one containing the very same bytes.
+                fs::remove_file(game.join("gone.pak")).unwrap();
+                fs::rename(game.join("replaced.pak"), game.join("moved")).unwrap();
+                fs::write(game.join("replaced.pak"), b"abc").unwrap();
+                fs::write(game.join("changed.pak"), b"modified").unwrap();
+            }
+            recover(root.path(), &path).unwrap();
+            assert_eq!(game.join("clean.pak").exists(), state != "committed");
+            assert_eq!(game.join("data/file.dat").exists(), state == "uncommitted");
+            assert!(game.join("changed.pak").is_file() && game.join("replaced.pak").is_file());
+            assert!(!path.exists());
+        }
     }
 
     #[test]

@@ -319,8 +319,12 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(crate) fn controller_call_focus(&self) -> Option<u64> {
+        self.rt.messenger.rings.focused
+    }
+
     pub(crate) fn incoming_focused(&self, token: u64) -> bool {
-        self.rt.couch.active && self.rt.messenger.rings.focused == Some(token)
+        self.rt.couch.active && self.controller_call_focus() == Some(token)
     }
 
     pub(crate) fn unfocus_call(&mut self, cx: &mut Cx) {

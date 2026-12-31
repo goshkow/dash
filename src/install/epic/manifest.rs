@@ -15,6 +15,9 @@ use url::Url;
 const MAX_FILES: usize = 1_000_000;
 const MAX_CHUNKS: usize = 1_000_000;
 const MAX_PARTS: usize = 2_000_000;
+// Plain game builds through level 24 use the same ChunksV5 layout as 22.
+// Storage flags, section versions and secret GUIDs are checked separately.
+pub(super) const LATEST_GAME_VERSION: u32 = 24;
 
 fn guid(r: &mut Reader<'_>) -> Option<String> {
     let [a, b, c, d] = r.guid()?;
@@ -94,7 +97,7 @@ pub(super) fn imported_catalogue(
 pub(super) fn binary_metadata(body: &mut Reader<'_>) -> Option<DownloadManifest> {
     let (version, mut meta) = body.section(2)?;
     let level = meta.word()?;
-    if !(12..=22).contains(&level) || meta.byte()? != 0 {
+    if !(12..=LATEST_GAME_VERSION).contains(&level) || meta.byte()? != 0 {
         return None;
     }
     let m = DownloadManifest {
@@ -149,7 +152,7 @@ fn decode(data: &[u8], selection: &mut Selection<'_>) -> Option<DownloadManifest
         selection.read_json(data)?;
         return Some(m);
     }
-    let payload = reader::payload(data, 256 * 1024 * 1024, 22)?;
+    let payload = reader::payload(data, 256 * 1024 * 1024, LATEST_GAME_VERSION)?;
     let mut body = Reader(&payload);
     let mut m = binary_metadata(&mut body)?;
     let windows = chunks(&mut body, &mut m)?;
@@ -417,12 +420,12 @@ pub(super) fn link(m: &DownloadManifest, id: &str) -> Option<Url> {
     let root = m.custom_fields.as_ref()?.get("SourceURL")?;
     let group = u8::try_from(*m.data_group_list.get(id)?).ok()?;
     let hash = u64::try_from(*m.chunk_hash_list.get(id)?).ok()?;
-    let dir = match m.manifest_file_version {
+    let dir = match u32::try_from(m.manifest_file_version).ok()? {
         0..=2 => "Chunks",
         3..=5 => "ChunksV2",
         6..=14 => "ChunksV3",
         15..=21 => "ChunksV4",
-        22 => {
+        22..=LATEST_GAME_VERSION => {
             let mut raw = [0; 16];
             for (i, dst) in raw.chunks_exact_mut(4).enumerate() {
                 dst.copy_from_slice(

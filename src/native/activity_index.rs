@@ -409,13 +409,14 @@ mod tests {
             epic("root", "D:/"),
         ];
         assert!(Index::new(&games, &HashMap::new()).is_empty());
-        assert!(super::super::process_prefix(Path::new("games/one")).is_none());
-        assert!(super::super::process_prefix(Path::new("D:/")).is_none());
+        assert!(!super::super::active_any(&[Path::new("games/one"), Path::new("D:/")]));
     }
 
     #[test]
     fn exact_only_sample_finds_this_process_without_launching_anything() {
         let image = std::env::current_exe().unwrap();
+        let parent = image.parent().unwrap().join(".");
+        assert!(super::super::active_any(&[Path::new("games/one"), &parent]));
         let game = game("self", Target::File(image.clone()), image.parent().unwrap());
         let source = Source::new(&game.uid, &game.sources[0]);
         let index = Index::new(&[game], &HashMap::new());

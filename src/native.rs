@@ -183,19 +183,6 @@ pub fn folder(dir: &Path) -> bool {
             > 32
     }
 }
-fn process_prefix(dir: &Path) -> Option<String> {
-    if !dir.is_absolute() || dir.parent().is_none() {
-        return None;
-    }
-    Some(format!(
-        "{}\\",
-        dir.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    ))
-}
-
 pub(crate) fn process_running(exe_name: &str) -> bool {
     #[cfg(any(test, feature = "previews"))]
     {
@@ -240,7 +227,16 @@ pub(crate) fn process_running(exe_name: &str) -> bool {
 }
 
 pub fn active(dir: &Path) -> bool {
-    process_prefix(dir).is_some_and(|prefix| any_process_image(|_, path| path.starts_with(&prefix)))
+    active_any(&[dir])
+}
+
+pub(crate) fn active_any(dirs: &[&Path]) -> bool {
+    let roots: Vec<_> = dirs.iter().filter_map(|dir| activity_index::normalized(dir)).collect();
+    !roots.is_empty() && any_process_image(|_, path| {
+        activity_index::image_path(path).is_some_and(|image| {
+            roots.iter().any(|dir| image.starts_with(dir) && image.as_ref() != dir.as_path())
+        })
+    })
 }
 
 fn process_image(pid: u32, watch: bool) -> Option<(std::os::windows::io::OwnedHandle, String)> {
@@ -257,10 +253,22 @@ fn process_image(pid: u32, watch: bool) -> Option<(std::os::windows::io::OwnedHa
     let process = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut name = [0u16; 2048];
     let mut len = name.len() as u32;
-    if unsafe { QueryFullProcessImageNameW(raw, 0, name.as_mut_ptr(), &mut len) } == 0 {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&name[..len as usize]).to_lowercase();
+    let mut long;
+    let units = if unsafe { QueryFullProcessImageNameW(raw, 0, name.as_mut_ptr(), &mut len) } != 0 {
+        &name[..len as usize]
+    } else {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        long = vec![0u16; 32768];
+        len = long.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(raw, 0, long.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        &long[..len as usize]
+    };
+    let path = String::from_utf16_lossy(units).to_lowercase();
     Some((process, path))
 }
 
@@ -376,9 +384,40 @@ fn public_session(host: &str) -> Option<&'static Handle> {
 }
 static COMMUNITY_PAUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Retry-After can be a relative delay or an HTTP date in both clients.
+pub(crate) fn retry_at(value: &str, now: u64) -> Option<u64> {
+    let value = value.trim();
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return now.checked_add(value.parse().ok()?);
+    }
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .timestamp()
+        .try_into()
+        .ok()
+}
+
+fn retry_deadline(request: &Handle, now: u64) -> Option<u64> {
+    let mut buffer = [0u16; 64];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request.0, WINHTTP_QUERY_RETRY_AFTER, null(),
+            buffer.as_mut_ptr().cast(), &mut bytes, null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    retry_at(&string(&buffer), now)
+}
+
 pub(crate) fn community_paused() -> bool {
     COMMUNITY_PAUSED.load(std::sync::atomic::Ordering::Relaxed) > crate::library::now()
 }
+
+pub(crate) const MAX_INSTALLER_BYTES: usize = 192 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 
 pub fn fetch_progress(
     host: &str,
@@ -394,7 +433,7 @@ fn fetch_once(
     path: &str,
     auth: bool,
     limit: Option<usize>,
-    mut progress: impl FnMut(usize),
+    progress: impl FnMut(usize),
     temporary: &mut bool,
 ) -> Option<Vec<u8>> {
     if auth && host != "api.steampowered.com" {
@@ -517,33 +556,76 @@ fn fetch_once(
                 log(&format!("HTTP {host} status={code}"));
             }
             if community && matches!(code, 429 | 503) {
-                COMMUNITY_PAUSED.store(
-                    crate::library::now() + 180,
+                let now = crate::library::now();
+                COMMUNITY_PAUSED.fetch_max(
+                    retry_deadline(&req, now).unwrap_or(now + 180),
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
             return None;
         }
-        let mut data = Vec::new();
-        let mut buf = [0u8; 16384];
-        let max = if asset { 192 } else { 12 };
-        while data.len() <= max * 1024 * 1024 {
+        let max = if asset { MAX_INSTALLER_BYTES } else { MAX_RESPONSE_BYTES };
+        read_response(max, limit, |buf| {
             let mut n = 0;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 {
                 *temporary = retry::transport(windows_sys::Win32::Foundation::GetLastError());
                 return None;
             }
-            if n == 0 {
-                return Some(data);
-            }
-            data.extend_from_slice(&buf[..n as usize]);
-            progress(data.len());
-            if limit.is_some_and(|cap| data.len() >= cap) {
-                return Some(data);
-            }
-        }
-        None
+            Some(n as usize)
+        }, progress)
     }
+}
+
+// A caller can request a prefix. A full response must fit, including when
+// the server uses chunked transfer and announces no Content-Length.
+fn read_response(
+    max: usize,
+    prefix: Option<usize>,
+    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
+    mut progress: impl FnMut(usize),
+) -> Option<Vec<u8>> {
+    let cap = prefix.unwrap_or(max).min(max);
+    let mut data = Vec::new();
+    let mut buf = [0u8; 16384];
+    while data.len() < cap {
+        let room = buf.len().min(cap - data.len());
+        let n = read(&mut buf[..room])?;
+        if n == 0 {
+            return Some(data);
+        }
+        if n > room {
+            return None;
+        }
+        if data.capacity() - data.len() < n && data.capacity() > cap / 2 {
+            data.try_reserve_exact(cap - data.len()).ok()?;
+        }
+        data.extend_from_slice(&buf[..n]);
+        progress(data.len());
+    }
+    (prefix.is_some_and(|n| n <= max) || read(&mut buf[..1])? == 0).then_some(data)
+}
+
+#[test]
+fn http_prefix_stops_exactly_and_full_response_detects_excess() {
+    use std::io::Read;
+    let mut input = &b"123456789"[..];
+    let mut reported = Vec::new();
+    let result = read_response(8, Some(7), |buf| {
+        let count = buf.len().min(4);
+        input.read(&mut buf[..count]).ok()
+    }, |n| reported.push(n));
+    assert_eq!(result.unwrap(), b"1234567");
+    assert_eq!(reported, [4, 7]);
+    assert_eq!(input, b"89");
+    assert!(read_response(8, Some(0), |_| panic!(), |_| panic!()).unwrap().is_empty());
+    for prefix in [None, Some(9)] {
+        for size in [7, 8, 9] {
+            let mut input = &b"123456789"[..size];
+            let result = read_response(8, prefix, |buf| input.read(buf).ok(), |n| assert!(n <= 8));
+            assert_eq!(result.map(|bytes| bytes.len()), (size <= 8).then_some(size));
+        }
+    }
+    assert!(read_response(8, None, |_| None, |_| panic!()).is_none());
 }
 
 // Wall time of the Windows process before our Rust entry point. The monotonic

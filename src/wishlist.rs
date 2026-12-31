@@ -26,8 +26,8 @@ impl Saved {
         Key::Local(h.finish())
     }
     fn matches(&self, id: u32, name: &str, slug: &str) -> bool {
-        let own = self.slug.trim_end_matches("/home");
-        let other = slug.trim_end_matches("/home");
+        let own = epic_product::page_key(&self.slug);
+        let other = epic_product::page_key(slug);
         if (own.contains("--") || other.contains("--")) || (!own.is_empty() && !other.is_empty()) {
             return own.eq_ignore_ascii_case(other)
                 && (self.steam == 0 || id == 0 || self.steam == id);

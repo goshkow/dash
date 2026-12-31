@@ -1261,7 +1261,7 @@ impl Launcher {
             let measured = note.lines()
                 .map(|line| product_page::lines(line, inner, 17. * s, REG, cx).max(1))
                 .sum();
-            removal_lines(measured, l)
+            removal_lines(measured, l, sheet.choices.len())
         } else if dropdown || note.contains('\n') {
             product_page::lines(&note, inner, 17. * s, REG, cx).clamp(1, 4)
         } else {
@@ -1589,10 +1589,10 @@ impl Launcher {
     }
 }
 
-fn removal_lines(measured: usize, layout: Layout) -> usize {
-    // The path follows the game title and explanation. Allow wrapping while
-    // keeping both Cancel and the confirmation visible on short screens.
-    let fixed = 99. + 2. * 58. + 125.;
+fn removal_lines(measured: usize, layout: Layout, actions: usize) -> usize {
+    // Keep Cancel and all available removal options visible even when the
+    // game path wraps across several lines.
+    let fixed = 99. + actions as f32 * 58. + 125.;
     let limit = ((layout.h / layout.scale - fixed) / 25.).floor().clamp(4., 12.);
     measured.clamp(1, limit as usize)
 }
@@ -2334,12 +2334,14 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn removal_prompt_fits_wrapped_path_and_both_actions() {
+    fn removal_prompt_fits_wrapped_path_and_all_actions() {
         for (w, h) in [(740., 450.), (1280., 720.), (1920., 1080.)] {
             let l = Layout::new(w, h, Tab::Library);
-            assert_eq!(removal_lines(7, l), 7);
-            let lines = removal_lines(100, l);
-            assert!((99. + lines as f32 * 25. + 2. * 58. + 74.) * l.scale <= h);
+            for actions in 1..=3 {
+                assert_eq!(removal_lines(7, l, actions), 7);
+                let lines = removal_lines(100, l, actions);
+                assert!((99. + lines as f32 * 25. + actions as f32 * 58. + 125.) * l.scale <= h);
+            }
         }
     }
 

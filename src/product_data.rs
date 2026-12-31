@@ -5,7 +5,7 @@ use crate::{
     art,
     library::{
         self,
-        network::{steam_amount, storefront_get},
+        network::{steam_amount, steam_option_price, storefront_get},
         Region,
     },
     native,
@@ -572,32 +572,37 @@ impl Details {
 
 fn fill_price(app: u32, game: &Value, browse: &Value, cc: &str, details: &mut Details, save: bool) {
     let price = &game["price_overview"];
-    let opt = &browse["best_purchase_option"];
-    let (amount, unit, label, discount) = if price.is_object() {
-        (
-            &price["final"],
-            text(&price["currency"]),
-            text(&price["final_formatted"]),
-            &price["discount_percent"],
-        )
+    let (amount, unit, label, sale) = if price.is_object() {
+        let unit = text(&price["currency"]);
+        let amount = &price["final"];
+        let sale = number(&price["discount_percent"]).unwrap_or_default();
+        let Some(label) = steam_amount(cc, amount, unit, text(&price["final_formatted"]))
+            .filter(|cost| crate::product::paid_label(cost))
+        else {
+            return;
+        };
+        (amount, unit, label, sale)
     } else {
+        // StoreBrowse must apply the catalog's expiry, bundle and disclosure
+        // rules even when the appdetails endpoint is unavailable.
+        if browse["is_free"] == true {
+            return;
+        }
+        let opt = &browse["best_purchase_option"];
+        let Some((label, sale)) = steam_option_price(cc, opt) else {
+            return;
+        };
         (
             &opt["final_price_in_cents"],
             text(&opt["currency_code"]),
-            text(&opt["formatted_final_price"]),
-            &opt["discount_pct"],
+            label,
+            u64::from(sale),
         )
     };
     let Some(price) = number(amount) else { return };
-    let sale = number(discount).unwrap_or_default();
     if price == 0 || sale >= 100 {
         return;
     }
-    let Some(label) =
-        steam_amount(cc, amount, unit, label).filter(|cost| crate::product::paid_label(cost))
-    else {
-        return;
-    };
     let quote = Quote {
         time: library::now(),
         price,
@@ -992,6 +997,23 @@ mod tests {
             options[2].url(1716740, "ua", 1).as_deref(),
             Some("https://store.steampowered.com/sub/863878/?cc=ua&l=russian")
         );
+    }
+
+    #[test]
+    fn product_fallback_respects_storebrowse_discount_rules() {
+        let mut item = json!({"appid":42,"name":"Orbit","best_purchase_option":{
+            "currency_code":"USD","final_price_in_cents":"500","formatted_final_price":"$5",
+            "discount_pct":20,"combined_discount_pct":35}});
+        let details = |row: &Value| parse(42, &Value::Null, row, "us", false).unwrap();
+        assert_eq!(details(&item).price, "-35%   ·   $5");
+        item["best_purchase_option"]["hide_discount_pct_for_compliance"] = json!(true);
+        assert_eq!(details(&item).price, "$5");
+        item["best_purchase_option"]["active_discounts"] = json!([{"discount_end_date":1}]);
+        let expired = details(&item);
+        assert!(expired.price.is_empty() && expired.steam_quote_rejected);
+        item["best_purchase_option"]["active_discounts"] = json!([]);
+        item["is_free"] = json!(true);
+        assert!(details(&item).price.is_empty());
     }
 
     #[test]

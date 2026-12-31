@@ -158,7 +158,7 @@ pub struct Steam {
     pub messages: HashMap<u64, Vec<ChatMessage>>,
     inbox: crate::messenger::SteamInbox,
     members: HashSet<u64>,
-    social_epoch: u64,
+    pub(crate) social_epoch: u64,
     commands: Option<mpsc::UnboundedSender<RunCommand>>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -191,8 +191,9 @@ impl Steam {
                 .is_some_and(|t| t.elapsed() < crate::install::UPDATE_INTERVAL)
     }
     fn invalidate_pics(&mut self) {
+        // Leave pending_playtime intact. Reconnecting cannot turn a
+        // provisional catalog into confirmed statistics.
         self.pics_received = None;
-        self.pending_playtime = false;
         self.dlc.clear();
         self.personal.clear();
     }
@@ -242,16 +243,22 @@ impl Steam {
     }
     /// Only positive, fresh grants from this slot. An empty set can also
     /// mean that authorization or part of PICS is unavailable.
-    pub(crate) fn owned_dlc(&self, base_appid: u32) -> Vec<u32> {
+    pub(crate) fn granted_dlc(&self, base_appid: u32) -> &[u32] {
+        let Some(ids) = self.dlc.get(&base_appid) else {
+            return &[];
+        };
         if !self.grant_catalog_ready()
             || !self
                 .games
                 .as_ref()
                 .is_some_and(|games| games.iter().any(|g| g.appid == base_appid))
         {
-            return vec![];
+            return &[];
         }
-        self.dlc.get(&base_appid).cloned().unwrap_or_default()
+        ids
+    }
+    pub(crate) fn owned_dlc(&self, base_appid: u32) -> Vec<u32> {
+        self.granted_dlc(base_appid).to_vec()
     }
     pub fn send(&self, cmd: RunCommand) -> bool {
         self.commands.as_ref().is_some_and(|t| t.send(cmd).is_ok())
@@ -304,6 +311,35 @@ pub struct SteamLibrary {
     pub name: String,
     pub games: Arc<Vec<ProtocolGame>>,
 }
+fn catalog_game(g: &ProtocolGame) -> bool {
+    library::is_steam_game_id(g.appid)
+        && !g.name.trim().is_empty()
+        && g.app_type
+            .as_deref()
+            .is_none_or(|s| matches!(s, "game" | "demo" | "mod" | "application"))
+}
+
+// A failed optional playtime request cannot revoke games or reset the last
+// known statistics. Keep only matching rows in this account's new PICS list.
+fn preserve_playtime(
+    previous: impl Iterator<Item = (u32, (i32, u32))>,
+    games: &mut [ProtocolGame],
+) {
+    let times: HashMap<_, _> = previous.collect();
+    for game in games.iter_mut() {
+        if let Some(&stats) = times.get(&game.appid) {
+            (game.playtime_forever, game.rtime_last_played) = stats;
+        }
+    }
+    // Same order as steam_cm_protocol::library::merge_catalog_and_playtimes.
+    games.sort_by(|a, b| {
+        b.playtime_forever
+            .cmp(&a.playtime_forever)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.appid.cmp(&b.appid))
+    });
+}
+
 impl SteamLibrary {
     pub fn populate(&self, r: &mut library::Report) {
         // Keep verified installations visible even if the linked account has
@@ -345,18 +381,8 @@ impl SteamLibrary {
             }
         }
         let mut index = None;
-        for game in self.games.iter() {
+        for game in self.games.iter().filter(|g| catalog_game(g)) {
             let id = game.appid;
-            if id == 0
-                || id == 228980
-                || game.name.trim().is_empty()
-                || game
-                    .app_type
-                    .as_deref()
-                    .is_some_and(|s| !matches!(s, "game" | "demo" | "mod" | "application"))
-            {
-                continue;
-            }
             if let Some(hash) = game.img_icon_url.as_deref() {
                 art::remember_steam_icon(id, hash);
             }
@@ -405,6 +431,7 @@ enum Event {
         dlc: HashMap<u32, Vec<u32>>,
         personal: steam_cm_protocol::pics::PersonalPackages,
         pending_playtime: bool,
+        playtime_available: bool,
     },
     Challenge(Arc<gpui::RenderImage>),
     Guard(GuardKind, oneshot::Sender<Zeroizing<String>>),
@@ -426,6 +453,21 @@ enum Event {
     Reconnecting,
     Failed(&'static str),
 }
+impl Event {
+    fn missing_playtime(&mut self) -> Option<(u64, &mut Vec<ProtocolGame>)> {
+        match self {
+            Self::Library {
+                owner,
+                games,
+                pending_playtime: false,
+                playtime_available: false,
+                ..
+            } if !games.is_empty() => Some((*owner, games)),
+            _ => None,
+        }
+    }
+}
+
 // CM often delivers a roster in consecutive packets. Apply partial updates
 // in wire order, but rebuild the directory only once per burst. Never wait
 // to fill a batch or move presence past a message, deletion or reconnect.
@@ -719,7 +761,7 @@ async fn session_attempt(
                     dash_cm::AccountUpdate::Wallet(row)=>Event::Wallet(row),
                     dash_cm::AccountUpdate::LibraryUnavailable=>Event::LibraryUnavailable,
                     dash_cm::AccountUpdate::LicensesChanged=>Event::LicensesChanged,
-                    dash_cm::AccountUpdate::Library{owner,games,dlc,personal,pending_playtime}=>Event::Library{owner,games,dlc,personal,pending_playtime},
+                    dash_cm::AccountUpdate::Library{owner,games,dlc,personal,pending_playtime,playtime_available}=>Event::Library{owner,games,dlc,personal,pending_playtime,playtime_available},
                 };
                 if send.send(event).await.is_err(){return Ok(())}
             },
@@ -733,6 +775,14 @@ async fn session_attempt(
 }
 
 impl crate::runtime::Runtime {
+    fn needs_cached_playtime(&self, generation: u64, owner: u64) -> bool {
+        self.all_steam().any(|s| {
+            s.generation == generation
+                && s.id == Some(owner)
+                && (s.games.is_none() || s.pending_playtime)
+        })
+    }
+
     fn park_steam_chat(&mut self) {
         if let Some(owner) = self.steam.id {
             self.steam.inbox = self.messenger.park_steam((owner, self.steam.generation));
@@ -855,7 +905,26 @@ impl Launcher {
         });
         cx.spawn(async move |weak, cx| {
             while let Ok(mut event) = rx.recv().await {
-                let next = join_presence(&mut event, &rx);
+                let mut next = join_presence(&mut event, &rx);
+                // A presence burst can consume the library event immediately
+                // after it. Keep the receiver ordered while the worker matches
+                // cached times against this login's confirmed PICS rows.
+                if let Some((owner, games)) = next.as_mut().unwrap_or(&mut event).missing_playtime()
+                {
+                    if weak
+                        .update(cx, |app, _| app.rt.needs_cached_playtime(generation, owner))
+                        .unwrap_or(false)
+                    {
+                        let mut rows = std::mem::take(games);
+                        *games = cx
+                            .background_executor()
+                            .spawn(async move {
+                                catalog::restore_steam_playtime(owner, &mut rows);
+                                rows
+                            })
+                            .await;
+                    }
+                }
                 if weak
                     .update(cx, |app, cx| {
                         if app.rt.all_steam().any(|s| s.generation == generation) {
@@ -1112,10 +1181,11 @@ impl Launcher {
             }
             Event::Library {
                 owner,
-                games,
+                mut games,
                 dlc,
                 personal,
                 pending_playtime,
+                playtime_available,
             } => {
                 if s.id != Some(owner) {
                     return;
@@ -1130,6 +1200,16 @@ impl Launcher {
                 }
                 if s.error == Some(LIBRARY_ERROR) {
                     s.error = None;
+                }
+                if !pending_playtime && !playtime_available && !s.pending_playtime {
+                    if let Some(previous) = &s.games {
+                        preserve_playtime(
+                            previous
+                                .iter()
+                                .map(|g| (g.appid, (g.playtime_forever, g.rtime_last_played))),
+                            &mut games,
+                        );
+                    }
                 }
                 s.licenses_changing = false;
                 let was_fresh = s.has_recent_pics() && !s.pending_playtime;
@@ -1526,6 +1606,7 @@ mod tests {
         assert!(retry.deadline.is_some());
         retry.observe(&AccountUpdate::Library {
             pending_playtime: false,
+            playtime_available: true,
             owner: 76561198000000001,
             games: vec![],
             dlc: Default::default(),
@@ -1638,7 +1719,8 @@ mod tests {
     fn reconnect_waits_for_fresh_pics_but_surfaces_a_failed_catalog(cx: &mut gpui::TestAppContext) {
         use crate::view::home::GameAccess;
         use gpui::AppContext;
-        let launcher = cx.new(|cx| crate::Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        let launcher =
+            cx.new(|cx| crate::Launcher::new(cx.focus_handle(), std::time::Instant::now()));
         launcher.update(cx, |app, cx| {
             app.demo = false;
             let _rx = app.rt.steam.test_update_catalog(42, 1);
@@ -1676,6 +1758,7 @@ mod tests {
             let snapshot = |owner, pending_playtime| Event::Library {
                 owner,
                 pending_playtime,
+                playtime_available: false,
                 games: games.as_ref().clone(),
                 dlc: Default::default(),
                 personal: Default::default(),
@@ -1715,6 +1798,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn playtime_timeout_keeps_matching_statistics_but_not_revoked_games(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        let launcher =
+            cx.new(|cx| crate::Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        launcher.update(cx, |app, cx| {
+            app.demo = false;
+            app.rt = crate::runtime::Runtime::default();
+            app.rt.loading = true;
+            let _rx = app.rt.steam.test_update_catalog(42, 1);
+            let slot = app.rt.steam.generation;
+            let owner = app.rt.steam.id.unwrap();
+            let row = app.rt.steam.games.as_ref().unwrap()[0].clone();
+            let game = |appid, minutes| ProtocolGame {
+                appid,
+                playtime_forever: minutes,
+                rtime_last_played: minutes as u32 * 2,
+                ..row.clone()
+            };
+            app.rt.steam.games = Some(Arc::new(vec![game(99, 60), game(42, 30)]));
+            let snapshot = |playtime_available| Event::Library {
+                owner,
+                games: vec![game(7, 0), game(42, 0)],
+                dlc: Default::default(),
+                personal: Default::default(),
+                pending_playtime: false,
+                playtime_available,
+            };
+            app.steam_event(slot, snapshot(false), cx);
+            let games = app.rt.steam.games.as_ref().unwrap();
+            assert_eq!(games.len(), 2);
+            assert_eq!(
+                (
+                    games[0].appid,
+                    games[0].playtime_forever,
+                    games[0].rtime_last_played
+                ),
+                (42, 30, 60)
+            );
+            assert_eq!((games[1].appid, games[1].playtime_forever), (7, 0));
+            app.steam_event(slot, snapshot(true), cx);
+            assert!(app
+                .rt
+                .steam
+                .games
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|g| g.playtime_forever == 0 && g.rtime_last_played == 0));
+        });
+    }
+
+    #[gpui::test]
     fn personal_license_tracks_exact_packages_for_one_fresh_login(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext;
         use std::{collections::HashMap, time::Instant};
@@ -1732,6 +1869,7 @@ mod tests {
             let dlc = user.dlc.clone();
             let inventory = |owner, packages| Event::Library {
                 pending_playtime: false,
+                playtime_available: true,
                 owner,
                 games: games.clone(),
                 dlc: dlc.clone(),
@@ -1789,6 +1927,7 @@ mod tests {
             };
             let inventory = |slot: u64, ids: Vec<u32>| Event::Library {
                 pending_playtime: false,
+                playtime_available: true,
                 owner: 0x0110_0001_0000_0000 + slot,
                 dlc: std::collections::HashMap::from([(42, ids)]),
                 personal: Default::default(),
@@ -1847,6 +1986,7 @@ mod tests {
             };
             let catalog = |slot: u64, build| Event::Library {
                 pending_playtime: false,
+                playtime_available: true,
                 owner: 76561198000000000 + slot,
                 dlc: Default::default(),
                 personal: Default::default(),
@@ -1919,6 +2059,7 @@ mod tests {
             assert_eq!(app.rt.steam.error, Some(super::LIBRARY_ERROR));
             let empty = || Event::Library {
                 pending_playtime: false,
+                playtime_available: true,
                 owner: 76561198000000001,
                 games: vec![],
                 dlc: Default::default(),
@@ -1976,7 +2117,21 @@ mod tests {
             id: 22,
             country: Some("UA".into()),
             name: "New".into(),
-            games: Arc::new(vec![game.clone(), other, game]),
+            games: Arc::new(vec![
+                game.clone(),
+                other,
+                ProtocolGame {
+                    appid: u32::MAX,
+                    name: "Invalid".into(),
+                    ..game.clone()
+                },
+                ProtocolGame {
+                    appid: library::COMMON_REDISTRIBUTABLES,
+                    name: "Shared".into(),
+                    ..game.clone()
+                },
+                game,
+            ]),
         };
         lib.populate(&mut report);
         assert_eq!(report.user, 22);
@@ -1991,6 +2146,10 @@ mod tests {
         rt.steam.id = Some(lib.id);
         rt.steam.games = Some(lib.games.clone());
         assert!(rt.owners(&Target::Steam(456)).is_empty());
+        assert!(rt.owners(&Target::Steam(u32::MAX)).is_empty());
+        assert!(rt
+            .owners(&Target::Steam(library::COMMON_REDISTRIBUTABLES))
+            .is_empty());
         assert_eq!(rt.owners(&Target::Steam(123)).len(), 1);
         assert!(report.games[2].owned && !report.games[2].installed());
     }

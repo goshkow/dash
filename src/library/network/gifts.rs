@@ -41,16 +41,15 @@ pub(super) fn load(
         {
             continue;
         }
-        if title.to_ascii_lowercase().contains("mystery") || title.contains("Тайная") {
-            if let Some(start) = reveal(item, at) {
-                if mystery.is_none_or(|(best, _)| start < best) {
-                    mystery = Some((start, item));
+        // A live giveaway takes precedence over teaser text in a game's title.
+        let Some(ends) = giveaway_end(item, at) else {
+            if title.to_ascii_lowercase().contains("mystery") || title.contains("Тайная") {
+                if let Some(start) = reveal(item, at) {
+                    if mystery.is_none_or(|(best, _)| start < best) {
+                        mystery = Some((start, item));
+                    }
                 }
             }
-            continue;
-        }
-        // A pre-epoch end must not turn into a distant future Unix timestamp.
-        let Some(ends) = giveaway_end(item, at).filter(|&t| i64::try_from(t).is_ok()) else {
             continue;
         };
         let slug = item["productSlug"]
@@ -156,6 +155,22 @@ mod tests {
                 {"startDate":"2020-01-01T00:00:00Z"},{"startDate":start}
             ]}]}
         })
+    }
+
+    #[test]
+    fn active_giveaways_are_not_teasers_even_when_their_titles_match() {
+        let mut expired = game("Expired", "expired");
+        expired["promotions"]["promotionalOffers"][0]["promotionalOffers"][0]["endDate"] =
+            json!("1969-12-31T23:59:59Z");
+        let feed = json!({"data":{"Catalog":{"searchStore":{"elements":[
+            game("Mystery Manor", "one"), game("Тайная комната", "two"), expired,
+            mystery("2024-01-03T00:00:00Z", "next")
+        ]}}}});
+        let (games, upcoming) = load(&feed, Region::test_market("us"), || START, |_| None, |_| 0);
+        assert_eq!(games.len(), 2);
+        assert_eq!(games[0].title, "Mystery Manor");
+        assert_eq!(games[1].title, "Тайная комната");
+        assert_eq!(upcoming, Some((START + 172800, None)));
     }
 
     #[test]

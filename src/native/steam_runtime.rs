@@ -2,6 +2,7 @@
 //! Download Valve's packages and verify their lengths and SHA-256 digests
 //! before changing the live installation.
 use flate2::read::DeflateDecoder;
+use keyvalues_parser::{Obj, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -636,30 +637,32 @@ fn valid_sha256(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn parse_package_obj(name: &str, obj: &keyvalues_parser::Obj<'_>) -> Result<Package, &'static str> {
-    let field = |k: &str| {
-        obj.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(k))
-            .and_then(|(_, vals)| vals.first())
-            .and_then(|v| v.get_str())
-            .map(str::trim)
-    };
-    for k in ["file", "size", "sha2"] {
-        if obj
-            .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.len())
-            .sum::<usize>()
-            != 1
-        {
-            return Err(MANIFEST_FAILED);
-        }
+fn one<'a>(obj: &'a Obj<'_>, key: &str) -> Result<Option<&'a Value<'a>>, &'static str> {
+    let mut values = obj
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .flat_map(|(_, values)| values);
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(MANIFEST_FAILED);
     }
-    let file = field("file").ok_or(MANIFEST_FAILED)?;
-    let size: u64 = field("size")
-        .and_then(|s| s.parse().ok())
-        .ok_or(MANIFEST_FAILED)?;
-    let sha256 = field("sha2").ok_or(MANIFEST_FAILED)?.to_lowercase();
+    Ok(first)
+}
+
+fn selected<'a>(obj: &'a Obj<'_>, name: &str) -> Result<&'a Obj<'a>, &'static str> {
+    let sub = if name.eq_ignore_ascii_case("steam_win64") {
+        one(obj, "steamrow")?
+    } else {
+        one(obj, "win10")?.or(one(obj, "win7-64")?)
+    };
+    sub.map_or(Ok(obj), |value| value.get_obj().ok_or(MANIFEST_FAILED))
+}
+
+fn parse_package_obj(name: &str, obj: &Obj<'_>) -> Result<Package, &'static str> {
+    let field = |k: &str| one(obj, k)?.and_then(|v| v.get_str()).ok_or(MANIFEST_FAILED);
+    let file = field("file")?;
+    let size: u64 = field("size")?.trim().parse().map_err(|_| MANIFEST_FAILED)?;
+    let sha256 = field("sha2")?.trim().to_ascii_lowercase();
     if !valid_package_file(file) || size == 0 || size > MAX_PACKAGE_BYTES || !valid_sha256(&sha256)
     {
         return Err(MANIFEST_FAILED);
@@ -673,6 +676,15 @@ fn parse_package_obj(name: &str, obj: &keyvalues_parser::Obj<'_>) -> Result<Pack
 }
 
 pub(crate) fn parse_manifest(raw: &str) -> Result<(String, Vec<Package>), &'static str> {
+    parse_manifest_with(raw, |_, _| Ok(()))
+}
+
+// Inspect the exact same platform entry for the plain ZIP and its optional
+// VZ transport. Installed-version probes only need the plain inventory.
+fn parse_manifest_with(
+    raw: &str,
+    mut inspect: impl FnMut(&Package, &Obj<'_>) -> Result<(), &'static str>,
+) -> Result<(String, Vec<Package>), &'static str> {
     if raw.len() > MAX_MANIFEST_BYTES {
         return Err(MANIFEST_FAILED);
     }
@@ -723,18 +735,10 @@ pub(crate) fn parse_manifest(raw: &str) -> Result<(String, Vec<Package>), &'stat
         let Some(obj) = vals.first().and_then(|v| v.get_obj()) else {
             continue;
         };
-        let sub = |k: &str| {
-            obj.iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(k))
-                .and_then(|(_, v)| v.first())
-                .and_then(|v| v.get_obj())
-        };
-        let chosen = if name.eq_ignore_ascii_case("steam_win64") {
-            sub("steamrow").unwrap_or(obj)
-        } else {
-            sub("win10").or_else(|| sub("win7-64")).unwrap_or(obj)
-        };
-        packages.push(parse_package_obj(name.as_ref(), chosen)?);
+        let chosen = selected(obj, name)?;
+        let package = parse_package_obj(name, chosen)?;
+        inspect(&package, chosen)?;
+        packages.push(package);
     }
     if packages.is_empty()
         || !packages
@@ -1075,8 +1079,7 @@ fn install_from(
     ) -> Result<Vec<File>, &'static str>,
     legacy: impl Fn(&Path) -> bool,
 ) -> Result<(), &'static str> {
-    let (version, packages) = parse_manifest(manifest_raw)?;
-    let (_, wire) = wire::packages(manifest_raw)?;
+    let (version, packages, wire) = wire::manifest(manifest_raw)?;
     let dir = root.join("package");
     let pending = dir.join(PENDING);
     let idle = || if busy(root) { Err(BUSY) } else { Ok(()) };
@@ -1087,11 +1090,8 @@ fn install_from(
         Err(err) => return Err(err),
     };
     let previous = read_metadata(&dir.join(MANIFEST), MAX_MANIFEST_BYTES as u64);
-    if previous
-        .as_deref()
-        .and_then(|raw| parse_manifest(raw).ok())
-        .is_some_and(|(local, _)| newer_version(&local, &version))
-    {
+    let previous_manifest = previous.as_deref().and_then(|raw| parse_manifest(raw).ok());
+    if previous_manifest.as_ref().is_some_and(|(local, _)| newer_version(local, &version)) {
         return Err("Установлена более новая версия модуля Steam. Файлы не изменены.");
     }
     // Never use an unrelated or Valve-replaced inventory to authorize
@@ -1101,7 +1101,7 @@ fn install_from(
         .and_then(|raw| {
             let entries = read_inventory(&dir.join(RECEIPT), Some(raw), Inventory::All)?;
             lists_core_images(&entries).then_some(())?;
-            let (_, packages) = parse_manifest(raw).ok()?;
+            let (_, packages) = previous_manifest?;
             Some((packages, entries))
         })
         .unwrap_or_default();

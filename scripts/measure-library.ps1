@@ -1,7 +1,7 @@
 # Local inventory only. Keeps the caller's environment and the signed-in DASH session intact.
 [CmdletBinding()]
 param(
-    [string] $Binary = (Join-Path $PSScriptRoot '..\dist\DASH-2.0.0-neon-x64.exe'),
+    [string] $Binary = (Join-Path $PSScriptRoot '..\dist\DASH.exe'),
     [ValidateRange(1, 25)] [int] $Runs = 4
 )
 

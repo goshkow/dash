@@ -32,6 +32,7 @@ pub(crate) use addons::{Addons, DlcPress};
 pub(crate) use awards::{AwardBrowser, AwardPress};
 pub(crate) use card::{Listing, ProductCard, Shot};
 pub(crate) use chat::{Chat, ChatCommand, ChatTarget};
+pub(crate) use feedback::Target as InputTarget;
 pub(crate) use photos::{PhotoAlbum, PhotoPress};
 pub(crate) use search::{CouchSearch, SearchPress};
 pub(crate) use shelves::StoreShelf;
@@ -1247,6 +1248,7 @@ impl Launcher {
     }
 
     fn couch_dispatch(&mut self, button: Pad, cx: &mut Cx) {
+        self.rt.updater.activity();
         if self.agreement.is_some() {
             self.agreement_key(
                 match button {
@@ -1285,7 +1287,6 @@ impl Launcher {
         if !self.rt.couch.active {
             return;
         }
-        self.rt.updater.activity();
         self.rt.couch.keyboard = false;
         if self.couch_splash_input(Some(button), cx) {
             return;
@@ -2141,6 +2142,9 @@ impl Launcher {
                 menu.push("back", "Отмена", Order::Dismiss);
                 if let Some((title, icon, action)) = prompt.next {
                     menu.bind(i, &self.games[i]);
+                    menu.push(icon, title, Order::Act(action));
+                }
+                if let Some((title, icon, action)) = prompt.checked {
                     menu.push(icon, title, Order::Act(action));
                 }
                 menu

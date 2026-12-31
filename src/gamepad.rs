@@ -33,6 +33,31 @@ pub enum Button {
 
 use Button::*;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Guide(Guide),
+    Button(Button),
+}
+
+impl Action {
+    pub(crate) fn fresh(
+        elapsed: Duration,
+        guide: Option<Guide>,
+        buttons: &[Button],
+    ) -> Option<Self> {
+        // Keep connection state after a slow read, but never replay old presses
+        // or let two simultaneous buttons select and confirm in one sample.
+        if elapsed >= Duration::from_millis(250) {
+            return None;
+        }
+        match (guide, buttons) {
+            (Some(guide), _) => Some(Self::Guide(guide)),
+            (None, [button]) => Some(Self::Button(*button)),
+            _ => None,
+        }
+    }
+}
+
 pub fn keyboard(key: &str) -> Option<Button> {
     Some(match key {
         "up" => Up,

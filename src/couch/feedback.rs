@@ -43,10 +43,10 @@ enum Surface {
 // The two indices are the primary and secondary cursors on the visible surface.
 // No copies of the game list, search query, editor contents or chat history.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Target(Surface, usize, usize);
+pub(crate) struct Target(Surface, usize, usize);
 
 impl Target {
-    fn current(app: &Launcher) -> Option<Self> {
+    pub(crate) fn current(app: &Launcher) -> Option<Self> {
         let s = &app.rt.couch;
         if !s.active {
             return app.couch_page_open().then_some(Self(Surface::Page, 0, 0));

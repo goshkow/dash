@@ -264,6 +264,8 @@ pub enum AccountUpdate {
         dlc: HashMap<u32, Vec<u32>>,
         personal: pics::PersonalPackages,
         pending_playtime: bool,
+        /// A successful empty reply clears playtime. A failed query must not.
+        playtime_available: bool,
     },
 }
 pub type Wallet = steam_cm_protocol::protobuf::CMsgClientWalletInfoUpdate;
@@ -459,15 +461,11 @@ impl SteamClient {
             }
             if let Some(revision) = requests.start(jobs.is_empty()) {
                 let conn = connection.clone();
-                let updates = events.clone();
                 let grants = snapshots.clone();
                 let ready = early.take();
-                jobs.spawn(async move {
-                    (
-                        revision,
-                        load_library(conn, updates, owner, grants, ready).await,
-                    )
-                });
+                jobs.spawn(
+                    async move { (revision, load_library(conn, owner, grants, ready).await) },
+                );
             }
             tokio::select! {
                 _=sleep(recheck.unwrap_or_default()), if recheck.is_some()=>continue,
@@ -612,7 +610,6 @@ fn decode_licenses(
 
 async fn load_library(
     connection: Arc<Mutex<Connection>>,
-    events: UnboundedSender<steam_cm_protocol::friends::FriendsEvent>,
     owner: u64,
     mut snapshots: tokio::sync::watch::Receiver<Option<Arc<inventory::Licenses>>>,
     ready: Option<tokio::sync::oneshot::Sender<AccountUpdate>>,
@@ -659,28 +656,24 @@ async fn load_library(
                         dlc: inventory.dlc.clone(),
                         personal: inventory.personal.clone(),
                         pending_playtime: true,
+                        playtime_available: false,
                     });
                 }
             },
         )
-        .await
+        .await?
     };
-    let playtimes = match playtimes {
-        Ok(Ok(times)) => times,
+    let (playtimes, playtime_available) = match playtimes {
+        Ok(Ok(times)) => (times, true),
         Ok(Err(error)) => {
             tracing::warn!("ClientGetLastPlayedTimes failed: {error}");
-            HashMap::new()
+            (HashMap::new(), false)
         }
         Err(_) => {
             tracing::warn!("ClientGetLastPlayedTimes timed out; loading library without playtime");
-            HashMap::new()
+            (HashMap::new(), false)
         }
     };
-    let recently_played = library::recently_played_games(&playtimes);
-    let recent_count = recently_played.len();
-    let _ = events.send(friends::FriendsEvent::RecentlyPlayedGames(recently_played));
-
-    let catalog = catalog?;
     if !licenses.confirms_catalog(&catalog) {
         // An unresolved package catalog is not proof of revocation.
         return Err(Error::Transport(
@@ -690,7 +683,7 @@ async fn load_library(
     let games = library::merge_catalog_and_playtimes(catalog.games, &playtimes);
     tracing::info!(
         games = games.len(),
-        recently_played = recent_count,
+        playtime_available,
         "CM library pipeline completed"
     );
 
@@ -700,6 +693,7 @@ async fn load_library(
         dlc: catalog.dlc,
         personal: catalog.personal,
         pending_playtime: false,
+        playtime_available,
     })
 }
 
@@ -709,16 +703,15 @@ async fn inventory_with_playtime<T>(
     inventory: impl Future<Output = Result<pics::OwnedInventory>>,
     times: impl Future<Output = T>,
     ready: impl FnOnce(&pics::OwnedInventory),
-) -> (Result<pics::OwnedInventory>, T) {
+) -> Result<(pics::OwnedInventory, T)> {
     tokio::pin!(inventory, times);
     tokio::select! {
         biased;
-        stats = &mut times => (inventory.await, stats),
+        stats = &mut times => Ok((inventory.await?, stats)),
         result = &mut inventory => {
-            if let Ok(catalog) = &result {
-                ready(catalog);
-            }
-            (result, times.await)
+            let catalog = result?;
+            ready(&catalog);
+            Ok((catalog, times.await))
         }
     }
 }
@@ -823,12 +816,7 @@ async fn log_on_with_token(
         let client_session_id = packet.header.client_sessionid.ok_or(Error::MissingField(
             "ClientLogOnResponse proto header client_sessionid",
         ))?;
-        let heartbeat_seconds = response
-            .heartbeat_seconds
-            .or(response.legacy_out_of_game_heartbeat_seconds)
-            .ok_or(Error::MissingField(
-                "CMsgClientLogonResponse.heartbeat_seconds",
-            ))?;
+        let heartbeat_seconds = heartbeat_interval(&response)?;
 
         connection
             .set_logged_on(steamid, client_session_id, heartbeat_seconds)
@@ -841,6 +829,30 @@ async fn log_on_with_token(
             refresh_token: refresh_token.to_owned(),
         });
     }
+}
+
+fn heartbeat_interval(response: &CMsgClientLogonResponse) -> Result<i32> {
+    // The timer rejects a zero interval and the wire values are signed.
+    response
+        .heartbeat_seconds
+        .filter(|&seconds| seconds > 0)
+        .or(response
+            .legacy_out_of_game_heartbeat_seconds
+            .filter(|&seconds| seconds > 0))
+        .ok_or(Error::InvalidResponse("invalid Steam heartbeat interval"))
+}
+
+#[test]
+fn heartbeat_uses_a_positive_server_interval() {
+    let mut response = CMsgClientLogonResponse::default();
+    assert!(heartbeat_interval(&response).is_err());
+    response.heartbeat_seconds = Some(0);
+    response.legacy_out_of_game_heartbeat_seconds = Some(-1);
+    assert!(heartbeat_interval(&response).is_err());
+    response.legacy_out_of_game_heartbeat_seconds = Some(30);
+    assert_eq!(heartbeat_interval(&response).unwrap(), 30);
+    response.heartbeat_seconds = Some(20);
+    assert_eq!(heartbeat_interval(&response).unwrap(), 20);
 }
 
 fn build_device_details() -> CAuthenticationDeviceDetails {
@@ -901,19 +913,22 @@ async fn startup_inventory_does_not_wait_for_optional_playtime() {
     );
     let (inventory, times) = timeout(Duration::from_secs(1), pending)
         .await
-        .expect("inventory waited for playtime");
-    assert!(inventory.unwrap().complete);
+        .expect("inventory waited for playtime")
+        .unwrap();
+    assert!(inventory.complete);
     assert_eq!(times.unwrap(), 123);
 
-    let (inventory, _) = inventory_with_playtime(
+    let failed = inventory_with_playtime(
         async { Err(Error::Closed) },
-        async { tokio::task::yield_now().await },
+        std::future::pending::<()>(),
         |_| panic!("failed inventory must not be published"),
-    )
-    .await;
-    assert!(inventory.is_err());
+    );
+    assert!(matches!(
+        timeout(Duration::from_secs(1), failed).await,
+        Ok(Err(Error::Closed))
+    ));
 
-    let (inventory, _) = inventory_with_playtime(
+    let inventory = inventory_with_playtime(
         async { Ok(pics::OwnedInventory::default()) },
         async {},
         |_| panic!("a completed playtime query needs no early publication"),

@@ -328,6 +328,13 @@ impl Baseline {
         (!lengths.is_empty()).then_some(lengths)
     }
 
+    pub(super) fn paths(&self) -> impl Iterator<Item = ((u64, &str), &Path)> {
+        self.files
+            .iter()
+            .flat_map(|files| files.values())
+            .map(|f| ((f.size, f.hash.as_str()), f.path.as_path()))
+    }
+
     pub(super) fn unchanged(
         &self,
         depot: (u32, u64),
@@ -512,6 +519,13 @@ mod tests {
         assert!(base.files.is_some());
         let rel = Path::new(r"data\FILE");
         let hash = "1".repeat(40);
+        let old_paths = super::super::previous_paths(None, Some(&base));
+        assert_eq!(
+            old_paths.get(&(10, hash.as_str())).copied(),
+            Some(Path::new(r"Data\File"))
+        );
+        assert!(old_paths.get(&(9, hash.as_str())).is_none());
+        assert!(old_paths.get(&(10, "unchanged-size-only")).is_none());
         assert_eq!(base.unchanged((43, 702), rel, 10, &hash), Some(1234));
         assert!(base.unchanged((43, 702), rel, 9, &hash).is_none());
         assert!(base.unchanged((44, 703), rel, 10, &hash).is_none());

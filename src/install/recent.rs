@@ -439,6 +439,7 @@ mod tests {
                 cancel: false,
                 run_now: false,
                 play_during_session: false,
+                move_files: Default::default(),
                 background: None,
             };
             let meter = crate::install::tests::progress();
@@ -478,12 +479,14 @@ mod tests {
             app.rt.profile_key = app.rt.selected_profile_key();
             assert_eq!(app.finished_downloads(now()).len(), 1);
             job.operation = Operation::Remove {
+                verify: false,
                 profile: app.rt.profile_key.wrapping_add(1),
                 record: [1; 32],
             };
             app.finish_native_transfer(&job, &meter, "Удалено", cx);
             assert_eq!(app.rt.prefs.completed_downloads.len(), 1);
             job.operation = Operation::Remove {
+                verify: false,
                 profile: app.rt.profile_key,
                 record: [1; 32],
             };

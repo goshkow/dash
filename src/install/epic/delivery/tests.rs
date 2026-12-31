@@ -431,6 +431,125 @@ fn epic_import_egstore_moves_a_chunk_or_whole_sliced_file_only_with_current_dige
 }
 
 #[test]
+fn import_combines_separate_patch_manifests_before_requesting_missing_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = progress();
+    let job = Install::new(
+        Target::Epic("studio:base:artifact".into()),
+        dir.path().to_owned(),
+        p.clone(),
+    )
+    .unwrap();
+    let store = job.dir.join(".egstore");
+    fs::create_dir(&store).unwrap();
+    for (index, text) in ["abc", "def", "ghi"].into_iter().enumerate() {
+        let id = format!("{:032x}", index + 1);
+        let (mut file, mut old) = fixture(&[text]);
+        let hash = format!("{:x}", Sha1::digest(text.as_bytes()));
+        file.filename = format!("{index}.pak");
+        file.file_hash = hash.clone();
+        file.file_chunk_parts[0].guid = id.clone();
+        let bytes = if text == "ghi" { "BAD" } else { text };
+        fs::write(job.dir.join(&file.filename), bytes).unwrap();
+        old.app_name_string = "artifact".into();
+        old.manifest_file_version = 21;
+        old.build_version_string = "old".into();
+        old.data_group_list.insert(id.clone(), 7);
+        old.chunk_hash_list.insert(id.clone(), 123);
+        old.chunk_filesize_list.insert(id.clone(), 3);
+        old.chunk_sha_list = Some([(id.clone(), hash)].into());
+        old.file_manifest_list.push(file);
+        old.custom_fields = Some(Default::default());
+        fs::write(store.join(format!("{id}.manifest")), old.to_vec()).unwrap();
+    }
+
+    let (mut file, mut m) = fixture(&["abc", "def", "ghi"]);
+    file.filename = "combined.pak".into();
+    file.file_hash = format!("{:x}", Sha1::digest(b"abcdefghi"));
+    m.app_name_string = "artifact".into();
+    m.chunk_filesize_list.insert("ghi".into(), 147);
+    m.file_manifest_list.push(file);
+    let mut plan = Plan::default();
+    let mut out = fs::File::create_new(job.stage.join("combined.pak")).unwrap();
+    plan.scan(0, &m.file_manifest_list[0], &m, None, &mut out, &p)
+        .unwrap();
+    drop(out);
+    run(plan.transfer(&job, &m, |part, _| {
+        assert_eq!(part.guid, "ghi");
+        assert_eq!(p.payload(), Some((0, 147)));
+        ready(Ok(b"ghi".to_vec()))
+    }))
+    .unwrap();
+    assert_eq!(p.payload(), Some((147, 147)));
+    assert_eq!(p.done.load(Ordering::Relaxed), 9);
+    assert_eq!(
+        fs::read(job.stage.join("combined.pak")).unwrap(),
+        b"abcdefghi"
+    );
+    assert_eq!(fs::read(job.dir.join("2.pak")).unwrap(), b"BAD");
+}
+
+#[test]
+fn repeated_import_manifests_do_not_reread_a_damaged_archive_or_its_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = progress();
+    let job = Install::new(
+        Target::Epic("studio:base:artifact".into()),
+        dir.path().to_owned(),
+        p.clone(),
+    )
+    .unwrap();
+    let store = job.dir.join(".egstore");
+    fs::create_dir(&store).unwrap();
+    fs::write(job.dir.join("bad.pak"), b"BADBAD").unwrap();
+    let (mut file, mut m) = fixture(&["abc", "abc"]);
+    file.filename = "bad.pak".into();
+    file.file_hash = format!("{:x}", Sha1::digest(b"abcabc"));
+    m.app_name_string = "artifact".into();
+    m.chunk_filesize_list.insert("abc".into(), 147);
+    m.file_manifest_list.push(file);
+
+    let mut old = m.clone();
+    let id = "00000001000000020000000300000004";
+    old.manifest_file_version = 21;
+    old.custom_fields = Some(Default::default());
+    old.data_group_list.insert(id.into(), 7);
+    old.chunk_hash_list.insert(id.into(), 123);
+    old.chunk_filesize_list = [(id.into(), 3)].into();
+    old.chunk_sha_list = Some([(id.into(), format!("{:x}", Sha1::digest(b"abc")))].into());
+    for part in &mut old.file_manifest_list[0].file_chunk_parts {
+        part.guid = id.into();
+    }
+    let mut metadata_bytes = 0u64;
+    for (index, name) in ["bad.pak", "./bad.pak", "BAD.PAK"].into_iter().enumerate() {
+        old.build_version_string = format!("v{index}");
+        old.file_manifest_list[0].filename = name.into();
+        let bytes = old.to_vec();
+        metadata_bytes += bytes.len() as u64;
+        fs::write(store.join(format!("{index}.manifest")), bytes).unwrap();
+    }
+
+    let mut plan = Plan::default();
+    let mut payload = transaction::Payload::default();
+    let stage = plan.prepare(&job, &m, &mut payload, |_, _| Ok(())).unwrap();
+    let scanned = p.processed.load(Ordering::Relaxed);
+    assert_eq!(scanned, 6 + 6);
+    run(plan.transfer(&job, &m, |part, _| {
+        assert_eq!(part.guid, "abc");
+        let read = p.processed.load(Ordering::Relaxed) - scanned - metadata_bytes;
+        // One whole-file candidate and two different offsets, once each.
+        assert_eq!(read, 6 + 3 + 3);
+        assert_eq!(p.payload(), Some((0, 147)));
+        ready(Ok(b"abc".to_vec()))
+    }))
+    .unwrap();
+    stage.finish(&job).unwrap();
+    assert_eq!(p.payload(), Some((147, 147)));
+    assert_eq!(fs::read(job.stage.join("bad.pak")).unwrap(), b"abcabc");
+    assert_eq!(fs::read(job.dir.join("bad.pak")).unwrap(), b"BADBAD");
+}
+
+#[test]
 fn malformed_response_never_credits_the_guid_or_writes_a_short_slice() {
     let (mut file, mut manifest) = fixture(&["abc", "def", "abc"]);
     file.file_chunk_parts[0].size = 1;

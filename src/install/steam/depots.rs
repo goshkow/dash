@@ -97,7 +97,7 @@ fn excluded(node: &Obj<'_>) -> Result<bool> {
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(INVALID_DEPOT)?;
         // Only skip Steamworks Common Redistributables (228980) or explicit sharedinstall=1.
-        if from_id == 228980 {
+        if from_id == crate::library::COMMON_REDISTRIBUTABLES {
             return Ok(true);
         }
         if let Some(flag) = field(node, "sharedinstall")? {

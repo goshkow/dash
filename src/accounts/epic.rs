@@ -18,6 +18,7 @@ use egs_api::{
 
 const CREDENTIAL: *const u16 = windows_sys::w!("DASH.Epic.v1");
 const PLAY_RENEWAL_MARGIN_SECS: u64 = 90;
+const CODE_LIMIT: usize = 8192;
 pub(crate) const LOGIN: &str = "https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -147,16 +148,21 @@ impl Epic {
         self.renewed_from.as_ref().is_some_and(|p| p.ptr_eq(previous))
     }
 
+    fn session_catalog(&self) -> Option<&CatalogItems> {
+        let session = self.session.as_ref()?;
+        self.catalog_items.as_ref().filter(|items| {
+            items.generation == self.generation
+                && items.owner == self.id
+                && items.login.as_ptr() == Arc::as_ptr(session)
+        })
+    }
+
     pub(crate) fn can_wait_for_renewal(&self) -> bool {
         self.refresh.as_ref().is_some_and(|tx| !tx.is_closed())
-            && self.session.as_ref().is_some_and(|session| {
-                self.renewing_catalog || self.catalog_items.as_ref().is_some_and(|items| {
-                    items.generation == self.generation
-                        && items.owner == self.id
-                        && items.login.as_ptr() == Arc::as_ptr(session)
-                        && items.expires <= library::now().saturating_add(PLAY_RENEWAL_MARGIN_SECS)
-                })
-            })
+            && (self.renewing_catalog && self.session.is_some()
+                || self.session_catalog().is_some_and(|items| {
+                    items.expires <= library::now().saturating_add(PLAY_RENEWAL_MARGIN_SECS)
+                }))
     }
 
     // Called after the catalog and SDK owner have both been checked. Wake
@@ -169,8 +175,7 @@ impl Epic {
             return self.refresh.as_ref().filter(|tx| !tx.is_closed())
                 .map(|_| true).ok_or("Сеанс Epic Games прерван");
         }
-        let margin = chrono::Duration::seconds(PLAY_RENEWAL_MARGIN_SECS as i64);
-        if !expiry.is_some_and(|exp| exp <= chrono::Utc::now() + margin) {
+        if !needs_play_renewal(expiry) {
             return Ok(false);
         }
         match self.refresh.as_ref().map(|tx| tx.try_send(())) {
@@ -313,13 +318,8 @@ impl Epic {
     }
 
     pub(crate) fn grant_catalog_ready(&self) -> bool {
-        let (Some(items), Some(session)) = (&self.catalog_items, &self.session) else {
-            return false;
-        };
-        items.generation == self.generation
-            && items.owner == self.id
-            && items.login.as_ptr() == Arc::as_ptr(session)
-            && items.expires > library::now()
+        self.session_catalog()
+            .is_some_and(|items| items.expires > library::now())
             && self.library.as_ref().is_some_and(|lib| lib.id == self.id)
             && self
                 .latest_catalog
@@ -393,14 +393,29 @@ pub struct GameLicense {
     pub icon: String,
 }
 
+fn checked_code(code: &str) -> Option<String> {
+    (code.len() == 32 && code.bytes().all(|c| c.is_ascii_hexdigit())).then(|| code.to_owned())
+}
+
+fn redirect_code(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Redirect<'a> {
+        #[serde(rename = "authorizationCode")]
+        code: &'a str,
+    }
+    if bytes.len() > CODE_LIMIT || !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let data: Redirect = serde_json::from_slice(bytes).ok()?;
+    checked_code(data.code)
+}
+
 fn auth_code(value: &str) -> Option<String> {
-    if value.len() > 8192 {
+    if value.len() > CODE_LIMIT {
         return None;
     }
     let text = value.trim();
-    let data: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-    let code = data["authorizationCode"].as_str().unwrap_or(text);
-    (code.len() == 32 && code.bytes().all(|c| c.is_ascii_hexdigit())).then(|| code.to_owned())
+    checked_code(text).or_else(|| redirect_code(text.as_bytes()))
 }
 enum Login {
     Code(String),
@@ -429,9 +444,12 @@ fn asset_id(a: &EpicAsset) -> (&str, &str, &str) {
 
 fn normalize_assets(assets: &mut Vec<EpicAsset>) {
     assets.retain(|a| {
-        [&a.namespace, &a.catalog_item_id, &a.app_name].into_iter().all(|s| {
-            !s.trim().is_empty() && !s.contains([':', '/', '\\']) && !s.chars().any(char::is_control)
-        }) && !matches!(a.namespace.as_str(), "ue" | "uefn" | "fn" if a.app_name.starts_with("UE_"))
+        [a.namespace.as_str(), &a.catalog_item_id, &a.app_name]
+            .into_iter()
+            .all(crate::install::epic::valid_asset_part)
+            // Unreal Marketplace uses a dedicated namespace. The artifact
+            // name alone doesn't classify items in game namespaces.
+            && a.namespace != "ue"
     });
     // Keep distinct artifacts but group catalog lookups without constructing
     // a formatted launch key for every comparison.
@@ -459,10 +477,12 @@ enum Listing {
 fn listing(info: &AssetInfo) -> Option<Listing> {
     if info.main_game_item.is_some()
         || info.categories.iter().flatten().any(|c| {
-            matches!(
-                c.path.as_str(),
-                "addons" | "addons/durable" | "dlc" | "mods" | "assets" | "plugins" | "engines"
-            )
+            // Catalog categories are paths. A child such as addons/consumable
+            // need not list its parent or supply mainGameItem separately.
+            let root = c.path.split('/').next().unwrap_or_default();
+            ["addons", "dlc", "mods", "assets", "plugins", "engines"]
+                .iter()
+                .any(|name| root.eq_ignore_ascii_case(name))
         })
     {
         return Some(Listing::Other);
@@ -553,7 +573,7 @@ async fn request_items(
 fn catalog_unavailable(error: &EpicAPIError) -> bool {
     match error {
         EpicAPIError::HttpError { status, .. } => {
-            matches!(status.as_u16(), 401 | 429 | 500..=599)
+            matches!(status.as_u16(), 401 | 408 | 429 | 500..=599)
         }
         EpicAPIError::NetworkError(_) | EpicAPIError::InvalidCredentials | EpicAPIError::Server => {
             true
@@ -670,7 +690,8 @@ impl Catalog {
                 // Drain requests already running, but do not turn a rate limit
                 // or service outage into hundreds of single-item requests.
                 Ok(Some(Err(error))) if catalog_unavailable(&error) => available = false,
-                _ => {}
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => available = false,
             }
         }
         available
@@ -747,29 +768,42 @@ impl Catalog {
         // namespace must not delay every subsequent batch of 32 games.
         let missing = self.missing(&assets);
         if !missing.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_secs(22), async {
+            let bulk_result = tokio::time::timeout(Duration::from_secs(22), async {
                 let bulk = missing
                     .chunks(BULK_SIZE)
                     .map(|batch| request_items(api.clone(), batch.to_vec(), true));
                 let available = self.fetch(bulk).await;
-                let missing = self.missing(&assets);
                 // Before falling back to slow per-item queries, only publish
                 // games classified by this login's live bulk replies. No
                 // cached title, add-on or other artifact can qualify here.
                 if self.last.is_none() && !self.items.is_empty() {
                     let initial = self.merge(data.clone(), &assets);
                     if !initial.data.games.is_empty() {
-                        let _ = tx.try_send(Response::Initial(initial.data));
+                        let _ = tx.try_send(Response::Initial(initial.data.clone()));
+                    }
+                    // Keep the fast first display even when the profile request
+                    // is still pending. A complete inventory needs no second merge.
+                    if !initial.partial {
+                        return Some(initial);
                     }
                 }
                 if available {
-                    let remaining = missing
+                    let remaining: Vec<_> = missing
+                        .iter()
+                        .filter(|key| !self.items.contains_key(*key))
+                        .cloned()
+                        .collect();
+                    let requests = remaining
                         .into_iter()
                         .map(|key| request_items(api.clone(), vec![key], false));
-                    self.fetch(remaining).await;
+                    self.fetch(requests).await;
                 }
+                None
             })
             .await;
+            if let Ok(Some(update)) = bulk_result {
+                return Ok(update);
+            }
             if self.last.is_none() && missing.iter().any(|key| !self.items.contains_key(key)) {
                 // A first partial response after restart may reuse display fields
                 // only for this owner's freshly confirmed, exact asset keys.
@@ -788,6 +822,11 @@ impl Catalog {
 
 fn expired(expiry: Option<chrono::DateTime<chrono::Utc>>) -> bool {
     expiry.is_some_and(|at| at <= chrono::Utc::now())
+}
+
+fn needs_play_renewal(expiry: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    let margin = chrono::Duration::seconds(PLAY_RENEWAL_MARGIN_SECS as i64);
+    expiry.is_some_and(|exp| exp <= chrono::Utc::now() + margin)
 }
 
 fn renewal_delay(user: &UserData, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
@@ -991,8 +1030,12 @@ async fn worker(
                     return false;
                 }
                 let delay = next.saturating_duration_since(Instant::now());
-                if let Ok(None) = timeout(delay, rx.recv()).await {
-                    return false;
+                match timeout(delay, rx.recv()).await {
+                    Ok(None) => return false,
+                    // A Play request may wake a short grant before refresh_at.
+                    // Renew once instead of fetching the expiring inventory twice.
+                    Ok(Some(())) if needs_play_renewal(expiry) => return true,
+                    _ => {}
                 }
             }
         };
@@ -1700,6 +1743,22 @@ mod tests {
     }
 
     #[test]
+    fn play_wakeup_renews_a_short_grant_before_its_regular_timer() {
+        let (mut owner, mut rx) = Epic::test_play_owner(11, "ns:base:live", false);
+        for (seconds, renew) in [(3600, false), (60, true)] {
+            owner.test_play_login(seconds);
+            owner.test_play_catalog("ns:base:live");
+            let user = owner.session.as_ref().unwrap().user_details();
+            assert!(
+                super::renewal_delay(&user, chrono::Utc::now()).unwrap() > super::Duration::ZERO
+            );
+            assert_eq!(owner.renewal_pending(user.expires_at), Ok(renew));
+            assert_eq!(rx.try_recv().is_ok(), renew);
+            assert_eq!(super::needs_play_renewal(user.expires_at), renew);
+        }
+    }
+
+    #[test]
     fn epic_login_retries_gateway_failures_but_not_rejected_credentials() {
         use super::{transient_login_error, EpicAPIError};
         for (code, transient) in [
@@ -2159,7 +2218,13 @@ mod tests {
     #[test]
     fn catalog_backoff_distinguishes_item_failures_from_service_outages() {
         use super::{catalog_unavailable, EpicAPIError};
-        for (code, unavailable) in [("401", true), ("404", false), ("429", true), ("503", true)] {
+        for (code, unavailable) in [
+            ("401", true),
+            ("404", false),
+            ("408", true),
+            ("429", true),
+            ("503", true),
+        ] {
             let error = EpicAPIError::HttpError {
                 status: code.parse().unwrap(),
                 body: String::new(),
@@ -2169,6 +2234,58 @@ mod tests {
         assert!(!catalog_unavailable(&EpicAPIError::DeserializationError(
             String::new()
         )));
+    }
+
+    #[test]
+    fn catalog_excludes_marketplace_and_rejects_non_addressable_asset_keys() {
+        use super::{normalize_assets, EpicAsset};
+        let asset = |ns: &str, id: &str, app: &str| EpicAsset {
+            namespace: ns.into(),
+            catalog_item_id: id.into(),
+            app_name: app.into(),
+            ..Default::default()
+        };
+        let mut assets = vec![
+            asset("ue", "tool", "Plugin"),
+            asset("fn", "base", "UE_Game"),
+            asset("ns", "base", "Game With Spaces"),
+        ];
+        for part in [
+            "", " ", ".", "..", "a:b", "a/b", "a\\b", "a?", "a#1", "%20", "a\0",
+        ] {
+            assets.push(asset(part, "base", "live"));
+            assets.push(asset("ns", part, "live"));
+            assets.push(asset("ns", "base", part));
+        }
+        normalize_assets(&mut assets);
+        assert_eq!(
+            assets.iter().map(super::app_key).collect::<Vec<_>>(),
+            ["fn:base:UE_Game", "ns:base:Game With Spaces"]
+        );
+    }
+
+    #[test]
+    fn nested_add_on_categories_stay_owned_without_becoming_games() {
+        use super::{listing, AssetInfo, Listing};
+        use egs_api::api::types::asset_info::Category;
+        let classify = |path: &str| {
+            listing(&AssetInfo {
+                title: Some("Pack".into()),
+                categories: Some(vec![Category { path: path.into() }]),
+                ..Default::default()
+            })
+        };
+        for path in [
+            "addons/consumable",
+            "AddOns/VirtualCurrency",
+            "mods/pack",
+            "dlc",
+        ] {
+            assert!(matches!(classify(path), Some(Listing::Other)), "{path}");
+        }
+        for path in ["games/edition", "addonsgame", "games/addons"] {
+            assert!(matches!(classify(path), Some(Listing::Game(_))), "{path}");
+        }
     }
 
     #[test]
@@ -2274,6 +2391,10 @@ mod tests {
             Some(code)
         );
         assert_eq!(auth_code(&format!(r#"{{"access_token":"{code}"}}"#)), None);
+        assert!(auth_code(&format!(
+            r#"{{"authorizationCode":"{code}","authorizationCode":"{code}"}}"#
+        ))
+        .is_none());
         assert!(auth_code("https://www.epicgames.com").is_none());
     }
 }

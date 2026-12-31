@@ -28,6 +28,7 @@ use epic::Choice;
 pub(crate) use epic::Components;
 mod folders;
 mod grants;
+mod move_files;
 pub(crate) mod language;
 pub(crate) mod options;
 pub(crate) mod play;
@@ -461,7 +462,9 @@ pub struct Queue {
     unverified: std::collections::HashSet<Target>,
     restored: std::collections::HashSet<u64>,
     running: bool,
+    resume_after: Option<Target>,
     external: Vec<Target>,
+    failure: Option<(Target, String)>,
     pub(crate) steam_component_active: bool,
     updates: Vec<Transfer>,
     known: Vec<Target>,
@@ -486,12 +489,13 @@ struct Job {
     // Explicit, in-memory permission for this download during the current game.
     // Never serialized into a receipt or inherited by another job.
     play_during_session: bool,
+    move_files: move_files::MoveFiles,
     background: Option<automatic::Offer>,
 }
 impl Job {
     fn allow_manual_resume(&mut self, hold: schedule::Hold) {
         let install = self.operation == Operation::Install;
-        self.play_during_session = install && hold.playing;
+        self.play_during_session = install && hold.playing.is_some();
         self.run_now = install && hold.outside;
     }
 
@@ -501,15 +505,19 @@ impl Job {
     }
 
     fn cleanup_cancelled_download(&self) {
-        // Storage jobs do not own an interrupted download at the source.
-        if self.operation == Operation::Install {
-            cleanup_cancelled_stage(&self.row.target, &self.dir, true);
+        match &self.operation {
+            Operation::Install => cleanup_cancelled_stage(&self.row.target, &self.dir, true),
+            Operation::Move { root, .. } => {
+                let _ = self.move_files.cleanup(&registry(), root, &self.row.target);
+            }
+            Operation::Remove { .. } => {}
         }
     }
 }
 
 struct Progress {
     grants: std::sync::Mutex<grants::Grants>,
+    move_files: move_files::MoveFiles,
     stop: Arc<AtomicBool>,
     total: AtomicU64,
     done: AtomicU64,
@@ -715,11 +723,76 @@ impl Queue {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
         });
     }
     pub fn contains(&self, target: &Target) -> bool {
         self.jobs.iter().any(|j| j.row.matches(target))
+    }
+
+    fn external_writer(&self, target: &Target) -> bool {
+        self.external
+            .iter()
+            .any(|t| Transfer::matches_target(t, target))
+    }
+
+    fn clear_failure(&mut self, target: &Target, notice: &mut String) {
+        if self
+            .failure
+            .take_if(|(t, _)| t == target)
+            .is_some_and(|(_, text)| text == *notice)
+        {
+            notice.clear();
+        }
+    }
+
+    fn interrupted(
+        &mut self,
+        mut job: Job,
+        meter: &Progress,
+        message: &'static str,
+        notice: &mut String,
+    ) {
+        // A stop request can race with a failed preflight. Only an
+        // acknowledged pause is eligible for an automatic restart.
+        let resume = job.resume && message == STOP;
+        job.row.total = meter.total.load(Ordering::Relaxed);
+        job.row.done = meter.done.load(Ordering::Relaxed).min(job.row.total);
+        job.row.payload = meter.payload();
+        job.row.local_check = None;
+        job.row.staged = None;
+        job.row.speed = 0;
+        job.row.logical_speed = Some(0);
+        let saved = job.remember_pause(!resume, None);
+        job.stop = Arc::default();
+        job.resume = false;
+        if message != STOP {
+            crate::native::log(message);
+            *notice = format!("{} · {message}", job.row.title);
+            if !saved {
+                notice.push_str(". ");
+                notice.push_str(resume::SAVE_ERROR);
+            }
+            self.failure = Some((job.row.target.clone(), notice.clone()));
+        } else if !saved {
+            *notice = resume::SAVE_ERROR.into();
+        }
+        if resume {
+            job.row.phase = Phase::Queued;
+            // Moving one download to the front must not demote the
+            // interrupted game behind the rest of the original queue.
+            let slot = self
+                .resume_after
+                .take()
+                .and_then(|target| self.jobs.iter().position(|j| j.row.target == target))
+                .map_or(0, |i| i + 1);
+            self.jobs.insert(slot, job);
+        } else {
+            job.row.phase = Phase::Paused;
+            job.clear_manual_resume();
+            self.jobs.push(job);
+        }
     }
 
     // A restart or resume gets a new stop signal. A weak reference identifies
@@ -746,12 +819,10 @@ impl Queue {
             .filter(|row| row.phase != Phase::Update)
             .map(|row| row.target.clone())
             .collect();
-        if self.running {
+        if self.running && self.external_writer(&self.jobs[0].row.target) {
             let job = &mut self.jobs[0];
-            if self.external.iter().any(|t| job.row.matches(t)) {
-                job.resume = false;
-                job.stop.store(true, Ordering::Release);
-            }
+            job.resume = false;
+            job.stop.store(true, Ordering::Release);
         }
         // Keep shared Steamworks writes in the external lock set and the
         // restart guard, but never project them as a game or count their size.
@@ -1430,6 +1501,7 @@ impl Launcher {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
         });
         self.popup = D::None;
@@ -1461,6 +1533,9 @@ impl Launcher {
         // Updating an installed game retains its directory. A fresh install
         // still has an empty source directory until publication completes.
         let job = &q.jobs[index];
+        if job.cancel {
+            return;
+        }
         if q.running && index == 0 {
             if q.request_stop().is_none() {
                 return;
@@ -1508,6 +1583,7 @@ impl Launcher {
         // The game can start or stop between tracker ticks and the click.
         let hold = self.hold();
         let q = &mut self.rt.installs;
+        q.clear_failure(target, &mut self.rt.transfer_msg);
         let mut saved = true;
         if q.running && index == 0 {
             q.jobs[0].cancel = cancel;
@@ -1524,6 +1600,9 @@ impl Launcher {
             removed.forget_receipt();
             self.rt.transfers.retain(|t| !t.matches(target));
         } else {
+            // End the previous play session before granting the explicit
+            // exception, even when the click beats the next tracker tick.
+            q.set_hold(hold);
             let mut j = q.jobs.remove(index);
             j.background = None; // The owner explicitly chose to resume this job.
             if let Some(r) = j.receipt.as_mut().filter(|r| r.needs_review()) {
@@ -1534,15 +1613,15 @@ impl Launcher {
             j.row.phase = Phase::Queued;
             j.resume = false;
             j.stop = Arc::default();
-            let slot = if q.running {
+            if q.running && q.jobs[0].operation == Operation::Install {
                 if q.request_stop() == Some(true) {
                     q.jobs[0].resume = true;
                 }
-                1
-            } else {
-                0
-            };
-            q.jobs.insert(slot, j);
+                if q.jobs[0].resume {
+                    q.resume_after.get_or_insert_with(|| j.row.target.clone());
+                }
+            }
+            q.jobs.insert(usize::from(q.running), j);
         }
         if !saved {
             self.rt.transfer_msg = resume::SAVE_ERROR.into();
@@ -1550,15 +1629,30 @@ impl Launcher {
         self.publish_jobs(cx);
         self.run_queue(cx);
     }
-    fn playing_pause(&self) -> bool {
-        self.rt.prefs.pause_while_playing
-            && (!self.rt.playing.is_empty()
-                || !self.rt.external_games.is_empty()
-                || self.rt.steam_game != 0)
+    fn play_session(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let rt = &self.rt;
+        if !rt.prefs.pause_while_playing
+            || (rt.playing.is_empty() && rt.external_games.is_empty() && rt.steam_game == 0)
+        {
+            return None;
+        }
+        // Steam can switch directly from one AppID to another between ticks.
+        // Track the active set without scanning the entire library. A managed
+        // game can also appear in Steam after its launcher hands off.
+        let mut stamp = std::hash::DefaultHasher::new();
+        if rt.playing.is_empty() {
+            rt.steam_game.hash(&mut stamp);
+        }
+        rt.activity_generation.hash(&mut stamp);
+        for uid in &rt.playing {
+            uid.hash(&mut stamp);
+        }
+        Some(stamp.finish())
     }
     fn hold(&self) -> schedule::Hold {
         schedule::Hold {
-            playing: self.playing_pause(),
+            playing: self.play_session(),
             outside: self.rt.prefs.schedule.outside(),
         }
     }
@@ -1567,12 +1661,14 @@ impl Launcher {
             return;
         }
         self.restore_downloads(cx);
-        let queue = &self.rt.installs;
-        // A restored tray window may have a job which just stopped for exit.
-        if queue.hold != self.hold() || queue.next_job().is_some() {
-            self.run_queue(cx);
-            self.publish_jobs(cx);
+        let hold = self.hold();
+        let queue = &mut self.rt.installs;
+        if queue.hold != hold {
+            queue.set_hold(hold);
+            cx.notify();
         }
+        // A restored tray window may have a job which just stopped for exit.
+        self.start_next_job(cx);
         self.queue_background_update(cx);
     }
     fn take_next_job(&mut self, cx: &mut Cx) -> Option<Job> {
@@ -1622,6 +1718,10 @@ impl Launcher {
         }
         let hold = self.hold();
         self.rt.installs.set_hold(hold);
+        self.start_next_job(cx);
+    }
+
+    fn start_next_job(&mut self, cx: &mut Cx) {
         let Some(mut j) = self.take_next_job(cx) else {
             return;
         };
@@ -1648,10 +1748,11 @@ impl Launcher {
         let dir = j.dir.clone();
         let target = j.row.target.clone();
         let title = j.row.title.clone();
-        let external = q.external.iter().any(|t| j.row.matches(t));
+        let external = q.external_writer(&target);
         let language = self.rt.prefs.depot_preference(&target);
         let progress = Arc::new(Progress {
             grants: Default::default(),
+            move_files: j.move_files.clone(),
             stop: j.stop.clone(),
             total: if matches!(operation, Operation::Remove { .. }) { 0 } else { j.row.total }.into(),
             done: 0.into(),
@@ -1672,6 +1773,7 @@ impl Launcher {
             )),
         });
         q.jobs.insert(0, j);
+        q.resume_after = None;
         q.running = true;
         q.activity = Sample::start(Instant::now());
         q.active_progress = Some(progress.clone());
@@ -1780,42 +1882,8 @@ impl Launcher {
                             } else if job.cancel {
                                 job.cleanup_cancelled_download();
                                 job.forget_receipt();
-                            } else if !job.cancel {
-                                job.row.total = meter.total.load(Ordering::Relaxed);
-                                job.row.done =
-                                    meter.done.load(Ordering::Relaxed).min(job.row.total);
-                                job.row.payload = meter.payload();
-                                let saved = job.remember_pause(!job.resume, None);
-                                job.row.phase = if job.resume {
-                                    Phase::Queued
-                                } else {
-                                    Phase::Paused
-                                };
-                                job.stop = Arc::default();
-                                job.resume = false;
-                                job.row.speed = 0;
-                                job.row.logical_speed = Some(0);
-                                let title = &job.row.title;
-                                let message = result.unwrap_err();
-                                if message != STOP {
-                                    crate::native::log(message);
-                                    app.rt.transfer_msg = if saved {
-                                        format!("{title} · {message}")
-                                    } else {
-                                        format!("{title} · {message}. {}", resume::SAVE_ERROR)
-                                    };
-                                } else if !saved {
-                                    app.rt.transfer_msg = resume::SAVE_ERROR.into();
-                                }
-                                if job.row.phase == Phase::Paused {
-                                    job.clear_manual_resume();
-                                }
-                                let q = &mut app.rt.installs;
-                                if q.hold.blocks(&job) && job.row.phase == Phase::Queued {
-                                    q.jobs.insert(0, job);
-                                } else {
-                                    q.jobs.push(job);
-                                }
+                            } else if let Err(message) = result {
+                                q.interrupted(job, &meter, message, &mut app.rt.transfer_msg);
                             }
                             app.publish_jobs(cx);
                             app.run_queue(cx);
@@ -1848,6 +1916,7 @@ mod tests {
     pub(super) fn progress() -> Arc<Progress> {
         Arc::new(Progress {
             grants: Default::default(),
+            move_files: Default::default(),
             stop: Arc::default(),
             done: 0.into(),
             download_bytes: Default::default(),
@@ -2093,6 +2162,7 @@ mod tests {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
         };
         let mut q = Queue {
@@ -2154,6 +2224,7 @@ mod tests {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
         });
         q.overlay(&mut vec![]);
@@ -2449,7 +2520,7 @@ impl Launcher {
                 imports.retain(|import| {
                     let r = &import.record;
                     !app.rt.installs.contains(&r.target)
-                        && !app.rt.installs.external.contains(&r.target)
+                        && !app.rt.installs.external_writer(&r.target)
                         && app.rt.update_owner(&r.target) == Some(import.owner)
                         && app.games.iter().any(|g| {
                             app.public_game(g)

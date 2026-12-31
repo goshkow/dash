@@ -72,11 +72,6 @@ impl Shelf {
     }
 }
 
-fn app_id(v: &Value) -> Option<u32> {
-    let id = u32::try_from(v["appid"].as_u64()?).ok()?;
-    (!matches!(id, 0 | u32::MAX)).then_some(id)
-}
-
 fn most_played(data: &Value) -> Vec<u32> {
     let mut entries: Vec<_> = data["response"]["ranks"]
         .as_array()
@@ -216,7 +211,7 @@ fn offer(
         || v["is_demo"] == true
         || v["is_playtest"] == true
         || name.is_empty()
-        || hardware(name)
+        || hardware(v)
         || v["content_descriptorids"]
             .as_array()
             .into_iter()

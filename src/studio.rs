@@ -26,6 +26,7 @@ pub enum GameAction {
     Client,
     Properties(Option<crate::install::play::Scope>),
     Remove(u64),
+    RemoveChecked(u64),
     Group(usize),
     Create,
 }

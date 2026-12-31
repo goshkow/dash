@@ -439,6 +439,11 @@ impl Launcher {
         let mut management = Vec::new();
         let mut folders = Vec::new();
         let mut versions = Vec::new();
+        let mut destinations = std::collections::BTreeMap::new();
+        let removal = match self.popup {
+            D::Remove(i, key) => Some(self.removal_prompt(i, key)),
+            _ => None,
+        };
         let cancel = self.cancel_prompt();
         let (title, height) = match self.popup {
             D::Choose(i, _) => {
@@ -458,7 +463,10 @@ impl Launcher {
             D::Context(i) => return self.context_menu(i, w, h, cx),
             D::Filters => ("Фильтры библиотеки", 409.),
             D::Hidden => ("Скрытые игры", (h - 64.).min(520.)),
-            D::Remove(..) => ("Удаление игры", 294.),
+            D::Remove(..) => {
+                let checked = removal.as_ref().is_some_and(|p| p.checked.is_some());
+                ("Удаление игры", if checked { 350. } else { 294. })
+            }
             D::Profile => ("Мой профиль", 411.),
             D::Add => ("Добавить игру", if self.demo { 436. } else { 492. }),
             D::Social(view) => return self.social_popup(view, w, h, cx),
@@ -542,14 +550,23 @@ impl Launcher {
             ),
             D::Prices(_) => ("Выберите магазин", 341.),
             D::CancelDownload => (cancel.title, 268.),
-            D::InstallDisk(i) => (
-                if self.games[i].installed() {
-                    "Куда перенести игру?"
-                } else {
-                    "Куда установить игру?"
-                },
-                198. + (self.destinations(i).len() as f32 * 76.).min((h - 270.).max(76.)),
-            ),
+            D::InstallDisk(i) => {
+                let Some(game) = self.games.get(i) else {
+                    return div();
+                };
+                // Use the same drive snapshot for sizing and drawing. The
+                // command rechecks the chosen folder before starting work.
+                destinations = self.destinations(i);
+                let rows = destinations.len().max(1) as f32;
+                (
+                    if game.installed() {
+                        "Куда перенести игру?"
+                    } else {
+                        "Куда установить игру?"
+                    },
+                    198. + (rows * 76.).min((h - 270.).max(76.)),
+                )
+            }
             D::Sources(i) => {
                 let base = if self.language_scope(i).is_some() {
                     344.
@@ -793,7 +810,12 @@ impl Launcher {
                     ))
             }
             D::Components(i) => self.components_panel(d, i, height, cx),
+            D::InstallDisk(_) if destinations.is_empty() => d
+                .child(line(90., "Нет доступных папок на дисках."))
+                .child(line(120., "Проверьте папки в настройках загрузок."))
+                .child(primary(height - 76., "Закрыть", A::Dismiss, cx)),
             D::InstallDisk(i) => {
+                let key = self.menu_key(i);
                 let mut list = div()
                     .id("dash-folders")
                     .absolute()
@@ -802,7 +824,7 @@ impl Launcher {
                     .w(px(INNER))
                     .h(px(height - 198.))
                     .overflow_y_scroll();
-                for (&disk, (path, free)) in &self.destinations(i) {
+                for (&disk, (path, free)) in &destinations {
                     let row = div()
                         .relative()
                         .w(px(INNER))
@@ -844,7 +866,7 @@ impl Launcher {
                         .child(glyph(INNER - 30., 34., "right", 16., SOFT));
                     list = list.child(
                         click(
-                            format!("dash-drive-{disk}"),
+                            format!("dash-drive-{key}-{disk}-{}", path.display()),
                             row,
                             A::Ui(Cmd::InstallDisk(i, disk)),
                             cx,
@@ -879,7 +901,7 @@ impl Launcher {
                     .w(px(INNER))
                     .h(px(height - 166.))
                     .overflow_y_scroll();
-                for (j, (store, scope)) in versions.into_iter().enumerate() {
+                for (store, scope) in versions {
                     let source = &game.sources[scope.source];
                     let task = install && self.rt.transfers.iter().any(|t| t.matches(&source.target));
                     let detail = match self.installed_source_access(source) {
@@ -918,8 +940,11 @@ impl Launcher {
                         label(right, 24., INNER - right - 16., detail, 14., REG, SOFT)
                             .text_align(TextAlign::Right),
                     );
+                    let Some(key) = self.game_copy_key(i, scope.source) else {
+                        continue;
+                    };
                     let button = bound_click(
-                        format!("choose-{j}-{task}"),
+                        format!("choose-{key}-{}-{install}-{task}-{detail}", scope.source),
                         button,
                         action,
                         cx,
@@ -1086,11 +1111,12 @@ impl Launcher {
                         detail
                     };
                     let scope = self.play_scope(i, n);
+                    let key = self.game_copy_key(i, n);
                     let parts = self.can_change_components(i, n);
                     let right = if scope.is_some() { INNER - 136. } else { INNER };
                     let width = if parts { right - 126. } else { right };
                     let source_button = click(
-                        format!("src{n}"),
+                        format!("src{n}-{key:?}"),
                         rect(0., 0., width, 47.)
                             .rounded(px(10.))
                             .bg(rgb(PANEL))
@@ -1117,7 +1143,7 @@ impl Launcher {
                             .child(source_button)
                             .when(parts, |d| {
                                 d.child(btn(
-                                    format!("source-components{n}"),
+                                    format!("source-components{n}-{key:?}"),
                                     width + 6.,
                                     0.,
                                     120.,
@@ -1130,7 +1156,7 @@ impl Launcher {
                             })
                             .when_some(scope, |d, scope| {
                                 d.child(btn(
-                                    format!("play-settings{n}"),
+                                    format!("play-settings{n}-{key:?}"),
                                     right + 6.,
                                     0.,
                                     130.,
@@ -1367,13 +1393,26 @@ impl Launcher {
                 ))
                 .child(rows)
             }
-            D::Remove(i, key) => {
-                let prompt = self.removal_prompt(i, key);
+            D::Remove(_, key) => {
+                let Some(prompt) = removal else { return div() };
                 d = d
                     .child(label(28., 85., INNER, prompt.game, 17., MED, WHITE))
                     .child(line(112., prompt.copy))
                     .child(line(156., prompt.help[0]))
                     .child(line(181., prompt.help[1]));
+                if let Some((button, icon, action)) = prompt.checked {
+                    d = d.child(btn(
+                        format!("remove-checked-{key}"),
+                        28.,
+                        276.,
+                        INNER,
+                        46.,
+                        button,
+                        icon,
+                        action,
+                        cx,
+                    ));
+                }
                 if let Some((button, icon, action)) = prompt.next {
                     d.child(btn(
                         "keep-game", 28., 220., 150., 46., "Отмена", "back", A::Dismiss, cx,
@@ -1607,6 +1646,7 @@ impl Launcher {
             }
             D::Manage(i) => {
                 d = d.child(line(81., self.games[i].title.clone()));
+                let key = self.menu_key(i);
                 let mut list = div()
                     .id(format!("manage-game-actions-{i}"))
                     .absolute()
@@ -1615,7 +1655,7 @@ impl Launcher {
                     .w(px(INNER))
                     .h(px(height - 130.))
                     .overflow_y_scroll();
-                for (n, (text, ic, action)) in management.into_iter().enumerate() {
+                for (text, ic, action) in management {
                     let col = if ic == "bin" { 0xffaaaa } else { WHITE };
                     let hint = match action {
                         A::Ui(Cmd::Game(_, GameAction::Properties(Some(_)))) => "Параметры запуска",
@@ -1636,7 +1676,8 @@ impl Launcher {
                         );
                     list = list.child(
                         div().relative().w(px(INNER)).h(px(52.)).flex_none().child(
-                            click(format!("item{n}"), row, action, cx).hover(|s| s.bg(rgb(HOVER))),
+                            click(context::menu_row_id(key, text, action), row, action, cx)
+                                .hover(|s| s.bg(rgb(HOVER))),
                         ),
                     );
                 }
@@ -1676,8 +1717,13 @@ impl Launcher {
                             .child(glyph(INNER - 31., 29., "folder", 17., SOFT));
                         list = list.child(
                             div().relative().w(px(INNER)).h(px(65.)).flex_none().child(
-                                click(format!("folder-{n}"), row, action, cx)
-                                    .hover(|s| s.bg(rgb(HOVER))),
+                                click(
+                                    context::menu_row_id(n as u64, "folder", action),
+                                    row,
+                                    action,
+                                    cx,
+                                )
+                                .hover(|s| s.bg(rgb(HOVER))),
                             ),
                         );
                     }
@@ -1776,6 +1822,44 @@ mod source_choice_tests {
             target: Target::File(path),
             bytes: 0,
         }
+    }
+
+    #[gpui::test]
+    fn reordered_local_sources_do_not_inherit_the_previous_copy_click(cx: &mut TestAppContext) {
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+            window.focus(&a.focus, cx);
+            a.demo = true;
+            a.motion = false;
+            a.goto(P::Games);
+            a.games[0].owned = true;
+            a.games[0].sources = vec![local(r"D:\First\Play.exe"), local(r"E:\Second\Play.exe")];
+            a.rt.prefs.preferred.remove(&a.games[0].uid);
+            assert!(a.choose_game_page(A::Go(P::Game(0))));
+            a
+        });
+        ui.simulate_resize(gpui::size(px(1366.), px(768.)));
+        ui.run_until_parked();
+        let first = gpui::point(px(683.), px(386.));
+        ui.simulate_mouse_down(first, MouseButton::Left, Default::default());
+        app.update(ui, |a, cx| {
+            a.games[0].sources.swap(0, 1);
+            cx.notify();
+        });
+        ui.run_until_parked();
+        ui.simulate_mouse_up(first, MouseButton::Left, Default::default());
+        app.read_with(ui, |a, _| {
+            assert!(a.popup == D::Choose(0, false));
+            assert!(!a.rt.prefs.preferred.contains_key(&a.games[0].uid));
+        });
+        ui.simulate_click(first, Default::default());
+        app.read_with(ui, |a, _| {
+            assert!(a.page == P::Game(0));
+            assert_eq!(
+                a.rt.prefs.preferred[&a.games[0].uid],
+                local(r"E:\Second\Play.exe").target
+            );
+        });
     }
 
     #[gpui::test]

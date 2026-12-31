@@ -180,7 +180,7 @@ impl InstallHint {
             }
             manifest::parse(data)?
         } else {
-            let payload = reader::payload(data, 128 * 1024 * 1024, 22)?;
+            let payload = reader::payload(data, 128 * 1024 * 1024, manifest::LATEST_GAME_VERSION)?;
             let mut body = reader::Reader(&payload);
             let meta = manifest::binary_metadata(&mut body)?;
             // Require all remaining BuildPatch sections, without allocating
@@ -426,6 +426,9 @@ fn checked_manifest(
     .map(|(m, _, _)| m)
 }
 
+const UNSUPPORTED_MANIFEST: &str = "Эта версия манифеста Epic пока не поддерживается";
+const WRONG_BUILD: &str = "Манифест Epic Games не соответствует заявленной версии игры";
+
 fn checked_selected_manifest(
     data: &[u8],
     name: &str,
@@ -436,18 +439,20 @@ fn checked_selected_manifest(
     if asset.app_name != name || data.len() > MAX_MANIFEST || !digest_matches(data, &asset.hash) {
         return Ok(None);
     }
+    // Every mirror of this asset is pinned to the same bytes. Once those
+    // bytes match, another copy cannot make an unsupported layout readable.
     let Some((mut m, selected, components)) = mode.read(data, name, &asset.hash)? else {
-        return Ok(None);
+        return Err(UNSUPPORTED_MANIFEST);
     };
     if !asset.build_version.trim().is_empty() && asset.build_version != m.build_version_string {
-        return Ok(None);
+        return Err(WRONG_BUILD);
     }
     // Publishers can use an internal name or GUID in BuildPatch. Only trust
     // that alias when the authenticated asset pins both these exact bytes
     // and this version. Launch with the catalog artifact, as Epic expects.
     if m.app_name_string != name {
         if m.app_name_string.trim().is_empty() || asset.build_version.trim().is_empty() {
-            return Ok(None);
+            return Err(WRONG_BUILD);
         }
         name.clone_into(&mut m.app_name_string);
     }
@@ -493,18 +498,20 @@ async fn game_manifest(
     load_manifest(meta, app, owner.as_deref(), mode, launch::install_manifest).await
 }
 
+// egs-api interpolates these values directly into path segments.
+pub(crate) fn valid_asset_part(s: &str) -> bool {
+    !s.trim().is_empty()
+        && !matches!(s, "." | "..")
+        && !s.contains([':', '/', '\\', '?', '#', '%'])
+        && !s.chars().any(char::is_control)
+}
+
 fn asset_identity(app: &str) -> Result<(&str, &str, &str)> {
     let mut parts = app.splitn(3, ':');
     let (Some(ns), Some(id), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(PATH_ERROR);
     };
-    // egs-api interpolates these values directly into path segments.
-    if [ns, id, name].iter().any(|s| {
-        s.trim().is_empty()
-            || matches!(*s, "." | "..")
-            || s.contains([':', '/', '\\', '?', '#', '%'])
-            || s.chars().any(char::is_control)
-    }) {
+    if ![ns, id, name].into_iter().all(valid_asset_part) {
         return Err(PATH_ERROR);
     }
     Ok((ns, id, name))
@@ -531,6 +538,27 @@ async fn request_assets(api: &mut EpicGames, (ns, id, name): (&str, &str, &str))
     .await
 }
 
+fn manifest_urls(element: &Element) -> Vec<url::Url> {
+    let mut urls = Vec::new();
+    if usable_digest(Some(&element.hash)).is_none()
+        || !element.hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return urls;
+    }
+    for mirror in &element.manifests {
+        let Some(mut url) = source_url(mirror.uri.clone()) else {
+            continue;
+        };
+        for param in &mirror.query_params {
+            url.query_pairs_mut().append_pair(&param.name, &param.value);
+        }
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
 async fn load_manifest(
     meta: AssetManifest,
     app: &str,
@@ -539,92 +567,109 @@ async fn load_manifest(
     cached: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Download> {
     let name = app.rsplit_once(':').ok_or(PATH_ERROR)?.1;
+    let mut error = "Не удалось загрузить и проверить список файлов Epic Games";
+    for element in meta.elements.into_iter().filter(|e| e.app_name == name) {
+        let urls = manifest_urls(&element);
+        if urls.is_empty() {
+            continue;
+        }
+        // The picker already pinned the exact build. A newer manifest
+        // cannot be applied to that choice, even if its download succeeds.
+        if let Err(e) = mode.check_hash(&element.hash) {
+            error = e;
+            continue;
+        }
+        let cache_key = pending::key(owner, app, &element);
+        match load_element(&element, &urls, cache_key.as_deref(), mode, &cached).await {
+            Ok(Some(download)) => return Ok(download),
+            Ok(None) => {}
+            Err(e @ (UNSUPPORTED_MANIFEST | WRONG_BUILD)) => error = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error)
+}
+
+async fn load_element(
+    element: &Element,
+    urls: &[url::Url],
+    cache_key: Option<&str>,
+    mode: selection::Mode<'_>,
+    cached: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Option<Download>> {
     // Never pass account headers to the CDN. Stop at the first matching,
     // verified mirror instead of downloading every replica of the manifest.
     let client = cdn_client()?;
-    for element in meta.elements.into_iter().filter(|e| e.app_name == name) {
-        let mut urls = Vec::new();
-        for mirror in element.manifests.iter() {
-            let Some(mut url) = source_url(mirror.uri.clone()) else {
-                continue;
+    let mut local = cache_key;
+    for url in urls {
+        // Look up only after retrieving fresh authorization and mirrors.
+        // A hit still passes the identical digest, entry and plan checks.
+        let parse = |raw: Vec<u8>, from_disk: bool| -> Result<Option<Download>> {
+            let Some((manifest, selected, components)) =
+                checked_selected_manifest(&raw, &element.app_name, element, url.clone(), mode)?
+            else {
+                return Ok(None);
             };
-            for param in &mirror.query_params {
-                url.query_pairs_mut().append_pair(&param.name, &param.value);
+            let mirrors = Arc::new(mirrors::Mirrors::new(url, urls)?);
+            if let Some(key) = cache_key {
+                if components.is_some() {
+                    pending::store(key.to_owned(), raw);
+                } else if !from_disk {
+                    launch::remember(key, &manifest, raw);
+                }
             }
-            urls.push(url);
+            Ok(Some(Download {
+                manifest,
+                selected,
+                components,
+                mirrors,
+                client: client.clone(),
+            }))
+        };
+        if let Some(key) = local.take() {
+            if matches!(
+                mode,
+                selection::Mode::Confirmed(_) | selection::Mode::Imported(_, _)
+            ) {
+                if let Some(raw) = pending::take(key) {
+                    if let Some(download) = parse(raw, false)? {
+                        return Ok(Some(download));
+                    }
+                }
+            }
+            if let Some(raw) = cached(key) {
+                if let Some(download) = parse(raw, true)? {
+                    return Ok(Some(download));
+                }
+            }
         }
-        let cache_key = pending::key(owner, app, &element);
-        let mut local = cache_key.as_deref();
-        for url in &urls {
-            // Look up only after retrieving fresh authorization and mirrors.
-            // A hit still passes the identical digest, entry and plan checks.
-            let parse = |raw: Vec<u8>, from_disk: bool| -> Result<Option<Download>> {
-                let Some((manifest, selected, components)) =
-                    checked_selected_manifest(&raw, name, &element, url.clone(), mode)?
-                else {
-                    return Ok(None);
-                };
-                let mirrors = Arc::new(mirrors::Mirrors::new(url, &urls)?);
-                if let Some(key) = &cache_key {
-                    if components.is_some() {
-                        pending::store(key.clone(), raw);
-                    } else if !from_disk {
-                        launch::remember(key, &manifest, raw);
-                    }
+        let Ok(mut response) = client.get(url.clone()).timeout(CDN_TIMEOUT).send().await else {
+            continue;
+        };
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|s| s > MAX_MANIFEST as u64)
+        {
+            continue;
+        }
+        let mut buf = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(data)) if buf.len() + data.len() <= MAX_MANIFEST => {
+                    buf.extend_from_slice(&data)
                 }
-                Ok(Some(Download {
-                    manifest,
-                    selected,
-                    components,
-                    mirrors,
-                    client: client.clone(),
-                }))
-            };
-            if let Some(key) = local.take() {
-                if matches!(
-                    mode,
-                    selection::Mode::Confirmed(_) | selection::Mode::Imported(_, _)
-                ) {
-                    if let Some(raw) = pending::take(key) {
-                        if let Some(download) = parse(raw, false)? {
-                            return Ok(download);
-                        }
+                Ok(None) => {
+                    if let Some(download) = parse(buf, false)? {
+                        return Ok(Some(download));
                     }
+                    break;
                 }
-                if let Some(raw) = cached(key) {
-                    if let Some(download) = parse(raw, true)? {
-                        return Ok(download);
-                    }
-                }
-            }
-            let Ok(mut response) = client.get(url.clone()).timeout(CDN_TIMEOUT).send().await else {
-                continue;
-            };
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|s| s > MAX_MANIFEST as u64)
-            {
-                continue;
-            }
-            let mut buf = Vec::new();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(data)) if buf.len() + data.len() <= MAX_MANIFEST => {
-                        buf.extend_from_slice(&data)
-                    }
-                    Ok(None) => {
-                        if let Some(download) = parse(buf, false)? {
-                            return Ok(download);
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
+                _ => break,
             }
         }
     }
-    Err("Не удалось загрузить и проверить список файлов Epic Games")
+    Ok(None)
 }
 
 // Keep the verified image open without write or delete sharing while the
@@ -922,7 +967,7 @@ fn checked_size(manifest: &DownloadManifest, check: impl Fn() -> Result<()>) -> 
         }
     }
     if size == 0 || manifest.b_is_file_data {
-        return Err("Эта версия манифеста Epic пока не поддерживается");
+        return Err(UNSUPPORTED_MANIFEST);
     }
     Ok(size)
 }
@@ -1424,6 +1469,90 @@ mod tests {
         ] {
             assert!(source_url(value.parse().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn manifest_requests_keep_distinct_tickets_and_require_a_usable_digest() {
+        use egs_api::api::types::asset_manifest::{Manifest, QueryParam};
+        let mirror = |scheme: &str, ticket: &str| Manifest {
+            uri: format!("{scheme}://cdn.epicgames.com/a.manifest")
+                .parse()
+                .unwrap(),
+            query_params: vec![QueryParam {
+                name: "ticket".into(),
+                value: ticket.into(),
+            }],
+        };
+        let mut asset = Element {
+            manifests: vec![
+                mirror("http", "one"),
+                mirror("https", "one"),
+                mirror("https", "two"),
+            ],
+            hash: "A".repeat(40),
+            ..Default::default()
+        };
+        let urls = manifest_urls(&asset);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].query(), Some("ticket=one"));
+        assert_eq!(urls[1].query(), Some("ticket=two"));
+        for hash in [String::new(), "0".repeat(40), "x".repeat(40)] {
+            asset.hash = hash;
+            assert!(manifest_urls(&asset).is_empty());
+        }
+    }
+
+    #[test]
+    fn stale_component_choice_stops_before_cache_or_cdn() {
+        let app = "ns:item:Fortnite";
+        let choice = Components::tiny(app, Path::new(r"D:\Games\Example"))
+            .choice()
+            .unwrap();
+        let meta = AssetManifest {
+            elements: vec![Element {
+                app_name: "Fortnite".into(),
+                hash: "2".repeat(40),
+                build_version: "v2".into(),
+                manifests: vec![egs_api::api::types::asset_manifest::Manifest {
+                    uri: "https://cdn.epicgames.com/a.manifest".parse().unwrap(),
+                    query_params: vec![],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load = load_manifest(
+            meta,
+            app,
+            Some("player"),
+            selection::Mode::Confirmed(&choice),
+            |_| panic!("a different build cannot use the picker cache"),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(matches!(rt.block_on(load), Err(CHANGED)));
+    }
+
+    #[test]
+    fn only_a_bad_copy_of_the_manifest_needs_another_mirror() {
+        let raw = b"unsupported BuildPatch layout";
+        let asset = Element {
+            app_name: "Game".into(),
+            hash: format!("{:x}", Sha1::digest(raw)),
+            ..Default::default()
+        };
+        let read = |bytes: &[u8]| {
+            checked_selected_manifest(
+                bytes,
+                "Game",
+                &asset,
+                "https://cdn.epicgames.com/a.manifest".parse().unwrap(),
+                selection::Mode::Existing(&Packages::default()),
+            )
+        };
+        assert!(matches!(read(b"truncated"), Ok(None)));
+        assert!(matches!(read(raw), Err(UNSUPPORTED_MANIFEST)));
     }
 
     #[test]

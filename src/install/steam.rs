@@ -550,10 +550,7 @@ async fn fetch_manifest(
             .filter(|f| f.flags() & 64 == 0)
             .map(|f| f.size()),
     )?;
-    if is_dlc && !manifest.files().iter().any(|f| f.flags() & (64 | 512) == 0) {
-        // Entitlement-only / empty placeholder DLC depots are valid on Steam.
-        return Ok((manifest, access));
-    }
+    // Entitlement-only / empty placeholder DLC depots are valid on Steam.
     Ok((manifest, access))
 }
 
@@ -562,22 +559,17 @@ async fn fetch_manifest(
 // single partial file. Owned DLC depots mount after the base game.
 #[derive(Default)]
 struct Mounts {
-    paths: std::collections::HashMap<String, (usize, u64, [u8; 20])>,
+    paths: std::collections::HashMap<String, usize>,
+    executables: std::collections::HashSet<std::ffi::OsString>,
     bytes: u64,
 }
 
 impl Mounts {
-    fn claim(
-        &mut self,
-        depot: usize,
-        _dlc: bool,
-        name: &str,
-        size: u64,
-        hash: [u8; 20],
-    ) -> Result<bool> {
+    fn claim(&mut self, depot: usize, name: &str, size: u64, hash: &[u8]) -> Result<bool> {
+        manifest_hash_bytes(hash, size)?;
         let rel = relative(name)?;
         let key = rel.to_string_lossy().to_lowercase();
-        if let Some((last, _, _)) = self.paths.get_mut(&key) {
+        if let Some(last) = self.paths.get_mut(&key) {
             // A single depot cannot declare the same Windows path twice,
             // including when both entries are hidden by a higher-priority depot.
             if *last == depot {
@@ -592,16 +584,33 @@ impl Mounts {
             .bytes
             .checked_add(size)
             .ok_or("Суммарный размер файлов Steam превышает допустимый предел")?;
-        self.paths.insert(key, (depot, size, hash));
+        if rel
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            self.executables
+                .insert(rel.as_os_str().to_ascii_lowercase());
+        }
+        self.paths.insert(key, depot);
         Ok(true)
+    }
+
+    // Keep launch priority independent of the order of files and depots.
+    // Use the same ASCII-only comparison as the launch and patch checks.
+    fn launch(&self, candidates: Vec<Entry>) -> Option<(Entry, PathBuf)> {
+        candidates.into_iter().find_map(|entry| {
+            let exe = entry.validate().ok()?;
+            self.executables
+                .contains(&exe.as_os_str().to_ascii_lowercase())
+                .then_some((entry, exe))
+        })
     }
 }
 
 fn mounted_files(
     items: &[&steam_cdn::DepotManifest],
-    base_count: usize,
     progress: &Progress,
-) -> Result<(u64, Vec<Vec<bool>>)> {
+) -> Result<(Mounts, Vec<Vec<bool>>)> {
     let mut mounts = Mounts::default();
     let mut selected = vec![Vec::new(); items.len()];
     // Iterate in reverse mount order (DLCs first, then base depots reversed) so
@@ -616,18 +625,12 @@ fn mounted_files(
             }
             keep.push(
                 file.flags() & 64 == 0
-                    && mounts.claim(
-                        i,
-                        i >= base_count,
-                        &file.full_path(),
-                        file.size(),
-                        manifest_hash_bytes(&file.sha_content(), file.size())?,
-                    )?,
+                    && mounts.claim(i, &file.full_path(), file.size(), &file.sha_content())?,
             );
         }
         selected[i] = keep;
     }
-    Ok((mounts.bytes, selected))
+    Ok((mounts, selected))
 }
 
 // A failed verification can leave a newly written, byte-identical index
@@ -641,6 +644,20 @@ fn published_index_time(
     (indexed > std::time::UNIX_EPOCH
         && indexed <= committed
         && committed <= std::time::SystemTime::now()).then_some(committed)
+}
+
+// On the first patch of an imported game only Steam's old manifest knows
+// the previous filenames. Both inventories supply hints, never trusted bytes.
+fn previous_paths<'a>(
+    previous: Option<&'a Inventory>,
+    imported: Option<&'a baseline::Baseline>,
+) -> std::collections::HashMap<(u64, &'a str), &'a Path> {
+    previous
+        .into_iter()
+        .flatten()
+        .map(|(rel, (size, hash))| ((*size, hash.as_str()), rel.as_path()))
+        .chain(imported.into_iter().flat_map(baseline::Baseline::paths))
+        .collect()
 }
 
 pub(super) async fn download(
@@ -693,36 +710,19 @@ pub(super) async fn download(
     })
     .await?;
     let client = Arc::into_inner(client).ok_or(CONTENT)?;
-    let (total, selected) = mounted_files(
+    let (mounts, selected) = mounted_files(
         &items
             .iter()
             .map(|(manifest, _)| manifest)
             .collect::<Vec<_>>(),
-        base_count,
         progress,
     )?;
+    let total = mounts.bytes;
     if total == 0 {
         return Err("Steam вернул пустой набор файлов для установки");
     }
-    let entry = candidates
-        .into_iter()
-        .find(|entry| {
-            let Ok(exe) = entry.validate() else {
-                return false;
-            };
-            items
-                .iter()
-                .zip(&selected)
-                .any(|((manifest, _), keep)| {
-                    manifest.files().iter().zip(keep).any(|(file, include)| {
-                        *include
-                            && relative(&file.full_path()).is_ok_and(|path| {
-                                path.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
-                            })
-                    })
-                })
-        })
-        .ok_or(NO_ENTRY)?;
+    let (entry, launch_path) = mounts.launch(candidates).ok_or(NO_ENTRY)?;
+    drop(mounts);
     progress.total.store(total, Ordering::Relaxed);
     *progress.local_check.lock().unwrap() = None;
     // Attach after manifest lookup. Only content traffic belongs in the
@@ -732,7 +732,6 @@ pub(super) async fn download(
     let previous = installed.as_ref().and_then(|r| storage::read_index(r).ok());
     // Keep an explicit verification a full read, including after a pause.
     // The metadata path applies only when advancing to a newer Steam build.
-    let launch_path = entry.validate()?;
     let patch = installed.as_ref().filter(|old| {
         !job.verify_files && plan.build.parse::<u64>().ok()
             .zip(old.version.parse::<u64>().ok())
@@ -825,11 +824,11 @@ pub(super) async fn download(
     }
     // Reserve all growth before writing the first local range. A renamed
     // file may still exist under an old, validated inventory path.
-    let old_paths = previous
-        .iter()
-        .flat_map(|files| files.iter())
-        .map(|(rel, (size, hash))| ((*size, hash.as_str()), rel))
-        .collect::<std::collections::HashMap<_, _>>();
+    let old_paths = if changed.is_empty() {
+        Default::default()
+    } else {
+        previous_paths(previous.as_ref(), imported.as_ref())
+    };
     requests.begin_matching(changed.iter().map(|(_, _, size, _)| *size).sum(), progress);
     for (rel, hash, size, parts) in changed {
         progress.check()?;
@@ -841,9 +840,7 @@ pub(super) async fn download(
         let source = delta::prior(
             &job.dir,
             &rel,
-            old_paths
-                .get(&(size, hash.as_str()))
-                .map(|path| path.as_path()),
+            old_paths.get(&(size, hash.as_str())).copied(),
             old_layouts.get(original).or_else(|| imported.as_ref()?.layout(&rel_key)),
         )?;
         delta::plan_file(
@@ -1058,7 +1055,7 @@ mod tests {
     #[test]
     fn one_manifest_cannot_write_the_same_partial_twice() {
         let mut mounts = Mounts::default();
-        let mut claim = |name| mounts.claim(0, false, name, 5, [1; 20]);
+        let mut claim = |name| mounts.claim(0, name, 5, &[1; 20]);
         assert!(claim("Bin/Game.dat").unwrap());
         assert_eq!(claim("bin\\GAME.dat"), Err(super::DUPLICATE_PATH));
         assert!(claim("Bin/./Game.dat").is_err());
@@ -1067,20 +1064,50 @@ mod tests {
     }
 
     #[test]
+    fn launch_priority_uses_only_winning_executables_and_valid_options() {
+        let mut mounts = Mounts::default();
+        assert!(mounts.claim(1, "other.exe", 1, &[1; 20]).unwrap());
+        assert!(mounts.claim(1, "Bin/Game.EXE", 5, &[2; 20]).unwrap());
+        assert!(!mounts.claim(0, "BIN/game.exe", 7, &[3; 20]).unwrap());
+        assert_eq!(
+            mounts.claim(0, "other.exe", 7, &[3; 19]),
+            Err(super::INVALID_FILE_HASH)
+        );
+        let entry = |exe: &str| Entry {
+            exe: exe.to_owned(),
+            args: String::new(),
+            working: String::new(),
+        };
+        let mut invalid = entry("other.exe");
+        invalid.args = "\n".to_owned();
+        let (chosen, path) = mounts
+            .launch(vec![
+                entry("missing.exe"),
+                invalid,
+                entry("bin/game.exe"),
+                entry("other.exe"),
+            ])
+            .unwrap();
+        assert_eq!(chosen.exe, "bin/game.exe");
+        assert_eq!(path, std::path::Path::new(r"bin\game.exe"));
+        assert_eq!(mounts.bytes, 6);
+    }
+
+    #[test]
     fn overlapping_base_files_only_count_and_download_the_last_version() {
         let mut m = Mounts::default();
         // Later base claims first. The DLC repeats the winning file.
-        assert!(m.claim(1, false, "Data/patch.dat", 12, [2; 20]).unwrap());
-        assert!(!m.claim(0, false, "data\\PATCH.dat", 18, [1; 20]).unwrap());
-        assert!(m.claim(0, false, "common.dat", 40, [9; 20]).unwrap());
-        assert!(!m.claim(2, true, "DATA/Patch.dat", 12, [2; 20]).unwrap());
+        assert!(m.claim(1, "Data/patch.dat", 12, &[2; 20]).unwrap());
+        assert!(!m.claim(0, "data\\PATCH.dat", 18, &[1; 20]).unwrap());
+        assert!(m.claim(0, "common.dat", 40, &[9; 20]).unwrap());
+        assert!(!m.claim(2, "DATA/Patch.dat", 12, &[2; 20]).unwrap());
         assert_eq!(m.bytes, 52);
         assert_eq!(
-            m.claim(2, true, "Data/patch.dat", 12, [2; 20]),
+            m.claim(2, "Data/patch.dat", 12, &[2; 20]),
             Err(super::DUPLICATE_PATH)
         );
-        assert!(!m.claim(3, true, "Data/patch.dat", 18, [1; 20]).unwrap());
-        assert!(m.claim(3, true, "other.dat", u64::MAX, [3; 20]).is_err());
+        assert!(!m.claim(3, "Data/patch.dat", 18, &[1; 20]).unwrap());
+        assert!(m.claim(3, "other.dat", u64::MAX, &[3; 20]).is_err());
         assert_eq!(m.bytes, 52);
     }
 
@@ -1299,14 +1326,14 @@ mod tests {
     fn dlc_files_override_base_game_files_in_reverse_mount_order() {
         let mut m = Mounts::default();
         // Reverse mount order: DLC (depot 2) claims first, base (depot 0) skips.
-        assert!(m.claim(2, true, "bin/game.exe", 10, [2; 20]).unwrap());
-        assert!(!m.claim(0, false, "Bin/Game.exe", 7, [1; 20]).unwrap());
-        assert!(m.claim(2, true, "dlc.dat", 4, [3; 20]).unwrap());
+        assert!(m.claim(2, "bin/game.exe", 10, &[2; 20]).unwrap());
+        assert!(!m.claim(0, "Bin/Game.exe", 7, &[1; 20]).unwrap());
+        assert!(m.claim(2, "dlc.dat", 4, &[3; 20]).unwrap());
         assert_eq!(m.bytes, 14);
         // Same depot duplicate path is always rejected.
-        assert!(m.claim(2, true, "DLC.dat", 4, [3; 20]).is_err());
+        assert!(m.claim(2, "DLC.dat", 4, &[3; 20]).is_err());
         // Lower-priority duplicate across depots is ignored cleanly.
-        assert!(!m.claim(1, false, "DLC.DAT", 5, [4; 20]).unwrap());
+        assert!(!m.claim(1, "DLC.DAT", 5, &[4; 20]).unwrap());
         assert_eq!(m.bytes, 14);
     }
 
@@ -1641,10 +1668,10 @@ mod tests {
                         let meter = super::super::tests::progress();
                         // Fully overlapping depots exercise the production
                         // preflight with real filenames and chunk metadata.
-                        let (bytes, included) = super::mounted_files(
-                            &[&manifest, &manifest, &manifest], 2, &meter,
+                        let (mounts, included) = super::mounted_files(
+                            &[&manifest, &manifest, &manifest], &meter,
                         ).unwrap();
-                        assert_eq!(bytes, manifest.original_size());
+                        assert_eq!(mounts.bytes, manifest.original_size());
                         assert!(included[0].iter().all(|v| !v));
                         // In reverse mount order the last depot wins, even
                         // when its contents match both base depots exactly.

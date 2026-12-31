@@ -217,7 +217,19 @@ mod tests {
             assert!(matches!(confirm.choices[confirm.selected].2, Order::Dismiss));
             assert!(matches!(confirm.choices[1].2,
                 Order::Act(A::Ui(Cmd::Game(0, GameAction::Remove(k)))) if k == key));
+            assert_eq!(confirm.choices.len(), 3);
+            for line in a.removal_prompt(0, key).help {
+                assert!(confirm.note.contains(line));
+            }
+            assert!(matches!(confirm.choices[2].2,
+                Order::Act(A::Ui(Cmd::Game(0, GameAction::RemoveChecked(k)))) if k == key));
             confirm.simulate_paint();
+            a.couch_input(Pad::Down, cx);
+            a.couch_input(Pad::Down, cx);
+            assert_eq!(a.rt.couch.sheet.as_ref().unwrap().selected, 2);
+            a.couch_input(Pad::Up, cx);
+            a.couch_input(Pad::Up, cx);
+            a.rt.couch.sheet.as_ref().unwrap().simulate_paint();
             a.couch_input(Pad::A, cx);
             assert!(a.popup == D::None && a.rt.couch.sheet.is_none());
             assert!(a.rt.couch.active && a.games[0].installed() && a.rt.transfers.is_empty());

@@ -196,6 +196,17 @@ impl Hub {
     }
 
     fn find(&self, key: Entry) -> Option<(&str, &str)> {
+        // Lists stay cached across tabs. An old click must still belong to
+        // the currently displayed section.
+        if !matches!(
+            (self.tab, key),
+            (Tab::Home, _)
+                | (Tab::Guides, Entry::Guide(_))
+                | (Tab::Topics, Entry::Topic(..))
+                | (Tab::Workshop, Entry::Workshop(_))
+        ) {
+            return None;
+        }
         match key {
             Entry::Workshop(id) => self
                 .workshop_row(id)
@@ -374,6 +385,7 @@ impl Launcher {
             let page = match action {
                 Action::Replies(target, page)
                     if target == entry
+                        && page != doc.page
                         && matches!(entry, Entry::Topic(..))
                         && doc
                             .body
@@ -452,10 +464,16 @@ impl Launcher {
                     hub.topic_page = page;
                     hub.topics = Load::Idle;
                 }
-                Action::Retry(Tab::Guides) if matches!(hub.guides, Load::Error(_)) => {
+                Action::Retry(Tab::Guides)
+                    if matches!(hub.tab, Tab::Home | Tab::Guides)
+                        && matches!(hub.guides, Load::Error(_)) =>
+                {
                     hub.guides = Load::Idle
                 }
-                Action::Retry(Tab::Topics) if matches!(hub.topics, Load::Error(_)) => {
+                Action::Retry(Tab::Topics)
+                    if matches!(hub.tab, Tab::Home | Tab::Topics)
+                        && matches!(hub.topics, Load::Error(_)) =>
+                {
                     hub.topics = Load::Idle
                 }
                 Action::Retry(Tab::Workshop)
@@ -474,11 +492,6 @@ impl Launcher {
                     return;
                 }
                 Action::Read(entry) => {
-                    if matches!(entry, Entry::Workshop(_))
-                        && !matches!(hub.tab, Tab::Workshop | Tab::Home)
-                    {
-                        return;
-                    }
                     let Some((headline, author)) = hub.find(entry) else {
                         return;
                     };
@@ -871,11 +884,18 @@ mod tests {
             });
             a.community_action(id, Action::Replies(Entry::Topic(3, 6), 1), cx);
             assert_eq!(a.rt.community.doc.page, 0);
+            a.community_action(id, Action::Replies(e, 0), cx);
+            assert!(a.rt.community.doc.body.data().is_some());
             a.community_action(id, Action::Replies(e, 1), cx);
             assert_eq!(a.rt.community.doc.page, 1);
             assert!(matches!(a.rt.community.doc.body, Load::Waiting(_)));
             a.act(A::Back, cx);
             a.community_action(id, Action::Select(Tab::Guides), cx);
+            a.community_action(id, Action::Read(e), cx);
+            assert!(a.page == P::Community(id));
+            a.rt.community.topics = Load::Error("Повторить");
+            a.community_action(id, Action::Retry(Tab::Topics), cx);
+            assert!(matches!(a.rt.community.topics, Load::Error(_)));
             a.community_action(id, Action::Guides(0, Language::All, Sort::Recent), cx);
             assert_eq!(a.rt.community.language, Language::All);
             assert_eq!(a.rt.community.sort, Sort::Recent);

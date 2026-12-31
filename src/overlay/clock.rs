@@ -162,7 +162,17 @@ fn entry<'a>(app: &'a Launcher, session: &Session) -> Option<&'a GameTime> {
 }
 
 pub(super) fn attached(app: &Launcher, session: &Session, game: Surface) -> bool {
-    entry(app, session).is_some_and(|time| time.target == Some(game))
+    attached_instance(app, session, game).is_some()
+}
+
+pub(super) fn attached_instance(
+    app: &Launcher,
+    session: &Session,
+    game: Surface,
+) -> Option<Instant> {
+    entry(app, session)
+        .filter(|time| time.target == Some(game))
+        .map(|time| time.observed)
 }
 
 pub(super) fn instance(app: &Launcher, session: &Session) -> Option<Instant> {

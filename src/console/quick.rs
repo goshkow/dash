@@ -12,7 +12,7 @@ const SUB: u32 = 0xb9bec8;
 const MEDIUM: FontWeight = FontWeight::SEMIBOLD;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-enum Pick {
+pub(super) enum Pick {
     #[default]
     Start,
     Library,
@@ -41,6 +41,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn focus(&self) -> (usize, Pick) {
+        (self.ticket, self.selected)
+    }
+
     fn step(&mut self, button: Pad) {
         let last = self.people.len() + 1;
         let left = MENU.iter().position(|&p| p == self.selected);

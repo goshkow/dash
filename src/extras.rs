@@ -33,11 +33,13 @@ pub struct Catalog {
 }
 
 fn app_id(v: &Value) -> Option<u32> {
-    u32::try_from(v.as_u64()?).ok().filter(|n| *n > 0)
+    u32::try_from(v.as_u64()?)
+        .ok()
+        .filter(|n| library::is_steam_game_id(*n))
 }
 
 pub(crate) fn ids(app: u32, data: &Value) -> Vec<u32> {
-    if data["steam_appid"] != app || data["type"] != "game" {
+    if !library::is_steam_game_id(app) || data["steam_appid"] != app || data["type"] != "game" {
         return vec![];
     }
     let mut seen = HashSet::new();
@@ -138,7 +140,7 @@ pub(crate) fn load(
 
 impl Launcher {
     pub(crate) fn accepts_extras(&self, parent: u32) -> bool {
-        parent != 0
+        library::is_steam_game_id(parent)
             && self.region.includes(Store::Steam)
             && !self.rt.hidden_steam.contains(&parent)
             && self
@@ -181,9 +183,9 @@ impl Launcher {
                 .any(|v| v.id == id && !self.blocked(id, &v.name))
             && self.rt.owners(&Target::Steam(id)).is_empty()
             && !self
-                .extra_licenses(cat.parent)
-                .iter()
-                .any(|(_, ids)| ids.binary_search(&id).is_ok())
+                .rt
+                .all_steam()
+                .any(|s| s.granted_dlc(cat.parent).binary_search(&id).is_ok())
     }
 
     pub(crate) fn verify_extras(&mut self, parent: u32, owner: u64, cx: &mut Cx) {
@@ -191,9 +193,9 @@ impl Launcher {
         if !self.accepts_extras(parent)
             || self.rt.preferred_owner(&target) != Some(owner)
             || !self
-                .extra_licenses(parent)
-                .iter()
-                .any(|(slot, _)| *slot == owner)
+                .rt
+                .all_steam()
+                .any(|s| s.generation == owner && !s.granted_dlc(parent).is_empty())
             || self.rt.installs.contains(&target)
         {
             return;
@@ -320,7 +322,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn catalog_is_per_parent_paged_bounded_and_deduplicated() {
-        let data = json!({"steam_appid":1,"type":"game","dlc":[2,1,2,0,3,null,4294967299u64,4,5,6,7,8,9,10,11,12,13,14,15]});
+        let data = json!({"steam_appid":1,"type":"game","dlc":[2,1,2,0,3,null,u32::MAX,crate::library::COMMON_REDISTRIBUTABLES,4294967299u64,4,5,6,7,8,9,10,11,12,13,14,15]});
         assert!(ids(2, &data).is_empty());
         let list = ids(1, &data);
         assert_eq!(page_ids(&list, 0), &(2..=13).collect::<Vec<_>>());

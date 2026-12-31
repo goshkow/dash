@@ -31,7 +31,7 @@ fn old<'a>(path: &'a Path, lengths: Option<&'a [u32]>) -> Option<Prior<'a>> {
         file,
         root: path.parent().unwrap(),
         rel: Path::new(path.file_name().unwrap()),
-        lengths,
+        destination_lengths: lengths,
     })
 }
 
@@ -297,12 +297,85 @@ fn steam_delta_prioritizes_an_indexed_content_match_when_both_paths_exist() {
             .unwrap()
             .unwrap();
         assert_eq!(source.rel, other);
-        assert!(source.lengths.is_none());
+        assert_eq!(source.destination_lengths, Some([2, 2].as_slice()));
     }
     let fallback = prior(game.path(), a, Some(Path::new("../other")), None)
         .unwrap()
         .unwrap();
     assert_eq!(fallback.rel, a);
+}
+
+#[test]
+fn steam_delta_stale_rename_preserves_destination_layout_for_the_fallback() {
+    let game = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let rel = Path::new("data");
+    let other = Path::new("old");
+    fs::write(game.path().join(other), b"xxxxx").unwrap();
+    fs::write(game.path().join(rel), b"abCDE").unwrap();
+    let p = progress();
+    let mut batch = Batch::default();
+    let source = prior(game.path(), rel, Some(other), Some(&[2, 3])).unwrap();
+    plan_file(
+        stage.path(),
+        rel,
+        source,
+        5,
+        parts(&[(b"CDE", 3), (b"ab", 2)]),
+        &p,
+        &mut batch,
+    )
+    .unwrap();
+    // Neither candidate should be scanned with the other file's layout.
+    assert_eq!(p.processed.load(Ordering::Relaxed), 10);
+    run(transfer(stage.path(), batch, &p, |_| {
+        std::future::ready(Err(CONTENT))
+    }))
+    .unwrap();
+    assert_eq!(p.payload(), Some((0, 0)));
+    assert_eq!(fs::read(stage.path().join(rel)).unwrap(), b"CDEab");
+}
+
+#[test]
+fn steam_delta_shifted_probes_read_each_distinct_range_once() {
+    let game = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let rel = Path::new("archive");
+    let file = game.path().join(rel);
+    for data in [b"AAAABBBB".as_slice(), b"AAAABBBBCCCCDDDD"] {
+        fs::write(&file, data).unwrap();
+        let p = progress();
+        let mut batch = Batch::default();
+        plan_file(
+            stage.path(),
+            rel,
+            old(&file, None),
+            12,
+            parts(&[(b"xxxx", 1), (b"yyyy", 2), (b"zzzz", 3)]),
+            &p,
+            &mut batch,
+        )
+        .unwrap();
+        assert_eq!(p.processed.load(Ordering::Relaxed), data.len() as u64);
+        assert_eq!(batch.pending.len(), 3);
+    }
+
+    // The same offset with a different width can still be the only hit.
+    fs::write(&file, b"abcde").unwrap();
+    let p = progress();
+    let mut batch = Batch::default();
+    plan_file(
+        stage.path(),
+        rel,
+        old(&file, None),
+        7,
+        parts(&[(b"AA", 1), (b"abc", 2), (b"ZZ", 3)]),
+        &p,
+        &mut batch,
+    )
+    .unwrap();
+    assert_eq!(p.done.load(Ordering::Relaxed), 3);
+    assert_eq!(batch.pending.len(), 2);
 }
 
 #[test]

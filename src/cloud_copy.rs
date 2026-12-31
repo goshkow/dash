@@ -1,5 +1,5 @@
 //! A single Steam Cloud copy. Signed paths and headers stay in this request.
-use dash_cm::cloud::Download;
+use dash_cm::cloud::{Download, MAX_FILE_BYTES as LIMIT};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, CONTENT_ENCODING, CONTENT_RANGE},
@@ -8,7 +8,6 @@ use reqwest::{
 use sha1::{Digest, Sha1};
 use std::time::Duration;
 
-const LIMIT: u64 = 128 * 1024 * 1024;
 const ADDRESS: &str = "Адрес загрузки Steam Cloud не поддерживается.";
 const HEADERS: &str = "Недопустимые заголовки Steam Cloud.";
 const SIZE: &str = "Размер копии не совпадает с данными Steam.";

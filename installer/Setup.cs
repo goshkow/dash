@@ -24,13 +24,16 @@ static class Setup {
         dynamic link=shell.CreateShortcut(path);
         link.TargetPath=Exe; link.WorkingDirectory=Folder; link.Save();
     }
-    static void Extract(string target) {
+    static void Extract(string target, string resource="DASH.exe", bool replace=false) {
         string tmp=target+"."+Guid.NewGuid().ToString("N");
-        try {
-            using(var src=Assembly.GetExecutingAssembly().GetManifestResourceStream("DASH.exe"))
-            using(var dst=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write)) src.CopyTo(dst);
-            if(File.Exists(target)) File.Replace(tmp,target,null); else File.Move(tmp,target);
-        } finally {File.Delete(tmp);}
+        using(var src=Assembly.GetExecutingAssembly().GetManifestResourceStream(resource)) {
+            if(src==null) throw new InvalidDataException(resource);
+            var dst=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write);
+            try {
+                using(dst) src.CopyTo(dst);
+                if(replace && File.Exists(target)) File.Replace(tmp,target,null); else File.Move(tmp,target);
+            } finally {File.Delete(tmp);}
+        }
     }
     static void StopRunningDash() {
         foreach(var p in Process.GetProcessesByName("DASH")) {
@@ -58,7 +61,18 @@ static class Setup {
             File.Delete(remover);
             return;
         }
-        var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 1; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\\DashLauncher\\Remove.exe')\""){UseShellExecute=false,CreateNoWindow=true};
+        // The confirmation window can remain open indefinitely. Wait for this
+        // process and leave a new installation's uninstaller alone.
+        int pid;
+        using(var self=Process.GetCurrentProcess()) pid=self.Id;
+        var cleanup="$owner=Get-Process -Id "+pid+" -ErrorAction SilentlyContinue; "+
+            "if($owner){$owner.WaitForExit()}; "+
+            "$dir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\\DashLauncher'; "+
+            "$file=Get-Item -LiteralPath (Join-Path $dir 'Remove.exe') -ErrorAction SilentlyContinue; "+
+            "if($file.LastWriteTimeUtc.Ticks -eq "+File.GetLastWriteTimeUtc(remover).Ticks+
+            " -and !(Test-Path -LiteralPath (Join-Path $dir 'DASH.exe'))){Remove-Item -LiteralPath $file.FullName}";
+        var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -NonInteractive -Command \""+cleanup+"\""){UseShellExecute=false,CreateNoWindow=true};
         Process.Start(start);
     }
 
@@ -71,12 +85,15 @@ static class Setup {
         }
     }
 
+    static void InstallRemover(string folder) {
+        Extract(Path.Combine(folder,"Remove.exe"),"Remove.exe",true);
+    }
+
     static void Install(bool desktop, bool menu) {
         StopRunningDash();
         Directory.CreateDirectory(Folder);
-        Extract(Exe);
-        using(var src=Assembly.GetExecutingAssembly().GetManifestResourceStream("Remove.exe"))
-        using(var dst=File.Create(Path.Combine(Folder,"Remove.exe"))) src.CopyTo(dst);
+        Extract(Exe,"DASH.exe",true);
+        InstallRemover(Folder);
         if(menu) Link(Menu);
         if(desktop) Link(Desktop);
         Register();
@@ -149,6 +166,23 @@ static class Setup {
         return start;
     }
 
+    static void ReplaceWithRetry(string source, string target, string backup) {
+        for(int i=1;;i++) {
+            try {File.Replace(source,target,backup);return;}
+            catch(IOException) {
+                // Windows may have moved the old executable to the backup
+                // before reporting a failure. Never retry over that backup.
+                if(i>=30 || File.Exists(backup) || !File.Exists(source) || !File.Exists(target)) throw;
+                Thread.Sleep(120);
+            }
+        }
+    }
+
+    static void RestoreBackup(string exe, string backup) {
+        if(File.Exists(exe)) ReplaceWithRetry(backup,exe,null);
+        else File.Move(backup,exe);
+    }
+
     // Only a live DASH process can commit an upgrade over its inherited pipe.
     static int Upgrade(int pid, string failedVersion) {
         // Fail before extraction and before the ready byte. The caller treats
@@ -163,26 +197,31 @@ static class Setup {
             try {
                 Extract(staged);
                 var next=FileVersionInfo.GetVersionInfo(staged);
-                if(next.ProductName!="DASH" || new Version(next.FileVersion)<=new Version(old.FileVersion)) return 3;
+                if(next.ProductName!="DASH" || next.OriginalFilename!="DASH.exe" || next.FileVersion!=SetupVersion ||
+                    new Version(next.FileVersion)<=new Version(old.FileVersion)) return 3;
                 using(var output=Console.OpenStandardOutput()){output.WriteByte(1);output.Flush();}
                 if(Console.OpenStandardInput().ReadByte()!=1 || !parent.WaitForExit(30000)) return 4;
                 bool replaced=false;
                 try {
-                    for(int i=0;i<30;i++){
-                        try { File.Replace(staged,exe,backup);replaced=true;break; }
-                        catch(IOException){ System.Threading.Thread.Sleep(120); }
-                    }
-                    if(!replaced) {Process.Start(RecoveryStart(exe));return 5;}
+                    ReplaceWithRetry(staged,exe,backup);
+                    replaced=true;
                     using(var child=Process.Start(exe)){
                         if(child.WaitForExit(4000) && child.ExitCode!=0)
                             throw new IOException("DASH failed to start");
                     }
                 } catch {
-                    if(replaced && File.Exists(backup)) File.Replace(backup,exe,null);
+                    if(replaced || !File.Exists(exe)) RestoreBackup(exe,backup);
                     Process.Start(RecoveryStart(exe));
-                    return 6;
+                    return replaced?6:5;
                 }
-                if(String.Equals(exe,Exe,StringComparison.OrdinalIgnoreCase)) Register();
+                if(String.Equals(exe,Exe,StringComparison.OrdinalIgnoreCase)) {
+                    // Refresh only the installed copy, after a successful restart.
+                    // If the previous remover is in use, keep it until the next update.
+                    try { InstallRemover(Folder); }
+                    catch(IOException) {}
+                    catch(UnauthorizedAccessException) {}
+                    Register();
+                }
                 File.Delete(backup);
                 return 0;
             } finally {File.Delete(staged);}

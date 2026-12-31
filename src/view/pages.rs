@@ -40,21 +40,9 @@ impl Launcher {
         }
         d
     }
-    pub(super) fn game_line(&self, i: usize, y: f32, w: f32, storage: bool, cx: &mut Cx) -> Div {
-        div().child(self.row_button(i, y, w, storage, cx))
-    }
-    pub(super) fn row_button(
-        &self,
-        i: usize,
-        y: f32,
-        w: f32,
-        storage: bool,
-        cx: &mut Cx,
-    ) -> Button {
+    pub(super) fn row_button(&self, i: usize, y: f32, w: f32, cx: &mut Cx) -> Button {
         let g = &self.games[i];
-        let details = if storage {
-            format!("{}:\\Games\\{}", g.drive, g.title)
-        } else if let Some(stage) = self.rt.steam_launch_status(&g.uid) {
+        let details = if let Some(stage) = self.rt.steam_launch_status(&g.uid) {
             stage.to_owned()
         } else {
             g.platforms()
@@ -77,7 +65,7 @@ impl Launcher {
         } else {
             "Не установлена".into()
         };
-        let mut line = rect(0., y, w, 78.)
+        let line = rect(0., y, w, 78.)
             .rounded(px(11.))
             .bg(rgb(PANEL))
             .when(!self.moving_source(i, 10., y + 6.), |el| {
@@ -129,56 +117,29 @@ impl Launcher {
                 13.,
                 REG,
                 MUTED,
+            ))
+            .child(btn(
+                format!("play{i}"),
+                w - 105.,
+                19.,
+                40.,
+                40.,
+                "",
+                if g.installed() { "play" } else { "download" },
+                A::Ui(Cmd::Game(i, GameAction::Launch)),
+                cx,
+            ))
+            .child(btn(
+                format!("manage{i}"),
+                w - 55.,
+                19.,
+                40.,
+                40.,
+                "",
+                "more",
+                A::Show(D::Manage(i)),
+                cx,
             ));
-        if storage {
-            line = line
-                .child(btn(
-                    format!("move{i}"),
-                    w - 105.,
-                    19.,
-                    40.,
-                    40.,
-                    "",
-                    "move",
-                    A::Show(D::Move(i)),
-                    cx,
-                ))
-                .child(btn(
-                    format!("delete{i}"),
-                    w - 55.,
-                    19.,
-                    40.,
-                    40.,
-                    "",
-                    "bin",
-                    A::Show(D::Delete(i)),
-                    cx,
-                ))
-        } else {
-            line = line
-                .child(btn(
-                    format!("play{i}"),
-                    w - 105.,
-                    19.,
-                    40.,
-                    40.,
-                    "",
-                    if g.installed() { "play" } else { "download" },
-                    A::Ui(Cmd::Game(i, GameAction::Launch)),
-                    cx,
-                ))
-                .child(btn(
-                    format!("manage{i}"),
-                    w - 55.,
-                    19.,
-                    40.,
-                    40.,
-                    "",
-                    "more",
-                    A::Show(D::Manage(i)),
-                    cx,
-                ))
-        }
         context::contextual(
             click(
                 format!("line{i}"),
@@ -337,7 +298,7 @@ impl Launcher {
         let mut y = 375.;
         for i in ids {
             if y + 86. > self.scroll && y < h + self.scroll + 28. {
-                d = d.child(self.game_line(i, y, w, false, cx));
+                d = d.child(div().child(self.row_button(i, y, w, cx)));
             }
             y += 86.;
         }

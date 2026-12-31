@@ -13,7 +13,7 @@ use crate::{
     model::{Store, Target},
     Cx, Launcher, P,
 };
-use dash_cm::cloud::{Cloud, File, Listing, Quota};
+use dash_cm::cloud::{Cloud, File, Listing, Quota, MAX_FILE_BYTES as MAX_COPY_SIZE};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -98,7 +98,6 @@ pub struct State {
 }
 const MAX_ARCHIVE_FILES: usize = 512;
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_COPY_SIZE: u64 = 128 * 1024 * 1024;
 const FOLDER_ERROR: &str = "Выберите папку на локальном диске без перенаправлений";
 const SAVE_ERROR: &str = "Не удалось записать копию. Проверьте доступ и место на диске";
 

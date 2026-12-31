@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 mod folders;
 pub(super) use folders::{libraries, manifest, manifests};
 const BASE: u64 = 76561197960265728;
-pub(super) const COMMON_REDISTRIBUTABLES: u32 = 228980;
+pub(crate) const COMMON_REDISTRIBUTABLES: u32 = 228980;
 
 // Valve's text files have one key per line. Only retain the whitelisted statistics below.
 pub(super) fn visit<'a>(source: &'a str, mut field: impl FnMut(&[&str], &str, &'a str)) {
@@ -550,18 +550,33 @@ pub(super) fn tracked_manifest(root: &Path, id: u32, text: &str) -> Option<Manif
     }
     fields.candidate(root, id)
 }
-pub(super) fn sources(source: &Sources, watch: &mut Vec<PathBuf>) {
-    let root = &source.steam;
-    let user = profile(root, source.active);
-    let id = profile_id(&user);
-    if id != 0 {
-        watch.push(Region::market_path(id));
+// A diagnostic can inspect the local client. A DASH scan and its change
+// watcher must both follow the selected owner, even after Steam switches users.
+fn scoped_profile(root: &Path, active: u32, profile_scope: Option<u64>) -> Option<PathBuf> {
+    match profile_scope {
+        None => Some(profile(root, active)),
+        Some(id) => id
+            .checked_sub(BASE)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)
+            .map(|n| root.join("userdata").join(n.to_string()))
+            .filter(|p| crate::install::is_local_folder(p)),
     }
-    watch.push(user.join("config/localconfig.vdf"));
-    for suffix in ["modified.json", "json"] {
-        watch.push(user.join(format!(
-            "config/cloudstorage/cloud-storage-namespace-1.{suffix}"
-        )));
+}
+
+pub(super) fn sources(source: &Sources, watch: &mut Vec<PathBuf>, profile_scope: Option<u64>) {
+    let root = &source.steam;
+    if let Some(user) = scoped_profile(root, source.active, profile_scope) {
+        let id = profile_id(&user);
+        if id != 0 {
+            watch.push(Region::market_path(id));
+        }
+        watch.push(user.join("config/localconfig.vdf"));
+        for suffix in ["modified.json", "json"] {
+            watch.push(user.join(format!(
+                "config/cloudstorage/cloud-storage-namespace-1.{suffix}"
+            )));
+        }
     }
     watch.push(root.join("steamapps/libraryfolders.vdf"));
     watch.push(root.join("config/libraryfolders.vdf"));
@@ -586,18 +601,7 @@ pub(super) fn load(
     history: Option<&Path>,
     profile_scope: Option<u64>,
 ) {
-    // Only the explicit local diagnostic (None) can follow an arbitrary
-    // Steam profile. Some(0) is an account scan with no linked Steam user.
-    // Never open another user's caches and then throw the results away.
-    let user = match profile_scope {
-        None => Some(profile(root, active)),
-        Some(id) => id
-            .checked_sub(BASE)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n != 0)
-            .map(|n| root.join("userdata").join(n.to_string()))
-            .filter(|p| crate::install::is_local_folder(p)),
-    };
+    let user = scoped_profile(root, active, profile_scope);
     let mut installed = HashMap::new();
     // At most one client check, only for duplicates with different activity.
     let client = std::cell::OnceCell::new();
@@ -615,7 +619,7 @@ pub(super) fn load(
         // Remember each library with a valid copy, including secondaries.
         let mut need_valid_copy = history.is_some();
         for (id, file) in manifests(lib) {
-            if id == COMMON_REDISTRIBUTABLES {
+            if !is_steam_game_id(id) {
                 continue;
             }
             let (mut title, mut bytes, mut played) = (String::new(), 0, 0);
@@ -865,7 +869,7 @@ pub(super) fn load(
     }
     let mut index = None;
     for id in ids {
-        if matches!(id, 0 | COMMON_REDISTRIBUTABLES | u32::MAX) {
+        if !is_steam_game_id(id) {
             continue;
         }
         let i = if let Some(&i) = existing.get(&id) {
@@ -1172,7 +1176,7 @@ fn appinfo_reuses_stable_shards_and_reloads_changed_titles() {
         epic: temp.path().join("EGL"),
         classic: temp.path().join("OldEpic"),
     };
-    sources(&fixture, &mut watch);
+    sources(&fixture, &mut watch, None);
     assert!(watch.contains(&shard));
     fs::write(&shard, [42, 68, 86, 7, 2, 1, 0]).unwrap();
     assert!(app_info(temp.path(), &cache).names.is_empty());

@@ -159,7 +159,7 @@ impl Stored {
                 !profiles::epic_id(owner)
                     && rows.len() <= 100_000
                     && rows.iter().all(|g| {
-                        !matches!(g.id, 0 | u32::MAX | 228980)
+                        library::is_steam_game_id(g.id)
                             && title(&g.title)
                             && g.icon.as_ref().is_none_or(|s| s.len() <= 128)
                     })
@@ -202,13 +202,7 @@ impl Stored {
         let games = lib
             .games
             .iter()
-            .filter(|g| {
-                !matches!(g.appid, 0 | u32::MAX | 228980)
-                    && !g.name.trim().is_empty()
-                    && g.app_type
-                        .as_deref()
-                        .is_none_or(|s| matches!(s, "game" | "demo" | "mod" | "application"))
-            })
+            .filter(|g| super::catalog_game(g))
             .map(|g| Tile {
                 id: g.appid,
                 title: g.name.clone(),
@@ -264,6 +258,23 @@ pub(super) fn forget(owner: &str) {
         let _ = fs::remove_file(path);
     }
 }
+fn restore_steam_playtime_at(root: &Path, now: u64, owner: u64, games: &mut [ProtocolGame]) {
+    let Some(Stored {
+        rows: Rows::Steam(rows),
+        ..
+    }) = Stored::read(root, &owner.to_string(), now)
+    else {
+        return;
+    };
+    super::preserve_playtime(rows.into_iter().map(|g| (g.id, (g.minutes, g.last))), games);
+}
+
+pub(super) fn restore_steam_playtime(owner: u64, games: &mut [ProtocolGame]) {
+    if !cfg!(any(test, feature = "previews")) {
+        restore_steam_playtime_at(&root(), library::now(), owner, games);
+    }
+}
+
 pub(super) fn save_steam(lib: SteamLibrary) {
     if cfg!(any(test, feature = "previews")) {
         return;
@@ -396,7 +407,9 @@ impl Plan {
         let mut report = sources.scan_profiles(self.steam, self.epic);
         // Discovery can cache file metadata by timestamp. A previously confirmed
         // alias requires the exact bytes on every scan, even at the same mtime.
-        report.epic_probes.retain(crate::install::epic::alias_current);
+        report
+            .epic_probes
+            .retain(crate::install::epic::alias_current);
         Ok(report)
     }
 }
@@ -495,6 +508,89 @@ mod tests {
         assert!(Stored::read(dir, &id, 10).is_none());
         assert!(file(dir, "../other").is_none());
         assert!(!valid_art("https://cdn.epicgames.com.attacker.test/a.png"));
+    }
+
+    #[gpui::test]
+    fn first_playtime_timeout_preserves_only_cached_times_for_confirmed_games(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Event;
+        use gpui::AppContext;
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ME + 100;
+        let key = owner.to_string();
+        let launcher = cx.new(|cx| crate::Launcher::new(cx.focus_handle(), Instant::now()));
+        for provisional in [false, true] {
+            commit(dir.path(), steam(owner, [42, 99]), ticket(&key)).unwrap();
+            launcher.update(cx, |app, cx| {
+                app.demo = false;
+                app.rt = Runtime::default();
+                app.rt.loading = true;
+                let _rx = app.rt.steam.test_update_catalog(42, 777);
+                app.rt.steam.id = Some(owner);
+                let slot = app.rt.steam.generation;
+                let row = app.rt.steam.games.take().unwrap()[0].clone();
+                app.rt.steam.invalidate_pics();
+                let snapshot = |pending_playtime, playtime_available| Event::Library {
+                    owner,
+                    games: vec![
+                        ProtocolGame {
+                            appid: 7,
+                            ..row.clone()
+                        },
+                        row.clone(),
+                    ],
+                    dlc: Default::default(),
+                    personal: Default::default(),
+                    pending_playtime,
+                    playtime_available,
+                };
+                if provisional {
+                    let mut early = snapshot(true, false);
+                    assert!(early.missing_playtime().is_none());
+                    app.steam_event(slot, early, cx);
+                }
+                let mut reply = snapshot(false, false);
+                let (id, games) = reply.missing_playtime().unwrap();
+                assert!(app.rt.needs_cached_playtime(slot, id));
+                assert!(!app.rt.needs_cached_playtime(slot, id + 1));
+                restore_steam_playtime_at(dir.path(), 10, id, games);
+                app.steam_event(slot, reply, cx);
+                assert!(!app.rt.needs_cached_playtime(slot, id));
+                let lib = app.rt.steam.snapshot().unwrap();
+                let first = &lib.games[0];
+                assert_eq!(
+                    (first.appid, first.playtime_forever, first.rtime_last_played),
+                    (42, 120, 17)
+                );
+                assert_eq!(first.public_build_id, Some(777));
+                assert_eq!(first.name, "Test");
+                assert_eq!((lib.games[1].appid, lib.games[1].playtime_forever), (7, 0));
+                assert!(app.rt.owners(&Target::Steam(99)).is_empty());
+                commit(dir.path(), Stored::from_steam(lib), ticket(&key)).unwrap();
+
+                let mut restarted = Runtime::default();
+                restarted.steam.id = Some(id);
+                restarted.steam.busy = true;
+                let mut plan = restarted.catalog_plan();
+                assert_eq!(plan.hydrate(dir.path(), library::now()), 0);
+                assert_eq!(plan.steam[0].games.len(), 2);
+                assert_eq!(plan.steam[0].games[0].playtime_forever, 120);
+                assert!(restarted.owners(&Target::Steam(42)).is_empty());
+
+                let mut empty = snapshot(false, true);
+                assert!(empty.missing_playtime().is_none());
+                app.steam_event(slot, empty, cx);
+                assert!(app
+                    .rt
+                    .steam
+                    .games
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .all(|g| g.playtime_forever == 0 && g.rtime_last_played == 0));
+            });
+        }
     }
 
     #[test]

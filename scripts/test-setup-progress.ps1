@@ -52,6 +52,49 @@ if ($upgrade.Invoke($null, [object[]]@(-1, $version)) -ne 7) {
 }
 "Rollback retry guard verified for DASH $version"
 
+# Exercise the same replacement and rollback operations with disposable data.
+# Neither the installed launcher nor a running process is touched.
+$folder = Join-Path ([IO.Path]::GetTempPath()) ("DASH-rollback-" + [guid]::NewGuid().ToString('N'))
+# Reflection on Windows PowerShell 5.1 needs unwrapped System.String values.
+$target = [IO.Path]::Combine($folder, 'installed.txt')
+$backup = [IO.Path]::Combine($folder, 'backup.txt')
+$staged = [IO.Path]::Combine($folder, 'new.txt')
+$remover = [IO.Path]::Combine($folder, 'Remove.exe')
+$replace = $type.GetMethod('ReplaceWithRetry', $flags)
+$restore = $type.GetMethod('RestoreBackup', $flags)
+[void][IO.Directory]::CreateDirectory($folder)
+try {
+    [IO.File]::WriteAllText($target, 'old')
+    [IO.File]::WriteAllText($staged, 'new')
+    $replace.Invoke($null, [object[]]@($staged, $target, $backup))
+    if ([IO.File]::ReadAllText($target) -cne 'new' -or [IO.File]::ReadAllText($backup) -cne 'old') {
+        throw 'Installer did not preserve the old file'
+    }
+    $restore.Invoke($null, [object[]]@($target, $backup))
+    if ([IO.File]::ReadAllText($target) -cne 'old' -or [IO.File]::Exists($backup)) {
+        throw 'Failed startup did not restore the old file'
+    }
+    # File.Replace can also fail after moving the original to the backup.
+    [IO.File]::Move($target, $backup)
+    $restore.Invoke($null, [object[]]@($target, $backup))
+    if ([IO.File]::ReadAllText($target) -cne 'old' -or [IO.File]::Exists($backup)) {
+        throw 'Failed replacement left the old file stranded in the backup'
+    }
+    # Both new installations and in-place updates must receive this version's remover.
+    $writeRemover = $type.GetMethod('InstallRemover', $flags)
+    foreach ($existing in $false, $true) {
+        if ($existing) { [IO.File]::WriteAllText($remover, 'old') }
+        $writeRemover.Invoke($null, [object[]]@([string]$folder))
+        if ([Reflection.AssemblyName]::GetAssemblyName($remover).Version -ne $type.Assembly.GetName().Version) {
+            throw 'Mismatched uninstaller version'
+        }
+    }
+} finally {
+    foreach ($path in $target, $backup, $staged, $remover) { [IO.File]::Delete($path) }
+    [IO.Directory]::Delete($folder)
+}
+"Uninstaller version, installer replacement and both rollback paths verified."
+
 # Query the same close policy as the WPF window without running installation.
 $canClose = $type.GetMethod('CanClose', $flags)
 $phaseType = $canClose.GetParameters()[0].ParameterType

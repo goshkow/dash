@@ -17,14 +17,10 @@ pub(crate) fn is_loader(exe: &Path) -> bool {
         "launcher",
         "start_protected_game",
         "_eac",
-        "_eac_eos",
         "_be",
         "_battleye",
-        "belauncher",
         "_eos",
-        "prelauncher",
         "playgtav",
-        "redprelauncher",
     ]
     .iter()
     .any(|suffix| stem.ends_with(suffix))

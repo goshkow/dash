@@ -66,12 +66,12 @@ impl Schedule {
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Hold {
-    pub playing: bool,
+    pub playing: Option<u64>,
     pub outside: bool,
 }
 impl Hold {
     fn game_blocks(self, j: &Job) -> bool {
-        self.playing && !(j.play_during_session && j.operation == Operation::Install)
+        self.playing.is_some() && !(j.play_during_session && j.operation == Operation::Install)
     }
 
     pub(super) fn blocks(self, j: &Job) -> bool {
@@ -85,7 +85,7 @@ impl Queue {
                 j.run_now = false;
             }
         }
-        if self.hold.playing && !hold.playing {
+        if self.hold.playing.is_some() && self.hold.playing != hold.playing {
             for j in &mut self.jobs {
                 j.play_during_session = false;
             }
@@ -96,6 +96,7 @@ impl Queue {
             self.jobs[0].resume = true;
         }
     }
+    #[cfg(test)]
     pub(super) fn next_job(&self) -> Option<usize> {
         self.next_job_if(|_| true)
     }
@@ -133,7 +134,7 @@ impl Queue {
 
     pub(crate) fn is_moving(&self, t: &Transfer) -> bool {
         self.jobs.iter().any(|job| {
-            matches!(job.operation, Operation::Move(_)) && job.row.matches(&t.target)
+            matches!(job.operation, Operation::Move { .. }) && job.row.matches(&t.target)
         })
     }
 
@@ -159,7 +160,7 @@ impl Queue {
                 .filter(|j| j.row.matches(&t.target))
                 .map(|j| &j.operation)
             {
-                Some(super::Operation::Move(_)) => "Перенос файлов",
+                Some(super::Operation::Move { .. }) => "Перенос файлов",
                 Some(super::Operation::Remove { .. }) => "Удаление файлов",
                 _ => t.phase.label(),
             }
@@ -238,6 +239,7 @@ mod tests {
             resume: false,
             run_now: false,
             play_during_session: false,
+            move_files: Default::default(),
             background: None,
         }
     }
@@ -245,9 +247,9 @@ mod tests {
         pub(crate) fn test_queued_storage(&mut self, remove: bool) -> Transfer {
             let mut j = job(42, Phase::Queued);
             j.operation = if remove {
-                Operation::Remove { profile: 7, record: [1; 32] }
+                Operation::Remove { verify: false, profile: 7, record: [1; 32] }
             } else {
-                Operation::Move(PathBuf::from(r"E:\Games\Test"))
+                Operation::Move { root: PathBuf::from(r"E:\Games\Test"), record: [0; 32] }
             };
             let row = j.row.clone();
             self.jobs = vec![j];
@@ -258,6 +260,7 @@ mod tests {
         pub(crate) fn test_removal(&mut self) -> Transfer {
             let mut j = job(42, Phase::Verifying);
             j.operation = Operation::Remove {
+                verify: false,
                 profile: 7,
                 record: [1; 32],
             };
@@ -280,6 +283,7 @@ mod tests {
         row.total = 30_000;
         assert!(q.can_control(&row));
         q.jobs[0].operation = Operation::Remove {
+            verify: false,
             profile: 7,
             record: [1; 32],
         };
@@ -305,6 +309,7 @@ mod tests {
         };
         for (i, profile) in [7, 7, 9].into_iter().enumerate() {
             q.jobs[i].operation = Operation::Remove {
+                verify: false,
                 profile,
                 record: [1; 32],
             };
@@ -392,7 +397,7 @@ mod tests {
                 a.manage_install(&Target::Steam(2), false, cx);
                 a.rt.installs.set_hold(Hold {
                     outside: true,
-                    playing: false,
+                    playing: None,
                 });
                 let active = &a.rt.installs.jobs[0];
                 assert!(!active.cancel && !active.resume);
@@ -433,10 +438,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        q.jobs[2].operation = Operation::Move("F:\\Games".into());
+        q.jobs[2].operation = Operation::Move { root: "F:\\Games".into(), record: [0; 32] };
         q.set_hold(Hold {
             outside: true,
-            playing: false,
+            playing: None,
         });
         assert_eq!(q.next_job(), Some(2));
         assert!(q.waiting_on_schedule(&q.jobs[1].row));
@@ -445,7 +450,7 @@ mod tests {
         assert_eq!(q.next_job(), Some(1));
         q.set_hold(Hold {
             outside: true,
-            playing: true,
+            playing: Some(1),
         });
         assert_eq!(q.next_job(), None);
         assert!(q.waiting_on_game(&q.jobs[1].row));
@@ -454,7 +459,7 @@ mod tests {
         assert!(!q.jobs[1].run_now);
         q.set_hold(Hold {
             outside: true,
-            playing: false,
+            playing: None,
         });
         assert_eq!(q.next_job(), Some(2));
     }
@@ -473,7 +478,7 @@ mod tests {
                 a.rt.prefs.pause_while_playing = pause;
                 a.rt.prefs.schedule.enabled = false;
                 let hold = a.hold();
-                assert_eq!(hold.playing, pause);
+                assert_eq!(hold.playing.is_some(), pause);
                 let task = job(2694490, phase);
                 let row = task.row.clone();
                 // A synthetic publication keeps the real worker idle while
@@ -497,6 +502,12 @@ mod tests {
                 q.set_hold(hold);
                 assert!(!q.jobs[0].stop.load(Ordering::Acquire));
                 assert_eq!(a.rt.prefs.pause_while_playing, pause);
+                // There may be no intervening zero AppID between observations.
+                a.rt.steam_game = 77;
+                a.update_auto_pause(cx);
+                let active = &a.rt.installs.jobs[0];
+                assert_eq!(active.stop.load(Ordering::Acquire), pause);
+                assert!(!active.play_during_session);
             });
         }
     }
@@ -504,7 +515,7 @@ mod tests {
     #[test]
     fn explicit_resume_survives_ticks_and_only_overrides_the_current_game_pause() {
         let hold = Hold {
-            playing: true,
+            playing: Some(1),
             outside: false,
         };
         let mut q = Queue {
@@ -545,14 +556,14 @@ mod tests {
     #[test]
     fn manual_pause_schedule_and_storage_keep_independent_guards() {
         let game = Hold {
-            playing: true,
+            playing: Some(1),
             outside: false,
         };
         let mut q = Queue {
             jobs: vec![job(1, Phase::Paused), job(2, Phase::Queued)],
             ..Default::default()
         };
-        q.jobs[1].operation = Operation::Move("E:\\Games".into());
+        q.jobs[1].operation = Operation::Move { root: "E:\\Games".into(), record: [0; 32] };
         q.set_hold(game);
         assert_eq!(q.command(&q.jobs[0].row), ("Продолжить", "play"));
         q.jobs[0].allow_manual_resume(game);
@@ -582,11 +593,73 @@ mod tests {
         assert_eq!(q.next_job(), None);
     }
 
+    #[gpui::test]
+    fn promotion_preserves_queue_order_and_does_not_interrupt_storage(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{tests::progress, Launcher, STOP};
+        use gpui::AppContext;
+        let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
+        app.update(cx, |a, cx| {
+            a.rt.installs = Queue {
+                running: true,
+                jobs: vec![
+                    job(1, Phase::Downloading),
+                    job(2, Phase::Queued),
+                    job(3, Phase::Queued),
+                ],
+                ..Default::default()
+            };
+            a.manage_install(&Target::Steam(3), false, cx);
+            let q = &mut a.rt.installs;
+            let active = q.jobs.remove(0);
+            assert!(active.stop.load(Ordering::Acquire) && active.resume);
+            q.running = false;
+            q.interrupted(active, &progress(), STOP, &mut a.rt.transfer_msg);
+            for (i, id) in [3, 1, 2].into_iter().enumerate() {
+                assert_eq!(q.jobs[i].row.target, Target::Steam(id));
+                assert_eq!(q.jobs[i].row.phase, Phase::Queued);
+            }
+            q.jobs[0].operation = Operation::Move { root: r"E:\Games".into(), record: [0; 32] };
+            q.jobs[0].row.phase = Phase::Verifying;
+            q.running = true;
+            a.manage_install(&Target::Steam(2), false, cx);
+            let q = &a.rt.installs;
+            assert!(!q.jobs[0].stop.load(Ordering::Acquire));
+            assert_eq!(q.jobs[1].row.target, Target::Steam(2));
+        });
+    }
+
+    #[test]
+    fn failed_preflight_cannot_auto_retry_or_keep_a_stale_check_cursor() {
+        use super::super::{tests::progress, LocalCheck, BUSY};
+        let mut active = job(1, Phase::Verifying);
+        active.resume = true;
+        active.row.staged = Some((90, 100));
+        active.row.local_check = Some(LocalCheck::Reuse);
+        let mut q = Queue::default();
+        let mut notice = String::new();
+        q.interrupted(active, &progress(), BUSY, &mut notice);
+        assert_eq!(q.jobs[0].row.phase, Phase::Paused);
+        assert_eq!(q.next_job(), None);
+        assert_eq!(q.jobs[0].row.local_check, None);
+        assert_eq!(q.jobs[0].row.staged, None);
+        q.clear_failure(&Target::Steam(2), &mut notice);
+        assert!(notice.contains(BUSY));
+        q.clear_failure(&Target::Steam(1), &mut notice);
+        assert!(notice.is_empty());
+        let active = q.jobs.remove(0);
+        q.interrupted(active, &progress(), BUSY, &mut notice);
+        notice = "Новое уведомление".into();
+        q.clear_failure(&Target::Steam(1), &mut notice);
+        assert_eq!(notice, "Новое уведомление");
+    }
+
     #[test]
     fn closing_window_only_resumes_jobs_it_stopped() {
         let hold = Hold {
             outside: true,
-            playing: false,
+            playing: None,
         };
         for (phase, manual, should_resume) in [
             (Phase::Staging, false, false),

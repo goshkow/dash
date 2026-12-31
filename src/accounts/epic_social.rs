@@ -178,6 +178,13 @@ pub(crate) fn contact_id(account: &str) -> u64 {
     h.finish()
 }
 
+// Both Epic's REST profile and the optional EOS adapter expose Steam IDs
+// as decimal text. Accept only the canonical ID of an individual account.
+pub(crate) fn linked_steam_id(raw: &str) -> Option<u64> {
+    let id = raw.parse::<u64>().ok()?;
+    (dash_cm::is_person(id) && raw == id.to_string()).then_some(id)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Profile {
@@ -210,8 +217,7 @@ impl Profile {
 
     fn linked_steam(&self) -> Option<u64> {
         let raw = self.auth("steam")?.get("externalAuthId")?.as_str()?;
-        let id = raw.parse::<u64>().ok()?;
-        (dash_cm::is_person(id) && raw == id.to_string()).then_some(id)
+        linked_steam_id(raw)
     }
 
     fn public_name(&self, kind: &str) -> Option<String> {

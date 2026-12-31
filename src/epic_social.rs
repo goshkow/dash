@@ -8,8 +8,7 @@ use std::{
     ffi::{c_char, c_void, CStr, CString},
     os::windows::ffi::OsStrExt,
     ptr::null_mut,
-    sync::mpsc::Receiver,
-    thread,
+    sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::LibraryLoader::*;
@@ -187,6 +186,16 @@ pub fn run(tx: Sender<Message>, requests: Receiver<SignIn>) {
         let _ = tx.send_blocking(Err(message));
     }
 }
+
+// reset_epic_contacts drops the SignIn sender on account changes. The UI
+// still drains the result channel until this worker releases its EOS handles.
+fn wait_for_tick(requests: &Receiver<SignIn>, millis: u64) -> bool {
+    !matches!(
+        requests.recv_timeout(Duration::from_millis(millis)),
+        Err(RecvTimeoutError::Disconnected)
+    )
+}
+
 pub fn ready() -> bool {
     [
         "DASH_EOS_SDK_DIR",
@@ -351,7 +360,9 @@ unsafe fn connect(tx: &Sender<Message>, requests: Receiver<SignIn>) -> Result<()
                     Err("Epic не предоставил доступ. Проверьте согласие и права приложения.")
                 };
             }
-            thread::sleep(Duration::from_millis(32));
+            if !wait_for_tick(&requests, 32) {
+                return Err("Подключение Epic отменено.");
+            }
         }
         Err(TIMEOUT)
     };
@@ -395,7 +406,9 @@ unsafe fn connect(tx: &Sender<Message>, requests: Receiver<SignIn>) -> Result<()
     let mut warm = Instant::now();
     loop {
         tick(platform);
-        thread::sleep(Duration::from_millis(70));
+        if !wait_for_tick(&requests, 70) || tx.is_closed() {
+            break;
+        }
         // The first queries populate the SDK cache asynchronously. Read it again
         // promptly during warm-up, without repeating the network queries.
         let interval = if warm.elapsed() < Duration::from_secs(4) {
@@ -459,10 +472,8 @@ unsafe fn connect(tx: &Sender<Message>, requests: Receiver<SignIn>) -> Result<()
             let mut linked_steam = None;
             if copy_link(users, &link_options, &mut link) == 0 && !link.is_null() {
                 if (*link).kind == EOS_EAT_STEAM {
-                    linked_steam = string((*link).account_id)
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|n| *n > 76561197960265728);
+                    linked_steam =
+                        crate::accounts::epic_social::linked_steam_id(&string((*link).account_id));
                 }
                 free_link(link);
             }
@@ -493,9 +504,6 @@ unsafe fn connect(tx: &Sender<Message>, requests: Receiver<SignIn>) -> Result<()
             }
             contacts.push(user);
         }
-        if tx.is_closed() {
-            break;
-        }
         if previous.as_ref() != Some(&contacts) {
             previous = Some(contacts.clone());
             if tx.send_blocking(Ok(contacts)).is_err() {
@@ -510,6 +518,16 @@ unsafe fn connect(tx: &Sender<Message>, requests: Receiver<SignIn>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resetting_account_stops_eos_even_when_ui_still_drains_results() {
+        let (sender, requests) = std::sync::mpsc::channel();
+        let (results, _ui) = async_channel::unbounded::<super::Message>();
+        assert!(super::wait_for_tick(&requests, 0));
+        drop(sender);
+        assert!(!results.is_closed());
+        assert!(!super::wait_for_tick(&requests, 0));
+    }
+
     #[test]
     fn presence_does_not_report_stale_games_or_the_launcher_as_a_game() {
         let (state, title, detail) = epic_presence(4, "Alan Wake II", "Episode 2", "Windows");

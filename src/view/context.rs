@@ -3,11 +3,23 @@ use GameAction as G;
 
 type MenuRow = (&'static str, &'static str, A);
 
+// GPUI retains mouse-down by ID. A row can move or be replaced while a
+// launch starts, an account refreshes, or another copy becomes primary.
+pub(super) fn menu_row_id(key: u64, title: &str, action: A) -> String {
+    match action {
+        A::Ui(Cmd::RepairCopy(_, ticket) | Cmd::Game(_, G::Files(_, ticket))) => {
+            format!("menu-{key}-{title}-{ticket}")
+        }
+        _ => format!("menu-{key}-{title}"),
+    }
+}
+
 pub(crate) struct RemovalPrompt {
     pub game: String,
     pub copy: String,
     pub help: [&'static str; 2],
     pub next: Option<MenuRow>,
+    pub checked: Option<MenuRow>,
 }
 
 pub(crate) struct CancelPrompt<'a> {
@@ -32,6 +44,21 @@ pub(super) fn contextual(button: Button, i: usize, cx: &mut Cx) -> Button {
 }
 
 impl Launcher {
+    pub(super) fn menu_key(&self, i: usize) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let game = &self.games[i];
+        let mut h = DefaultHasher::new();
+        (
+            i,
+            self.rt.profile_key,
+            &game.uid,
+            self.game_copy_key(i, 0),
+            self.rt.pending.get(&game.uid),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn game_folders(&self, i: usize) -> Vec<(usize, A)> {
         let Some(g) = self.games.get(i) else {
             return Vec::new();
@@ -251,6 +278,7 @@ impl Launcher {
                 copy: String::new(),
                 help: ["Выберите игру в библиотеке ещё раз.", ""],
                 next: None,
+                checked: None,
             };
         }
         let game = &self.games[i];
@@ -258,6 +286,7 @@ impl Launcher {
         let transfer = self.active_file_transfer(&source.target);
         let busy = self.rt.installs.contains(&source.target);
         let remove = A::Ui(Cmd::Game(i, G::Remove(key)));
+        let mut checked = None;
         let (help, next) = if self.rt.starting.contains(&game.uid) {
             let cancel = self.rt.pending.contains_key(&game.uid).then_some((
                 "Отменить запуск", "x", A::Ui(Cmd::Game(i, G::Cancel)),
@@ -304,10 +333,19 @@ impl Launcher {
                 Some(("Убрать ярлык", "bin", remove)),
             )
         } else {
+            if !self.demo {
+                checked = Some((
+                    "Удалить с проверкой файлов",
+                    "check",
+                    A::Ui(Cmd::Game(i, G::RemoveChecked(key))),
+                ));
+            }
             (
-                ["Игра останется в библиотеке.",
-                 "DASH сохранит изменённые файлы и сохранения."],
-                Some(("Удалить файлы игры", "bin", remove)),
+                [
+                    "Быстрое удаление может стереть моды.",
+                    "Проверка сохранит изменённые файлы.",
+                ],
+                Some(("Удалить быстро", "bin", remove)),
             )
         };
         RemovalPrompt {
@@ -315,11 +353,15 @@ impl Launcher {
             copy: format!("{} · {}", game.store.label(), source.dir.display()),
             help,
             next,
+            checked,
         }
     }
 
     pub(super) fn context_menu(&self, i: usize, w: f32, h: f32, cx: &mut Cx) -> Div {
-        let g = &self.games[i];
+        let Some(g) = self.games.get(i) else {
+            return div();
+        };
+        let key = self.menu_key(i);
         let pending = self.rt.starting.contains(&g.uid);
         let repair = self.damaged_store_copy(g);
         let private = self.rt.prefs.private.contains(&g.uid);
@@ -439,10 +481,7 @@ impl Launcher {
                 .when(group, |el| {
                     el.child(glyph(width - 44., mid, "right", 16., SOFT))
                 });
-            let id = match cmd {
-                A::Ui(Cmd::RepairCopy(_, ticket)) => format!("menu-repair-{i}-{ticket}"),
-                _ => format!("menu-{n}"),
-            };
+            let id = menu_row_id(key, title, cmd);
             menu = menu.child(
                 click(id, row, cmd, cx)
                     .on_hover(cx.listener(move |a, inside: &bool, _, cx| {
@@ -492,7 +531,7 @@ impl Launcher {
                 let yes = s.items.contains(&i);
                 list = list.child(
                     click(
-                        format!("context-member-{n}"),
+                        format!("context-member-{key}-{n}-{}-{yes}", s.name),
                         div()
                             .relative()
                             .rounded(px(9.))
@@ -509,7 +548,7 @@ impl Launcher {
             }
             list = list.child(
                 click(
-                    "create-from-card",
+                    format!("create-from-card-{key}"),
                     div()
                         .relative()
                         .w(px(224.))
@@ -557,6 +596,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn replacing_a_launch_cannot_inherit_a_context_menu_cancel_click(cx: &mut TestAppContext) {
+        let (app, ui) = cx.add_window_view(|window, cx| {
+            let mut a = Launcher::new(cx.focus_handle(), Instant::now());
+            window.focus(&a.focus, cx);
+            a.motion = false;
+            a.page = P::Games;
+            a.popup = D::Context(0);
+            a.studio.menu_at = (350., 150.);
+            let uid = a.games[0].uid.clone();
+            a.rt.starting.insert(uid.clone());
+            a.rt.pending.insert(uid, 1);
+            a
+        });
+        ui.simulate_resize(size(px(1366.), px(768.)));
+        ui.run_until_parked();
+        let pos = point(px(420.), px(175.));
+        ui.simulate_mouse_down(pos, MouseButton::Left, Default::default());
+        app.update(ui, |a, cx| {
+            a.rt.pending.insert(a.games[0].uid.clone(), 2);
+            cx.notify();
+        });
+        ui.run_until_parked();
+        ui.simulate_mouse_up(pos, MouseButton::Left, Default::default());
+        app.read_with(ui, |a, _| {
+            assert!(a.popup == D::Context(0));
+            assert_eq!(a.rt.pending.get(&a.games[0].uid), Some(&2));
+        });
+        ui.simulate_click(pos, Default::default());
+        app.read_with(ui, |a, _| {
+            assert!(a.popup == D::None);
+            assert!(!a.rt.starting.contains(&a.games[0].uid));
+        });
+    }
+
+    #[gpui::test]
     fn removal_distinguishes_updates_from_writes_and_binds_the_copy(cx: &mut TestAppContext) {
         use library::downloads::{Phase, Transfer};
         let app = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
@@ -577,11 +651,20 @@ mod tests {
                 ));
                 a.act(shortcut(a, 0, "Удалить с диска"), cx);
                 let D::Remove(0, key) = a.popup else { panic!("expected confirmation") };
+                let prompt = a.removal_prompt(0, key);
                 assert!(matches!(
-                    a.removal_prompt(0, key).next,
+                    prompt.next,
                     Some((_, _, A::Ui(Cmd::Game(0, G::Remove(k))))) if k == key
                 ));
+                let (title, _, checked) = prompt.checked.expect("checked removal");
+                assert!(matches!(checked, A::Ui(Cmd::Game(0, G::RemoveChecked(k))) if k == key));
+                assert!(prompt.help[0].contains("моды") && prompt.help[1].contains("изменённые"));
+                for line in prompt.help {
+                    assert_eq!(product_page::lines(line, 442., 15., REG, cx), 1);
+                }
+                assert_eq!(product_page::lines(title, 442. - 38., 14., MED, cx), 1);
                 a.rt.transfers[0].phase = Phase::Downloading;
+                assert!(a.removal_prompt(0, key).checked.is_none());
                 assert!(matches!(
                     a.removal_prompt(0, key).next,
                     Some((_, _, A::Go(P::Downloads)))
@@ -589,9 +672,13 @@ mod tests {
                 a.rt.transfers.clear();
                 a.rt.playing.insert(a.games[0].uid.clone());
                 assert!(a.removal_prompt(0, key).next.is_none());
+                assert!(a.removal_prompt(0, key).checked.is_none());
                 a.rt.playing.clear();
                 a.games[0].sources[0].dir = r"D:\Games\Other".into();
                 assert!(a.removal_prompt(0, key).next.is_none());
+                assert!(a.removal_prompt(0, key).checked.is_none());
+                a.act(checked, cx);
+                assert!(a.popup == D::Notice && a.rt.transfers.is_empty() && a.games[0].installed());
                 a.act(A::Dismiss, cx);
             }
             a.games[0].sources = vec![copy(Target::File(r"D:\Game\run.exe".into()), r"D:\Game")];
@@ -599,6 +686,7 @@ mod tests {
             a.act(shortcut(a, 0, "Убрать ярлык"), cx);
             let D::Remove(0, key) = a.popup else { panic!("expected confirmation") };
             assert!(matches!(a.removal_prompt(0, key).next, Some(("Убрать ярлык", _, _))));
+            assert!(a.removal_prompt(0, key).checked.is_none());
             a.rt.profile_key = 123;
             assert!(a.removal_prompt(0, key).next.is_none());
         });
@@ -649,6 +737,7 @@ mod tests {
             for (remove, label) in [(true, "Отменить удаление"), (false, "Отменить перенос")] {
                 a.rt.transfers = vec![a.rt.installs.test_queued_storage(remove)];
                 let prompt = a.removal_prompt(0, key);
+                assert!(prompt.checked.is_none());
                 let (button, _, action) = prompt.next.unwrap();
                 assert_eq!(button, label);
                 assert!(prompt.help.iter().all(|line| !line.contains("загруз")));
