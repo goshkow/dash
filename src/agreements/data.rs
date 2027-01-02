@@ -345,6 +345,14 @@ impl Text {
                 }
                 "a" => {
                     let href = reference(node.attribute("href").ok_or(INCOMPLETE)?)?;
+                    // The BBCode renderer sometimes repeats its malformed URL
+                    // as the entire label. Display the mailbox once, as text.
+                    if node.first_child() == node.last_child()
+                        && node.text().is_some_and(|s| mail_label(s) == Some(href.as_str()))
+                    {
+                        self.line.push_str(&href);
+                        continue;
+                    }
                     self.visit(node, style, depth + 1)?;
                     if !self.line.trim_end().ends_with(&href) {
                         self.line.push_str(&format!(" ({href})"));
@@ -375,6 +383,19 @@ impl Text {
     }
 }
 
+// Some Steam linkfilters prepend a web scheme to a mailto reference.
+// Recognize only a bare mailbox, never an arbitrary URL containing userinfo.
+fn mail_label(raw: &str) -> Option<&str> {
+    let address = raw.strip_prefix("http://mailto:")
+        .or_else(|| raw.strip_prefix("https://mailto:"))?;
+    let (name, host) = address.split_once('@')?;
+    (!name.is_empty()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        && host.split('.').all(|part| !part.is_empty()
+            && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')))
+        .then_some(address)
+}
+
 // Keep publisher references as inert text, including Steam's linkfilter wrappers.
 fn reference(raw: &str) -> Result<String> {
     let mut href = decoded(raw);
@@ -384,6 +405,9 @@ fn reference(raw: &str) -> Result<String> {
             .ok_or(INCOMPLETE)?
             .1
             .into_owned();
+        if let Some(address) = mail_label(&href) {
+            return Ok(address.to_owned());
+        }
     }
     if let Some(address) = href.strip_prefix("mailto:") {
         href = address.to_owned();
@@ -574,6 +598,25 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_mailbox_keeps_the_whole_agreement_without_allowing_url_credentials() {
+        let wrapper = "https://steamcommunity.com/linkfilter/?u=http%3A%2F%2Fmailto%3A";
+        let body = format!(
+            r#"Начало<br><a class="bb_link" href="{wrapper}legal%40example.org" target="_blank" rel=" noopener" >http://mailto:legal@example.org</a><br><a href="{wrapper}support%2Bua%40example.org">Контакты</a><br>Последний пункт."#
+        );
+        let rows = parse(&page(&body)).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(&rows[1], Paragraph::Text(s) if s == "legal@example.org"));
+        assert!(matches!(&rows[2], Paragraph::Text(s) if s == "Контакты (support+ua@example.org)"));
+        assert!(matches!(&rows[3], Paragraph::Text(s) if s == "Последний пункт."));
+        for bad in ["missing", "a%40b%40other.org", "a%40b.org%2Fpath", "a%0A%40b.org", "%40b.org"] {
+            assert!(reference(&format!("{wrapper}{bad}")).is_err());
+        }
+        assert!(reference("https://user:pass@example.org").is_err());
+        assert!(reference("http://mailto:legal@example.org").is_err());
+        assert!(parse(&page(&body.replace("Контакты", "<script>bad()</script>"))).is_err());
+    }
+
+    #[test]
     fn preserves_long_text_sections_lists_and_publisher_references() {
         let mut html = r#"<div class="bb_h2">Глава &amp; &#8470; 1</div>
             <ul class="bb_ul"><li>Прочитайте <b>текст</b></li></ul>
@@ -595,7 +638,7 @@ mod tests {
     #[test]
     #[ignore = "Read-only anonymous Steam PICS and public EULA pages"]
     fn public_game_eula_pics() {
-        for (app, count) in [(252490, 1), (730, 0)] {
+        for (app, count) in [(252490, 1), (730, 0), (1091500, 1)] {
             let docs = documents(
                 app,
                 &Value::Null,
@@ -620,6 +663,7 @@ mod tests {
         for (app, indices) in [
             (730, &[][..]),
             (252490, &[0][..]),
+            (1091500, &[0][..]),
             (1172470, &[1][..]),
             (1245620, &[0, 1][..]),
         ] {
@@ -631,6 +675,13 @@ mod tests {
                     format!("https://{STORE}/eula/{app}_eula_{index}?l=russian")
                 );
                 assert!(!doc.paragraphs.is_empty());
+            }
+            if app == 1091500 {
+                let rows = &docs[0].paragraphs;
+                assert!(rows.len() > 100);
+                assert!(rows.iter().any(|row|
+                    matches!(row, Paragraph::Text(v) if v.contains("legal@cdprojektred.com") && !v.contains("http://mailto:"))));
+                assert!(matches!(rows.last(), Some(Paragraph::Text(v)) if v.contains("юридического отдела")));
             }
             if app == 1245620 {
                 assert!(docs[0].paragraphs.len() > 50);

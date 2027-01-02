@@ -167,7 +167,7 @@ impl Record {
     fn steam_publication(root: &Path, app: u32, dir: &Path) -> Option<Self> {
         let target = Target::Steam(app);
         let row = transaction::record(root, &target).ok()??;
-        if row.directory != dir
+        if !storage::selected_folder(&row.directory, dir)
             || row.transaction.is_empty()
             || row.transaction.len() > 64
             || !row
@@ -493,6 +493,19 @@ struct Job {
     background: Option<automatic::Offer>,
 }
 impl Job {
+    fn matches_source(&self, source: &Launch) -> bool {
+        if source.target != self.row.target {
+            return false;
+        }
+        match &self.operation {
+            Operation::Install => source.dir == self.dir || source.dir.as_os_str().is_empty(),
+            // Storage jobs keep the inventory's spelling of the confirmed folder.
+            Operation::Move { .. } | Operation::Remove { .. } => {
+                storage::selected_folder(&self.dir, &source.dir)
+            }
+        }
+    }
+
     fn allow_manual_resume(&mut self, hold: schedule::Hold) {
         let install = self.operation == Operation::Install;
         self.play_during_session = install && hold.playing.is_some();
@@ -530,6 +543,9 @@ struct Progress {
     scanning: AtomicU64,
     // Snapshot the pass and both counters together when changing sources.
     local_check: std::sync::Mutex<Option<(LocalCheck, u64, u64)>>,
+    // Count inventory entries rather than bytes. Small and missing files, mods
+    // and retained shared files all take work but are not network transfers.
+    removal: std::sync::Mutex<Option<(&'static str, u64, u64)>>,
     // processed at the start of the final verification and bytes still to read.
     apply_plan: std::sync::OnceLock<(u64, AtomicU64)>,
     fetching: AtomicBool,
@@ -541,6 +557,16 @@ struct Progress {
     limit: Arc<steam_cdn::RateLimiter>,
 }
 impl Progress {
+    fn removal_stage(&self, label: &'static str, count: usize) {
+        *self.removal.lock().unwrap() = (count > 0).then_some((label, 0, count as u64));
+    }
+
+    fn removal_advanced(&self) {
+        if let Some((_, done, total)) = self.removal.lock().unwrap().as_mut() {
+            *done = (*done + 1).min(*total);
+        }
+    }
+
     fn check_position(&self, pass: LocalCheck, done: u64, total: u64) {
         *self.local_check.lock().unwrap() = (total > 0 || pass == LocalCheck::Manifest)
             .then_some((pass, done.min(total), total));
@@ -666,6 +692,23 @@ impl Progress {
 }
 
 impl Queue {
+    pub(crate) fn removal_progress(&self, t: &Transfer) -> Option<(&'static str, u64, u64)> {
+        let job = self.jobs.first()?;
+        if !self.running || !job.row.matches(&t.target)
+            || !matches!(job.operation, Operation::Remove { .. })
+        {
+            return None;
+        }
+        *self.active_progress.as_ref()?.removal.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_removal_progress(&mut self, done: u64, total: u64) {
+        let meter = tests::progress();
+        *meter.removal.lock().unwrap() = Some(("Удаление файлов", done, total));
+        self.active_progress = Some(meter);
+    }
+
     pub(crate) fn set_download_limit(&self, mbps: u32) {
         if let Some(progress) = &self.active_progress {
             progress.limit.set_rate(u64::from(mbps) * 1_000_000);
@@ -1762,6 +1805,7 @@ impl Launcher {
             processed: 0.into(),
             scanning: 0.into(),
             local_check: Default::default(),
+            removal: Default::default(),
             apply_plan: Default::default(),
             fetching: false.into(),
             fetch_start: 0.into(),
@@ -1777,14 +1821,12 @@ impl Launcher {
         q.running = true;
         q.activity = Sample::start(Instant::now());
         q.active_progress = Some(progress.clone());
+        let job = &self.rt.installs.jobs[0];
         let busy = external
             || !operation.matches_profile(self.rt.profile_key, self.rt.selected_profile_key())
             || !self.games.iter().any(|g| {
-                g.sources.iter().any(|s| {
-                    s.target == target
-                        && (s.dir == dir
-                            || (operation == Operation::Install && s.dir.as_os_str().is_empty()))
-                }) && !self.game_files_in_use(g, &target, &dir)
+                g.sources.iter().any(|s| job.matches_source(s))
+                    && !self.game_files_in_use(g, &target, &dir)
             });
         self.publish_jobs(cx);
         let source = self.provider(&target, owner);
@@ -1925,6 +1967,7 @@ mod tests {
             processed: 0.into(),
             scanning: 0.into(),
             local_check: Default::default(),
+            removal: Default::default(),
             apply_plan: Default::default(),
             fetching: false.into(),
             fetch_start: 0.into(),
@@ -2206,6 +2249,39 @@ mod tests {
         let mut rows = vec![component];
         q.merge(&mut rows);
         assert!(rows.is_empty() && q.external.is_empty() && !q.steam_component_active);
+    }
+    #[test]
+    fn queued_storage_rechecks_the_same_copy_with_different_casing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Installed");
+        let other = root.path().join("Other");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&other).unwrap();
+        let mut queue = Queue::default();
+        for remove in [false, true] {
+            let row = queue.test_queued_storage(remove);
+            let job = &mut queue.jobs[0];
+            job.dir = dir.clone();
+            let mut source = Launch {
+                target: row.target,
+                dir: root.path().join("iNsTaLlEd"),
+                bytes: 0,
+            };
+            assert!(job.matches_source(&source));
+            source.target = Target::Steam(99);
+            assert!(!job.matches_source(&source));
+            source.target = job.row.target.clone();
+            source.dir = other.clone();
+            assert!(!job.matches_source(&source));
+            source.dir.clear();
+            assert!(!job.matches_source(&source));
+            job.operation = Operation::Install;
+            assert!(job.matches_source(&source));
+            source.dir = root.path().join("iNsTaLlEd");
+            assert!(!job.matches_source(&source));
+            source.dir = dir.clone();
+            assert!(job.matches_source(&source));
+        }
     }
     #[test]
     fn newly_detected_external_writer_stops_the_queued_install() {

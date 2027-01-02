@@ -299,21 +299,23 @@ fn relocate(
     p.total.store(if destination.is_some() { bytes } else { 0 }, Ordering::Relaxed);
     let mut removal = transaction::removal::Plan::default();
     let mut changes = Vec::new();
-    let mut buf = vec![0u8; 512 * 1024];
+    let mut buf = vec![0u8; if destination.is_some() { 512 * 1024 } else { 0 }];
+    if destination.is_none() {
+        p.removal_stage("Подготовка", files.len());
+    }
     for (rel, stamp @ (size, hash)) in files {
         p.check()?;
         let path = relative(rel.to_str().ok_or(PATH_ERROR)?)?;
         epic::check_change(source, destination, &path)?;
         steam.check_change(&path)?;
         if destination.is_none() {
-            if save_path(&path) {
-                continue;
-            }
             // Keep the executable in the reversible journal. This also lets
             // retained_exe distinguish a modified launcher from a removed one.
-            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                && published.is_some_and(|time| removal.defer(source, &path, *size, time))
+            if save_path(&path)
+                || (!path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    && published.is_some_and(|time| removal.defer(source, &path, *size, time)))
             {
+                p.removal_advanced();
                 continue;
             }
         }
@@ -325,8 +327,12 @@ fn relocate(
             let stage = transaction::stage(dir, target)?;
             let to = checked(&stage, &path)?;
             stage_move(&from, &to, *size, hash, &mut buf, p)?;
-        } else if !removal.verify_candidate(&from, *size, hash, p)? {
-            continue;
+        } else {
+            let eligible = removal.verify_candidate(&from, *size, hash, p)?;
+            p.removal_advanced();
+            if !eligible {
+                continue;
+            }
         }
         changes.push(transaction::Change {
             path,
@@ -1224,6 +1230,7 @@ mod tests {
             Err("commit failed")
         });
         assert_eq!(failed, Err("commit failed"));
+        assert_eq!(*p.removal.lock().unwrap(), Some(("Сверка файлов", 1, 1)));
         assert!(pack.exists() && source.join("game.exe").exists());
         let p = super::super::tests::progress();
         super::relocate(root.path(), &target, source, None, &files, Some(time), &p, |_| {
@@ -1233,6 +1240,9 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(!pack.exists() && !source.join("game.exe").exists());
+        // The metadata pass also queues the hard link. It is counted as
+        // processed when its handle check preserves it, just like the changed pack.
+        assert_eq!(*p.removal.lock().unwrap(), Some(("Удаление файлов", 4, 4)));
         assert_eq!(p.total.load(Ordering::Relaxed), 0);
         assert_eq!(p.done.load(Ordering::Relaxed), 0);
         assert!(p.processed.load(Ordering::Relaxed) < 1024);
@@ -1266,6 +1276,8 @@ mod tests {
             Some(std::time::SystemTime::now() + Duration::from_secs(2)), &p, |_| Ok(())).unwrap();
         let read = p.processed.load(Ordering::Relaxed);
         println!("Removed {n} assets in {:?}, {read} payload bytes on meter", start.elapsed());
+        let total = files.len() as u64;
+        assert_eq!(*p.removal.lock().unwrap(), Some(("Удаление файлов", total, total)));
         assert!(p.backup_note.get().is_none());
         assert!(!dir.path().join("Bundles").exists());
         assert_eq!(fs::read(dir.path().join("save.dat")).unwrap(), b"player");

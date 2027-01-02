@@ -361,7 +361,7 @@ impl Launcher {
     pub(super) fn activity_card(&self, n: usize, y: f32, w: f32, cx: &mut Cx) -> (Div, f32) {
         let t = &self.rt.transfers[n];
         if let Some(status) = self.removal_status(t) {
-            // Removing local files has no transfer counter or network sample.
+            // Even measured removal stages have no network activity or ETA.
             let h = 88.;
             let art = if w < 480. { 68. } else { 124. };
             let mut card = panel(0., y, w, h, 15.);
@@ -386,13 +386,43 @@ impl Launcher {
             };
             let x = art + 26.;
             let width = w - x - 16.;
-            let note = t.disk.map_or_else(
-                || status.to_owned(),
-                |disk| format!("{status}  ·  Диск {disk}"),
-            );
-            card = card
-                .child(label(x, 30., width, title, 18., BOLD, WHITE))
-                .child(label(x, 58., width, note, 14., MED, SOFT));
+            let compact = width < 475.;
+            let progress = status.progress(compact);
+            let mut note = status.label.to_owned();
+            if let Some(disk) = t.disk.filter(|_| progress.is_none() || width >= 355.) {
+                note.push_str(&format!("  ·  Диск {disk}"));
+            }
+            if let Some((value, count)) = progress {
+                let count_w = if width < 280. {
+                    0.
+                } else if compact {
+                    145.
+                } else {
+                    260.
+                };
+                card = card
+                    .child(label(x, 22., width - 72., title, 18., BOLD, WHITE))
+                    .child(
+                        label(x + width - 72., 22., 72., percent(value), 15., BOLD, FILES)
+                            .text_right(),
+                    )
+                    .child(label(x, 47., width - count_w, note, 14., MED, SOFT))
+                    .child(
+                        self.meter_color(width, Some(value), FILES)
+                            .left(px(x))
+                            .top(px(68.)),
+                    );
+                if count_w > 0. {
+                    card = card.child(
+                        label(x + width - count_w, 47., count_w, count, 14., MED, WHITE)
+                            .text_right(),
+                    );
+                }
+            } else {
+                card = card
+                    .child(label(x, 30., width, title, 18., BOLD, WHITE))
+                    .child(label(x, 58., width, note, 14., MED, SOFT));
+            }
             return (card, h);
         }
         let installed = self.rt.installs.activity(t);
@@ -648,12 +678,31 @@ mod tests {
         app.update(cx, |a, cx| {
             let mut t = a.rt.installs.test_removal();
             assert!(!a.transfer_pending(&t));
-            assert_eq!(a.removal_status(&t), Some("Удаление файлов"));
+            let status = a.removal_status(&t).unwrap();
+            assert_eq!(status.label, "Удаление файлов");
+            assert!(status.progress(false).is_none());
             t.total = 150_000_000_000;
             a.rt.transfers = vec![t];
             for width in [420., 1320.] {
                 let (_, height) = a.activity_card(0, 0., width, cx);
                 assert_eq!(height, 88.);
+            }
+            a.rt.installs.test_removal_progress(32_000, 64_000);
+            let status = a.removal_status(&a.rt.transfers[0]).unwrap();
+            assert_eq!(
+                status.progress(true),
+                Some((0.5, "32\u{202f}000 / 64\u{202f}000".into()))
+            );
+            assert_eq!(
+                status.progress(false),
+                Some((0.5, "Обработано 32\u{202f}000 из 64\u{202f}000".into()))
+            );
+            for width in [320., 420., 480., 1320.] {
+                let (_, height) = a.activity_card(0, 0., width, cx);
+                assert_eq!(height, 88.);
+            }
+            for width in [85., 190., 345.] {
+                let _ = a.inline_progress(&a.rt.transfers[0], 0., 0., width);
             }
         });
     }

@@ -171,7 +171,7 @@ impl Launcher {
 
     pub(super) fn couch_transfer_label(&self, t: &Transfer) -> &'static str {
         if let Some(status) = self.removal_status(t) {
-            status
+            status.label
         } else if let Some(local) = LocalWork::for_transfer(t) {
             local.compact_label()
         } else if self.transfer_pending(t) {
@@ -191,8 +191,8 @@ impl Launcher {
     fn couch_transfer_note(&self, t: &Transfer, compact: bool) -> Option<String> {
         if let Some(reason) = self.queued_reason(t) {
             Some(reason)
-        } else if self.rt.installs.is_removing(t) {
-            None
+        } else if let Some(status) = self.removal_status(t) {
+            status.progress(compact).map(|(_, text)| text)
         } else if let Some(at) = steam_schedule(t, library::now()) {
             Some(
                 at.to_zoned(jiff::tz::TimeZone::system())
@@ -205,7 +205,7 @@ impl Launcher {
     }
 
     pub(super) fn couch_transfer_detail(&self, t: &Transfer) -> Option<String> {
-        self.couch_transfer_note(t, false)
+        self.couch_transfer_note(t, self.rt.installs.is_removing(t))
     }
 
     fn couch_activity(&self, t: &Transfer) -> Option<&Sample> {
@@ -420,8 +420,7 @@ impl Launcher {
 
     pub(super) fn couch_meter(&self, t: &Transfer, slot: Slot, row: f32, s: f32) -> Div {
         let w = slot.width(row, s);
-        let status = self.couch_transfer_label(t);
-        let progress = fraction(t).filter(|_| !self.rt.installs.is_removing(t));
+        let removal = self.removal_status(t);
         let local = LocalWork::for_transfer(t);
         let activity = self.couch_activity(t);
         let estimate = activity.and_then(|a| a.steam_rate_estimate);
@@ -438,12 +437,25 @@ impl Launcher {
             Phase::Verifying | Phase::Staging if a.disk_available => a.file_rate(),
             _ => 0,
         });
-        let compact = if local.is_some() {
+        let compact = if local.is_some() || removal.is_some() {
             rate > 0 || w < 285. * s
         } else {
             rate > 0 && w < 320. * s
         };
-        let detail = self.couch_transfer_note(t, compact);
+        let (status, progress, detail) = if let Some(status) = removal {
+            let (progress, count) = status.progress(compact).unzip();
+            (
+                status.label,
+                progress,
+                count.or_else(|| self.queued_reason(t)),
+            )
+        } else {
+            (
+                self.couch_transfer_label(t),
+                fraction(t),
+                self.couch_transfer_note(t, compact),
+            )
+        };
         let source = t.target.store();
         let color = accent(t.phase);
         let two_lines = detail.is_some() || rate > 0;
@@ -463,7 +475,7 @@ impl Launcher {
             15.
         } * s;
         let pct_w = if progress.is_some() { 68. * s } else { 0. };
-        let title = if local.is_some() || small && progress.is_some() {
+        let title = if local.is_some() || removal.is_some() || small && progress.is_some() {
             status.to_owned()
         } else {
             format!("{} · {status}", source.label())
@@ -484,9 +496,14 @@ impl Launcher {
                 color,
             ));
         if let Some(p) = progress {
+            let value = if removal.is_some() {
+                percent(p)
+            } else {
+                percentage(t, p)
+            };
             node = node
                 .child(
-                    label(w - pct_w, y, pct_w, percentage(t, p), size, MED, WHITE)
+                    label(w - pct_w, y, pct_w, value, size, MED, WHITE)
                         .text_align(TextAlign::Right),
                 )
                 .child(
@@ -678,7 +695,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn removal_has_no_file_count_or_network_chart(cx: &mut gpui::TestAppContext) {
+    fn removal_uses_only_measured_files_and_never_a_network_chart(cx: &mut gpui::TestAppContext) {
         let app = cx.new(|cx| Launcher::new(cx.focus_handle(), std::time::Instant::now()));
         app.update(cx, |a, _| {
             let mut t = a.rt.installs.test_removal();
@@ -687,6 +704,21 @@ mod tests {
             assert!(a.couch_activity(&t).is_none());
             assert!(a.couch_transfer_detail(&t).is_none());
             assert!(a.couch_eta(&t).is_none());
+            a.rt.installs.test_removal_progress(0, 64_000);
+            assert_eq!(
+                a.couch_transfer_detail(&t).as_deref(),
+                Some("0 / 64\u{202f}000")
+            );
+            a.rt.installs.test_removal_progress(40_000, 64_000);
+            assert_eq!(
+                a.couch_transfer_note(&t, false).as_deref(),
+                Some("Обработано 40\u{202f}000 из 64\u{202f}000")
+            );
+            assert!(a.couch_activity(&t).is_none());
+            assert!(a.couch_eta(&t).is_none());
+            for row in [940., 1350.] {
+                let _ = a.couch_meter(&t, Slot::Home, row, 1.);
+            }
             t.phase = Phase::Queued;
             assert_eq!(a.couch_transfer_label(&t), "Удаление в очереди");
             assert!(a.couch_transfer_detail(&t).is_none());

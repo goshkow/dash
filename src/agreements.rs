@@ -110,7 +110,7 @@ pub(crate) struct Dialog {
     pub game: String,
     pub owner: String,
     pub body: Body,
-    loading_since: Instant,
+    silent_until: Option<Instant>,
     pub scroll: ScrollHandle,
     pub checked: bool,
     request: Request,
@@ -160,7 +160,7 @@ impl Dialog {
             owner,
             request,
             body: Body::Loading,
-            loading_since: Instant::now(),
+            silent_until: Some(Instant::now() + CHECK_HINT),
             scroll: Default::default(),
             checked: false,
             pending: Default::default(),
@@ -171,7 +171,8 @@ impl Dialog {
     // Give fast metadata checks time to finish without flashing a modal.
     // The guard remains active throughout and never accepts a document.
     pub(crate) fn silent_check(&self) -> bool {
-        matches!(self.body, Body::Loading) && self.loading_since.elapsed() < CHECK_HINT
+        matches!(self.body, Body::Loading)
+            && self.silent_until.is_some_and(|until| Instant::now() < until)
     }
     pub(crate) fn checking_game(&self, uid: &str) -> bool {
         self.request.uid == uid
@@ -180,6 +181,8 @@ impl Dialog {
     }
     fn show(&mut self, body: Body) {
         self.ticket = ticket();
+        // Only the initial check has a delayed redraw. Keep explicit retries visible.
+        self.silent_until = None;
         self.body = body;
         self.checked = false;
         self.scroll = Default::default();
@@ -624,14 +627,42 @@ mod tests {
         d.request.op = Operation::Play(None);
         assert!(d.checking_game("rust"));
         assert!(!d.checking_game("another"));
-        d.loading_since -= CHECK_HINT;
+        d.silent_until = Some(Instant::now());
         assert!(!d.silent_check());
-        d.loading_since = Instant::now();
+        d.silent_until = Some(Instant::now() + CHECK_HINT);
         d.show(Body::Error("offline"));
         assert!(!d.silent_check());
         assert!(d.load(vec![example_document(1)], &[]));
         assert!(!d.silent_check());
         assert!(!d.checked);
+    }
+
+    #[gpui::test]
+    fn quick_retry_stays_visible_and_rejects_stale_actions(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let entity = cx.new(|cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        entity.update(cx, |a, cx| {
+            a.demo = true;
+            let mut d = example_dialog();
+            let scope = d.request.scope.clone();
+            // Simulate an in-flight lookup so Retry never contacts Steam.
+            a.agreement_checks.loading.insert(scope.clone());
+            assert!(d.silent_check());
+            d.show(Body::Error("offline"));
+            let error = d.ticket;
+            a.agreement = Some(d);
+            a.agreement_action(error, Action::Retry, cx);
+            let retry = a.agreement.as_ref().unwrap().ticket;
+            assert_ne!(retry, error);
+            a.agreement_action(error, Action::Decline, cx);
+            a.agreement_action(retry, Action::Toggle, cx);
+            a.agreement_action(retry, Action::Accept, cx);
+            let d = a.agreement.as_ref().unwrap();
+            assert!(matches!(d.body, Body::Loading));
+            assert!(!d.silent_check() && !d.checked);
+            assert!(!a.agreement_checks.approved.contains_key(&scope));
+            assert!(!a.rt.prefs.game_agreements.contains_key(&scope.key()));
+        });
     }
 
     #[test]

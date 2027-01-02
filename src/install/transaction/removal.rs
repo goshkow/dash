@@ -44,6 +44,10 @@ impl Plan {
         self.originals.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.originals.len()
+    }
+
     pub(super) fn validate(&self, root: &Path, steam: &steam_protection::Guard) -> Result<()> {
         for item in &self.originals {
             let path = &item.rel;
@@ -132,21 +136,22 @@ impl Plan {
             for batch in originals.chunks(stride) {
                 let cleanup = move || {
                     let mut held = None;
-                    batch
-                        .iter()
-                        .filter(|item| {
-                            let Some(parent) = item.rel.parent() else {
-                                return true;
-                            };
-                            if !matches!(&held, Some((path, _)) if path == parent) {
-                                let Ok(guard) = pin_directory(root, parent) else {
-                                    return true;
-                                };
-                                held = Some((parent.to_owned(), guard));
-                            }
-                            item.remove(root).is_err()
-                        })
-                        .count()
+                    let mut retained = 0;
+                    for item in batch {
+                        let parent = item.rel.parent();
+                        if held.as_ref().map(|(path, _)| *path) != parent {
+                            held = parent.and_then(|path| {
+                                pin_directory(root, path).ok().map(|guard| (path, guard))
+                            });
+                        }
+                        if held.is_none() || item.remove(root).is_err() {
+                            retained += 1;
+                        }
+                        if let Some(p) = progress {
+                            p.removal_advanced();
+                        }
+                    }
+                    retained
                 };
                 match std::thread::Builder::new().spawn_scoped(scope, cleanup) {
                     Ok(worker) => workers.push((worker, batch.len())),
@@ -226,7 +231,14 @@ impl Original {
     fn remove(&self, root: &Path) -> Result<()> {
         // This same handle rejects reparse points, directories and multiple
         // links, denies writers, and is used both for identity and deletion.
-        let file = Locked::open(&root.join(&self.rel), Some(self.id), true)?;
+        // This path uses metadata only. Don't ask Windows to open a large
+        // container for data reads when marking it for deletion.
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        let file = Locked::open_with_access(
+            &root.join(&self.rel),
+            Some(self.id),
+            FILE_READ_ATTRIBUTES | DELETE | FILE_WRITE_ATTRIBUTES,
+        )?;
         if file.len != self.size || FileTimes::read(&file.file) != Some(self.times) {
             return Err(RECOVERY);
         }

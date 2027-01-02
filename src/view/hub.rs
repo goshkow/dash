@@ -5,6 +5,29 @@ mod queue_summary;
 pub(super) use crate::library::downloads::bytes;
 use library::downloads::{percent, rate_label, LocalCheck, Phase, Transfer};
 
+/// Removal counts processed files, including files kept on disk. Transfer
+/// counters can still describe the previous download and must stay separate.
+#[derive(Clone, Copy)]
+pub(super) struct RemovalStatus {
+    pub(super) label: &'static str,
+    counts: Option<(u64, u64)>,
+}
+
+impl RemovalStatus {
+    pub(super) fn progress(self, compact: bool) -> Option<(f32, String)> {
+        let (done, total) = self.counts?;
+        let value = library::downloads::fraction(done, total);
+        let done = product_page::count(done);
+        let total = product_page::count(total);
+        let text = if compact {
+            format!("{done} / {total}")
+        } else {
+            format!("Обработано {done} из {total}")
+        };
+        Some((value, text))
+    }
+}
+
 /// Local patch work has a different denominator from the compressed download.
 /// Share the same counters between the desktop, controller and overlay views.
 #[derive(Clone, Copy)]
@@ -202,12 +225,19 @@ impl Launcher {
             && t.local_counts().is_none()
     }
 
-    pub(super) fn removal_status(&self, t: &Transfer) -> Option<&'static str> {
-        self.rt.installs.is_removing(t).then_some(match t.phase {
-            Phase::Queued => "Удаление в очереди",
-            Phase::Paused => "Удаление на паузе",
-            _ => "Удаление файлов",
-        })
+    pub(super) fn removal_status(&self, t: &Transfer) -> Option<RemovalStatus> {
+        if !self.rt.installs.is_removing(t) {
+            return None;
+        }
+        let (label, counts) = match t.phase {
+            Phase::Queued => ("Удаление в очереди", None),
+            Phase::Paused => ("Удаление на паузе", None),
+            _ => match self.rt.installs.removal_progress(t) {
+                Some((label, done, total)) => (label, Some((done, total))),
+                None => ("Удаление файлов", None),
+            },
+        };
+        Some(RemovalStatus { label, counts })
     }
 
     pub(super) fn active_transfer(&self, g: &Game) -> Option<&Transfer> {
@@ -241,7 +271,27 @@ impl Launcher {
     }
     pub(super) fn inline_progress(&self, t: &Transfer, x: f32, y: f32, w: f32) -> Div {
         if let Some(status) = self.removal_status(t) {
-            return rect(x, y, w, 46.).child(label(0., 22., w, status, 13., MED, WHITE));
+            let d = rect(x, y, w, 46.);
+            let Some((value, count)) = status.progress(w < 290.) else {
+                return d.child(label(0., 22., w, status.label, 13., MED, WHITE));
+            };
+            let title = if w < 125. {
+                status.label.trim_end_matches(" файлов")
+            } else {
+                status.label
+            };
+            let detail = if w < 190. {
+                percent(value)
+            } else {
+                format!("{count} · {}", percent(value))
+            };
+            return d
+                .child(label(0., 6., w, title, 13., BOLD, activity::FILES))
+                .child(label(0., 25., w, detail, 13., MED, WHITE))
+                .child(
+                    self.meter_color(w, Some(value), activity::FILES)
+                        .top(px(41.)),
+                );
         }
         if let Some(local) = LocalWork::for_transfer(t) {
             let progress = local.fraction();
@@ -608,7 +658,7 @@ impl Launcher {
                     _ => activity::NET,
                 };
                 let mut status = if let Some(status) = removal {
-                    status.to_owned()
+                    status.label.to_owned()
                 } else if self.transfer_pending(t) {
                     "Подготовка".to_owned()
                 } else {

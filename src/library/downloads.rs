@@ -1508,6 +1508,28 @@ mod live_state_tests {
     }
 
     #[test]
+    #[ignore = "read-only check of a removed Steam game with a stale local update"]
+    fn removed_copy_disappears_from_local_inventory_and_updates() {
+        let id = std::env::var("DASH_TEST_REMOVED_APP").unwrap().parse().unwrap();
+        let sources = Sources::detect();
+        let target = Target::Steam(id);
+        let mut tracker = Tracker::default();
+        let raw = tracker.snapshot_at(&sources, |_| false, None);
+        assert!(raw.iter().any(|r| r.target == target && r.phase == Phase::Update));
+        let registry = crate::install::registry();
+        for live in [false, true] {
+            let rows = tracker.snapshot_at(&sources, |_| live, Some(&registry));
+            assert!(!rows.iter().any(|r| r.target == target));
+        }
+        let mut report = sources.scan();
+        crate::install::restore(&mut report, false);
+        let mut copies = report.games.iter().flat_map(|g| &g.sources)
+            .filter(|s| s.target == target).peekable();
+        assert!(copies.peek().is_some(), "keep the licensed game in the library");
+        assert!(copies.all(|s| s.dir.as_os_str().is_empty() && s.bytes == 0));
+    }
+
+    #[test]
     fn removed_steam_copy_hides_only_its_stale_patch_until_reinstalled() {
         let tmp = tempfile::tempdir().unwrap();
         let (s, root, mut record) = rust_update(tmp.path());
@@ -1523,6 +1545,8 @@ mod live_state_tests {
         fs::remove_file(&exe).unwrap();
         record["removed"] = serde_json::json!(true);
         record["index"] = serde_json::json!("");
+        // The imported folder may use different casing than the ACF.
+        record["directory"] = serde_json::json!(dir.with_file_name("rUsT"));
         let mut other = record.clone();
         other["directory"] = serde_json::json!(tmp.path().join("another-copy"));
         fs::write(&path, other.to_string()).unwrap();

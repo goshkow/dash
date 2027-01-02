@@ -351,9 +351,13 @@ impl Payload {
 
 impl Locked {
     fn open(path: &Path, expected: Option<FileId>, modify: bool) -> Result<Self> {
+        let access = FILE_GENERIC_READ | if modify { DELETE | FILE_WRITE_ATTRIBUTES } else { 0 };
+        Self::open_with_access(path, expected, access)
+    }
+
+    fn open_with_access(path: &Path, expected: Option<FileId>, access: u32) -> Result<Self> {
         let file = fs::OpenOptions::new()
-            .read(true)
-            .access_mode(FILE_GENERIC_READ | if modify { DELETE | FILE_WRITE_ATTRIBUTES } else { 0 })
+            .access_mode(access)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
@@ -690,6 +694,9 @@ impl Journal {
         // file <-> directory transitions (e.g. file `foo` replaced by `foo/bar`
         // or dir `foo/old` replaced by file `foo`) never collide.
         let moving = self.destination.as_ref().is_some_and(|dir| dir != &self.source);
+        if self.destination.is_none() && !self.changes.is_empty() {
+            p.removal_stage("Сверка файлов", self.changes.len());
+        }
         for (i, (change, proof)) in self.changes.iter().zip(ids).enumerate() {
             p.check()?;
             if change.existed {
@@ -712,6 +719,9 @@ impl Journal {
                 if change.incoming.is_none() {
                     remove_empty_parents(&path, &self.source);
                 }
+            }
+            if self.destination.is_none() {
+                p.removal_advanced();
             }
         }
         // Pass 2: move all incoming staged files into place.
@@ -852,6 +862,9 @@ impl Journal {
                 let stage_dir = stage(dir, &self.target)?;
                 remove_empty_parents(&checked(&stage_dir, &change.path)?, &stage_dir);
             }
+            if let (None, Some(p)) = (&self.destination, progress) {
+                p.removal_advanced();
+            }
         }
         let _ = fs::remove_dir(backup);
         if self.destination.as_ref().is_some_and(|dir| dir != &self.source) {
@@ -896,6 +909,9 @@ impl Journal {
             p.check()?;
             self.check_clients()?;
             commit(&self.id)?;
+            if self.destination.is_none() {
+                p.removal_stage("Удаление файлов", self.deferred.len() + self.changes.len());
+            }
             self.deferred.discard(&self.source, Some(p));
             Ok(verified)
         });
