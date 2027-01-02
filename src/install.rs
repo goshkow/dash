@@ -454,6 +454,8 @@ pub(crate) enum Request {
 #[derive(Default)]
 pub struct Queue {
     jobs: Vec<Job>,
+    // Only a hidden window needs a wake-up when the last DASH download ends.
+    idle_waiter: Option<async_channel::Sender<std::convert::Infallible>>,
     plan: Option<Box<components::Plan>>,
     tracker_ready: bool,
     restoring: bool,
@@ -692,6 +694,33 @@ impl Progress {
 }
 
 impl Queue {
+    // Use owned jobs, not transfer rows: other launchers' downloads, update
+    // offers and manually paused jobs must not keep this process alive.
+    pub(crate) fn has_downloads(&self) -> bool {
+        self.jobs.iter().enumerate().any(|(i, job)| {
+            job.operation == Operation::Install
+                && !job.cancel
+                && ((self.running && i == 0) || job.row.phase == Phase::Queued)
+        })
+    }
+
+    pub(crate) fn wait_for_downloads(
+        &mut self,
+    ) -> Option<async_channel::Receiver<std::convert::Infallible>> {
+        if !self.has_downloads() {
+            return None;
+        }
+        let (sender, receiver) = async_channel::bounded(1);
+        self.idle_waiter = Some(sender);
+        Some(receiver)
+    }
+
+    fn notify_if_idle(&mut self) {
+        if self.idle_waiter.is_some() && !self.has_downloads() {
+            self.idle_waiter = None;
+        }
+    }
+
     pub(crate) fn removal_progress(&self, t: &Transfer) -> Option<(&'static str, u64, u64)> {
         let job = self.jobs.first()?;
         if !self.running || !job.row.matches(&t.target)
@@ -1335,6 +1364,7 @@ impl Launcher {
         ready && self.provider(target, slot).is_ok()
     }
     fn publish_jobs(&mut self, cx: &mut Cx) {
+        self.rt.installs.notify_if_idle();
         self.rt.installs.overlay(&mut self.rt.transfers);
         cx.notify();
     }
@@ -1700,10 +1730,13 @@ impl Launcher {
         }
     }
     pub fn update_auto_pause(&mut self, cx: &mut Cx) {
-        if self.rt.background_games.draining() {
+        if !self.can_process_queue() {
             return;
         }
-        self.restore_downloads(cx);
+        let queue_only = self.rt.background_games.draining();
+        if !queue_only {
+            self.restore_downloads(cx);
+        }
         let hold = self.hold();
         let queue = &mut self.rt.installs;
         if queue.hold != hold {
@@ -1712,7 +1745,9 @@ impl Launcher {
         }
         // A restored tray window may have a job which just stopped for exit.
         self.start_next_job(cx);
-        self.queue_background_update(cx);
+        if !queue_only || self.rt.installs.running {
+            self.queue_background_update(cx);
+        }
     }
     fn take_next_job(&mut self, cx: &mut Cx) -> Option<Job> {
         let mut waiting_for_steam = false;
@@ -1755,8 +1790,15 @@ impl Launcher {
         }
     }
 
+    fn can_process_queue(&self) -> bool {
+        // Continue an existing queue, including jobs temporarily held for a
+        // game or a Steam agreement check. Explicit Exit always wins.
+        let games = &self.rt.background_games;
+        !games.draining() || (!games.exiting() && self.rt.installs.has_downloads())
+    }
+
     fn run_queue(&mut self, cx: &mut Cx) {
-        if self.rt.background_games.draining() {
+        if !self.can_process_queue() {
             return;
         }
         let hold = self.hold();
@@ -2394,6 +2436,7 @@ impl Queue {
             }
             running
         });
+        self.notify_if_idle();
     }
     pub fn report_applied(&mut self) {
         self.restored.clear();

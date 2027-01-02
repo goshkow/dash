@@ -65,6 +65,7 @@ impl Queue {
                 changed = true;
             }
         }
+        self.notify_if_idle();
         changed
     }
 
@@ -140,6 +141,21 @@ pub(super) mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn tray_download_releases_the_waiter_when_the_last_epic_asset_is_revoked() {
+        let mut q = queue();
+        q.active_steam = None;
+        q.running = false;
+        q.jobs[0].row.target = Target::Epic("studio:base:game".into());
+        q.jobs[0].row.phase = Phase::Queued;
+        let idle = q.wait_for_downloads().unwrap();
+        assert!(!q.recheck_epic(8, &HashSet::new()));
+        assert!(!idle.is_closed());
+        assert!(q.recheck_epic(7, &HashSet::new()));
+        assert!(idle.is_closed());
+        assert!(q.wait_for_downloads().is_none());
+    }
+
     #[test]
     fn epic_revocation_requires_the_same_slot_and_exact_asset() {
         let mut q = queue();

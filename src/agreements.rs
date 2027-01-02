@@ -279,10 +279,13 @@ impl Launcher {
         session: u64,
         cx: &mut Cx,
     ) -> Option<Gate> {
-        if self.rt.loading
-            || self.rt.login.active()
-            || self.rt.profile_key != self.rt.selected_profile_key()
-        {
+        // A hidden window cannot collect credentials or consent. Leave that
+        // job for manual review instead of keeping the tray alive indefinitely.
+        // In-flight background lookups still wait for their actual response.
+        if self.rt.login.active() {
+            return self.rt.background_games.draining().then_some(Gate::Review);
+        }
+        if self.rt.loading || self.rt.profile_key != self.rt.selected_profile_key() {
             return None;
         }
         let Some(scope) = self.agreement_scope(app, dir, session) else {
@@ -294,7 +297,7 @@ impl Launcher {
             .as_ref()
             .is_some_and(|d| d.request.scope == scope)
         {
-            return None;
+            return self.rt.background_games.draining().then_some(Gate::Review);
         }
         let gate = self.agreement_checks.gate(&scope);
         if gate.is_none() {

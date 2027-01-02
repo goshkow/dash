@@ -243,6 +243,95 @@ mod tests {
             background: None,
         }
     }
+    #[gpui::test]
+    fn tray_download_continues_the_mixed_queue_and_quits_after_the_last_write(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Launcher;
+        use crate::runtime::game_window::should_close;
+        use gpui::WindowVisibility;
+        use std::{sync::atomic::Ordering, time::Instant};
+
+        let (app, ui) =
+            cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        let (win, write) = ui.update(|w, cx| {
+            let write = app.update(cx, |a, _| {
+                a.rt.prefs.schedule.enabled = false;
+                let mut epic = job(2, Phase::Queued);
+                epic.row.target = Target::Epic("test:epic:game".into());
+                a.rt.installs = Queue {
+                    running: true,
+                    jobs: vec![
+                        job(1, Phase::Downloading),
+                        job(9, Phase::Paused),
+                        epic,
+                        job(3, Phase::Queued),
+                    ],
+                    ..Default::default()
+                };
+                a.rt.background_games.begin_write()
+            });
+            assert!(!should_close(w, cx));
+            assert!(!should_close(w, cx));
+            (w.window_handle(), write)
+        });
+        ui.simulate_visibility_change(WindowVisibility::Hidden);
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                assert!(a.rt.background_games.closing());
+                assert!(!a.rt.background_games.active());
+                let q = &mut a.rt.installs;
+                assert!(!q.jobs[0].stop.load(Ordering::Acquire));
+                // Finish our first job. The remaining jobs exercise the real
+                // worker and its error path without valid installation paths.
+                q.jobs.remove(0);
+                q.running = false;
+                a.publish_jobs(cx);
+                a.run_queue(cx);
+                assert!(a.rt.installs.running);
+                assert!(matches!(a.rt.installs.jobs[0].row.target, Target::Epic(_)));
+            });
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let q = &app.read(cx).rt.installs;
+            assert!(!q.running && !q.has_downloads());
+            assert!(q.jobs.iter().all(|j| j.row.phase == Phase::Paused));
+            assert_eq!(q.jobs[0].row.target, Target::Steam(9));
+            assert!(matches!(q.jobs[1].row.target, Target::Epic(_)));
+            assert_eq!(q.jobs[2].row.target, Target::Steam(3));
+        });
+        drop(write);
+        cx.run_until_parked();
+        assert!(win.update(cx, |_, _, _| ()).is_err());
+    }
+
+    #[test]
+    fn tray_download_only_waits_for_owned_and_resumable_jobs() {
+        let mut q = Queue::default();
+        let mut external = job(3, Phase::Downloading).row;
+        external.requested = None;
+        q.merge(&mut vec![external]);
+        q.jobs.push(job(1, Phase::Paused));
+        q.jobs.push(job(2, Phase::Queued));
+        q.jobs[1].cancel = true;
+        assert!(q.wait_for_downloads().is_none());
+        q.jobs[1].cancel = false;
+        let idle = q.wait_for_downloads().unwrap();
+        q.set_hold(Hold {
+            playing: Some(1),
+            outside: false,
+        });
+        q.notify_if_idle();
+        assert!(!idle.is_closed());
+        q.set_hold(Hold::default());
+        assert_eq!(q.next_job(), Some(1));
+        q.jobs[1].row.phase = Phase::Paused;
+        q.notify_if_idle();
+        assert!(idle.is_closed());
+    }
+
     impl Queue {
         pub(crate) fn test_queued_storage(&mut self, remove: bool) -> Transfer {
             let mut j = job(42, Phase::Queued);

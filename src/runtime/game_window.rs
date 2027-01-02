@@ -1,4 +1,4 @@
-//! Preserve the existing game watcher when the main window is closed.
+//! Keep games and the download queue alive when the main window is closed.
 //! This is a window lifetime only. It never grants ownership of a Steam process.
 use crate::Launcher;
 use async_channel::{Receiver, Sender, WeakSender};
@@ -158,6 +158,10 @@ impl BackgroundGames {
         self.exiting || (self.closing() && !self.active())
     }
 
+    pub(crate) fn exiting(&self) -> bool {
+        self.exiting
+    }
+
     // Reuse the existing Steam/Epic process snapshot. Do not lose the
     // overlay on a single missing sample during a bootstrapper handoff.
     pub(super) fn observe_external(&mut self, running: bool) {
@@ -270,7 +274,7 @@ pub(crate) fn should_close(window: &mut Window, cx: &mut App) -> bool {
                             a.rt.background_games.observe_external(true);
                         }
                     });
-                    if !park_if_playing(&app, window, cx)
+                    if !park_if_busy(&app, window, cx)
                         && close_after_writes(&app, window, cx, false)
                     {
                         window.remove_window();
@@ -280,7 +284,7 @@ pub(crate) fn should_close(window: &mut Window, cx: &mut App) -> bool {
             .detach();
         return false;
     }
-    !park_if_playing(&app, window, cx) && close_after_writes(&app, window, cx, false)
+    !park_if_busy(&app, window, cx) && close_after_writes(&app, window, cx, false)
 }
 
 // Called only at the final close boundary. The last write includes the UI
@@ -358,7 +362,7 @@ fn close_after_writes(
             }
             // A game may have started while an installer was committing.
             // Only an explicit Exit from the tray may drop its overlay.
-            if !explicit_exit && park_if_playing(&app, window, cx) {
+            if !explicit_exit && park_if_busy(&app, window, cx) {
                 return None;
             }
             let next = before_exit(&app, cx, poll);
@@ -380,24 +384,35 @@ fn close_after_writes(
     false
 }
 
-fn park_if_playing(app: &gpui::Entity<Launcher>, window: &mut Window, cx: &mut App) -> bool {
+fn background_work(app: &gpui::Entity<Launcher>, cx: &mut App) -> Option<Receiver<Infallible>> {
+    app.read(cx)
+        .rt
+        .background_games
+        .pending()
+        .cloned()
+        .or_else(|| app.update(cx, |a, _| a.rt.installs.wait_for_downloads()))
+}
+
+fn park_if_busy(app: &gpui::Entity<Launcher>, window: &mut Window, cx: &mut App) -> bool {
     #[cfg(any(not(feature = "previews"), test))]
     let handle = app.read(cx).rt.window_handle;
-    let Some(pending) = app.read(cx).rt.background_games.pending().cloned() else {
+    let Some(pending) = background_work(app, cx) else {
         return false;
     };
     let task = after_games(window, cx, pending, |window, cx| {
         let app = window.root::<Launcher>().flatten()?;
         let rt = &app.read(cx).rt;
-        if !rt.background_games.closing() || !in_background(rt.window_handle) {
+        let hidden = if cfg!(test) {
+            !window.is_visible()
+        } else {
+            in_background(rt.window_handle)
+        };
+        if !rt.background_games.closing() || !hidden {
             return None;
         }
-        // A new game may have started between the last drop and this turn.
-        let next = rt
-            .background_games
-            .pending()
-            .cloned()
-            .or_else(|| pending_writes(&app, cx));
+        // Recheck both before requesting final shutdown. The game and the
+        // download queue can finish in either order, or restart on this turn.
+        let next = background_work(&app, cx).or_else(|| pending_writes(&app, cx));
         if next.is_none() {
             app.update(cx, |a, cx| a.end_voice_on_quit(cx));
             window.remove_window();
@@ -491,6 +506,69 @@ fn after_games(
 mod tests {
     use super::*;
     use async_channel::TryRecvError;
+
+    #[gpui::test]
+    fn tray_download_reopen_preserves_the_worker_but_explicit_exit_stops_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::library::downloads::{Phase, Transfer};
+        use crate::model::Target;
+        use gpui::WindowVisibility;
+        use std::{sync::atomic::Ordering, time::Instant};
+
+        let (app, ui) =
+            cx.add_window_view(|_, cx| Launcher::new(cx.focus_handle(), Instant::now()));
+        let (win, stop, write, game) = ui.update(|w, cx| {
+            let (stop, write, game) = app.update(cx, |a, _| {
+                let target = Target::Steam(42);
+                let mut row = Transfer::pending(target.clone(), "Game".into(), Some('D'));
+                row.phase = Phase::Downloading;
+                a.rt.installs.preview_running(row);
+                let (_, attempt) = a.rt.installs.attempt(&target).unwrap();
+                (
+                    attempt.upgrade().unwrap(),
+                    a.rt.background_games.begin_write(),
+                    a.rt.background_games.begin(),
+                )
+            });
+            assert!(!should_close(w, cx));
+            (w.window_handle(), stop, write, game)
+        });
+        ui.simulate_visibility_change(WindowVisibility::Hidden);
+        ui.run_until_parked();
+        drop(game);
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            assert!(!stop.load(Ordering::Acquire));
+            app.update(cx, |a, cx| {
+                assert!(a.rt.background_games.closing());
+                assert!(!a.rt.background_games.active());
+                a.rt.login.started(1, false);
+                assert_eq!(
+                    a.update_agreements(42, std::path::Path::new(""), 1, cx),
+                    Some(crate::agreements::Gate::Review)
+                );
+            });
+        });
+        ui.simulate_visibility_change(WindowVisibility::Visible);
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert!(!app.read(cx).rt.background_games.closing());
+            assert!(!stop.load(Ordering::Acquire));
+            assert!(!should_close(w, cx));
+        });
+        ui.simulate_visibility_change(WindowVisibility::Hidden);
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert!(!stop.load(Ordering::Acquire));
+            assert!(!close_after_writes(&app, w, cx, true));
+            assert!(stop.load(Ordering::Acquire));
+            assert!(app.read(cx).rt.background_games.exiting());
+        });
+        drop(write);
+        cx.run_until_parked();
+        assert!(win.update(cx, |_, _, _| ()).is_err());
+    }
 
     #[test]
     fn final_exit_revokes_downloads_but_preserves_claimed_steam_and_other_writes() {
